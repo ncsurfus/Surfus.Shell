@@ -41,8 +41,29 @@ namespace Surfus.Shell
         /// <summary>
         /// A ByteReader for the SSH Packet, bounded to the payload once the packet is decrypted.
         /// </summary>
-        private ByteReader? _reader;
-        internal ByteReader Reader => _reader ??= CreateIncomingReader();
+        private ByteReader _reader;
+
+        /// <summary>
+        /// Whether <see cref="_reader"/> has been resolved from the packet buffer.
+        /// </summary>
+        private bool _readerResolved;
+
+        /// <summary>
+        /// A ByteReader for the SSH Packet, bounded to the payload once the packet is decrypted.
+        /// Returned by ref so the read position persists across accesses; a value copy would reset it.
+        /// </summary>
+        internal ref ByteReader Reader
+        {
+            get
+            {
+                if (!_readerResolved)
+                {
+                    _reader = CreateIncomingReader();
+                    _readerResolved = true;
+                }
+                return ref _reader;
+            }
+        }
 
         /// <summary>
         /// The raw data of the entire SSH Packet.
@@ -90,6 +111,7 @@ namespace Surfus.Shell
             Array.Copy(padding, 0, Buffer, compressedPayload.PaddingIndex, padding.Length);
 
             _reader = new ByteReader(((ReadOnlyMemory<byte>)Buffer).Slice(DataIndex));
+            _readerResolved = true;
 
             // The Packet Sequence Identifier isn't part of the actual length.
             Offset = 4;
@@ -127,6 +149,7 @@ namespace Surfus.Shell
             Array.Copy(padding, 0, Buffer, 9 + compressedPayload.Length, padding.Length);
 
             _reader = new ByteReader(((ReadOnlyMemory<byte>)Buffer).Slice(9));
+            _readerResolved = true;
 
             // The Packet Sequence Identifier isn't part of the actual length.
             Offset = 4;

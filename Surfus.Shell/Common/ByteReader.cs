@@ -8,9 +8,9 @@ using Surfus.Shell.Extensions;
 namespace Surfus.Shell
 {
     /// <summary>
-    /// Reads data from a byte buffer.
+    /// Reads data from a byte buffer. A value type so each packet holds its reader inline; a copy resets the position.
     /// </summary>
-    internal class ByteReader
+    internal struct ByteReader
     {
         /// <summary>
         /// The internal byte buffer.
