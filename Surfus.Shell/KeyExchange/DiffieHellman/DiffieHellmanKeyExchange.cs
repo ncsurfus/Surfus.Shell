@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Numerics;
 using System.Security.Cryptography;
 using System.Threading;
@@ -34,7 +34,7 @@ namespace Surfus.Shell.KeyExchange.DiffieHellman
             var x = BigInteger.Zero;
             while (e < 1 || e > P.BigInteger - 1)
             {
-                x = GenerateRandomBigInteger(Bits, Bits * 2);
+                x = GenerateRandomBigInteger(2, P.BigInteger - 2);
                 e = BigInteger.ModPow(G.BigInteger, x, P.BigInteger);
             }
             E = new BigInt(e);
