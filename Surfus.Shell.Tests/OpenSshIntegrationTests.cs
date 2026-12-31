@@ -51,13 +51,14 @@ public class OpenSshIntegrationTests
         var agentPid = 0;
         try
         {
-            var agentOutput = await RunAsync("ssh-agent", $"-a {socketPath}");
+            var tools = OpenSshTestServer.ResolveTools();
+            var agentOutput = await RunAsync(tools.SshAgent, ["-a", socketPath]);
             foreach (var line in agentOutput.Split('\n'))
             {
                 if (line.StartsWith("SSH_AGENT_PID="))
                     agentPid = int.Parse(line.Split('=', ';')[1]);
             }
-            await RunAsync("ssh-add", server.RsaPrivateKeyPath, ("SSH_AUTH_SOCK", socketPath));
+            await RunAsync(tools.SshAdd, [server.RsaPrivateKeyPath], ("SSH_AUTH_SOCK", socketPath));
 
             using var agent = await SshAgentClient.ConnectAsync(socketPath, Timeout());
             var keys = await agent.ListKeysAsync(Timeout());
@@ -180,6 +181,18 @@ public class OpenSshIntegrationTests
         }
 
         Assert.Equal(4 * 1024 * 1024, total);
+
+        // OpenSSH logs "ssh_set_newkeys: rekeying out" only when rekeying, not on the first key exchange.
+        Assert.True(
+            await server.WaitForStderrAsync("ssh_set_newkeys: rekeying out,", TimeSpan.FromSeconds(10)),
+            $"sshd never logged a rekey.\n{server.Stderr}");
+
+        // The client must remain usable after rekeying.
+        var followUp = await client.CreateCommandAsync(Timeout(30));
+        await followUp.StartAsync("echo after_rekey", Timeout(30));
+        var followMs = new MemoryStream();
+        await followUp.StandardOutput.CopyToAsync(followMs, Timeout(30));
+        Assert.Contains("after_rekey", Encoding.UTF8.GetString(followMs.ToArray()));
     }
 
     [Fact]
@@ -213,41 +226,54 @@ public class OpenSshIntegrationTests
         await client.AuthenticateAsync(Environment.UserName, key, Timeout());
 
         var terminal = await client.CreateTerminalAsync(Timeout());
-        await terminal.StandardInput.WriteAsync("echo test123\n"u8.ToArray(), Timeout());
+        await terminal.StandardInput.WriteAsync("printf 'OUT%s\\n' _7890\n"u8.ToArray(), Timeout());
 
+        // The PTY echoes input, so wait for a token only command output can produce.
         var buf = new byte[4096];
         var totalRead = 0;
         var output = "";
-        while (!output.Contains("test123"))
+        while (!output.Contains("OUT_7890") && totalRead < buf.Length)
         {
-            var n = await terminal.StandardOutput.ReadAsync(buf.AsMemory(totalRead), Timeout());
+            var n = await terminal.StandardOutput.ReadAsync(buf.AsMemory(totalRead, buf.Length - totalRead), Timeout());
             if (n == 0) break;
             totalRead += n;
             output = Encoding.UTF8.GetString(buf, 0, totalRead);
         }
 
-        Assert.Contains("test123", output);
+        Assert.Contains("OUT_7890", output);
     }
 
-    private static async Task<string> RunAsync(string command, string args, params (string key, string value)[] env)
+    private static async Task<string> RunAsync(string command, string[] args, params (string key, string value)[] env)
     {
-        var psi = new ProcessStartInfo(command, args)
+        var psi = new ProcessStartInfo(command)
         {
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
         };
+        foreach (var arg in args)
+            psi.ArgumentList.Add(arg);
         foreach (var (key, value) in env)
             psi.Environment[key] = value;
 
-        var proc = Process.Start(psi) ?? throw new Exception($"Failed to run {command}");
-        var stdout = await proc.StandardOutput.ReadToEndAsync();
-        await proc.WaitForExitAsync();
-        if (proc.ExitCode != 0)
+        using var proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to run {command}");
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        var stderrTask = proc.StandardError.ReadToEndAsync();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        try
         {
-            var stderr = await proc.StandardError.ReadToEndAsync();
-            throw new Exception($"{command} {args} failed (exit {proc.ExitCode}): {stderr}");
+            await proc.WaitForExitAsync(cts.Token);
         }
+        catch (OperationCanceledException)
+        {
+            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+            throw new TimeoutException($"{command} timed out after 15s");
+        }
+
+        var stdout = await stdoutTask;
+        var stderr = await stderrTask;
+        if (proc.ExitCode != 0)
+            throw new InvalidOperationException($"{command} {string.Join(' ', args)} failed (exit {proc.ExitCode}): {stderr}");
         return stdout;
     }
 }

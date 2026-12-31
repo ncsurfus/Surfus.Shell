@@ -1,23 +1,39 @@
 using System.Diagnostics;
+using System.Text;
+using System.Text.RegularExpressions;
 
 namespace Surfus.Shell.Tests;
 
+internal enum OpenSshPlatform
+{
+    Linux,
+    MacOS,
+    Windows,
+}
+
+internal sealed record OpenSshTools(string Sshd, string SshKeygen, string SshAgent, string SshAdd);
+
 /// <summary>
 /// Launches an OpenSSH sshd in user mode for integration testing.
-/// Uses the OpenSSH tools on PATH.
+/// Prefers the sandbox-disabled build under .tools/openssh.
 /// </summary>
 public sealed class OpenSshTestServer : IAsyncDisposable
 {
+    private static readonly string[] RequiredTools = ["sshd", "ssh", "ssh-keygen", "ssh-agent", "ssh-add"];
+    private static readonly string[] RuntimeTools = ["sshd", "ssh-keygen", "ssh-agent", "ssh-add"];
+
     private readonly Process _process;
     private readonly string _tempDir;
-    private readonly Task _stdoutDrain;
-    private readonly Task _stderrDrain;
+    private readonly StderrSink _stderr;
+    private readonly Task _stdoutPump;
+    private readonly Task _stderrPump;
 
     public int Port { get; }
     public string User { get; } = "testuser";
     public string Password { get; } = "testpass";
     public string PrivateKeyPath { get; }
     public string RsaPrivateKeyPath { get; }
+    public string Stderr => _stderr.Text;
 
     private OpenSshTestServer(
         Process process,
@@ -25,156 +41,371 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         int port,
         string privateKeyPath,
         string rsaPrivateKeyPath,
-        Task stdoutDrain,
-        Task stderrDrain)
+        StderrSink stderr,
+        Task stdoutPump,
+        Task stderrPump)
     {
         _process = process;
         _tempDir = tempDir;
-        _stdoutDrain = stdoutDrain;
-        _stderrDrain = stderrDrain;
         Port = port;
         PrivateKeyPath = privateKeyPath;
         RsaPrivateKeyPath = rsaPrivateKeyPath;
+        _stderr = stderr;
+        _stdoutPump = stdoutPump;
+        _stderrPump = stderrPump;
     }
 
-    public static async Task<OpenSshTestServer> StartAsync(
+    public static Task<OpenSshTestServer> StartAsync(
         string? kexAlgorithms = null,
         string? ciphers = null,
         string? macs = null,
-        string? rekeyLimit = null)
+        string? rekeyLimit = null) =>
+        StartCoreAsync(
+            ResolveTools(),
+            kexAlgorithms,
+            ciphers,
+            macs,
+            rekeyLimit,
+            tempParent: null,
+            startupTimeout: TimeSpan.FromSeconds(10));
+
+    internal static async Task<OpenSshTestServer> StartCoreAsync(
+        OpenSshTools tools,
+        string? kexAlgorithms,
+        string? ciphers,
+        string? macs,
+        string? rekeyLimit,
+        string? tempParent,
+        TimeSpan startupTimeout)
     {
-        var sshdPath = FindSshd();
-        if (sshdPath == null)
-            throw new InvalidOperationException("sshd not found. Run mise install and run tests with mise exec.");
-        var tempDir = Path.Combine(Path.GetTempPath(), $"surfus-sshd-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(tempDir);
+        var tempDir = Path.Combine(tempParent ?? Path.GetTempPath(), $"surfus-sshd-{Guid.NewGuid():N}");
+        CreatePrivateDirectory(tempDir);
 
-        // Generate host key (ECDSA — supported by our library)
-        var hostKeyPath = Path.Combine(tempDir, "host_key");
-        await RunAsync("ssh-keygen", $"-t ecdsa -b 256 -f {hostKeyPath} -N \"\"");
-
-        // Generate user key pair (ECDSA — supported by our library, PEM format)
-        var userKeyPath = Path.Combine(tempDir, "user_key");
-        await RunAsync("ssh-keygen", $"-t ecdsa -b 256 -f {userKeyPath} -N \"\" -m PEM");
-
-        // Generate an RSA user key pair (PEM/PKCS#1, the format PrivateKeyAuth loads)
-        var rsaKeyPath = Path.Combine(tempDir, "user_key_rsa");
-        await RunAsync("ssh-keygen", $"-t rsa -b 2048 -f {rsaKeyPath} -N \"\" -m PEM");
-
-        // Create authorized_keys with both user keys
-        var pubKey = await File.ReadAllTextAsync($"{userKeyPath}.pub");
-        var rsaPubKey = await File.ReadAllTextAsync($"{rsaKeyPath}.pub");
-        var authKeysPath = Path.Combine(tempDir, "authorized_keys");
-        await File.WriteAllTextAsync(authKeysPath, pubKey.TrimEnd() + "\n" + rsaPubKey.TrimEnd() + "\n");
-
-        // Write sshd_config
-        var configPath = Path.Combine(tempDir, "sshd_config");
-        var pidFile = Path.Combine(tempDir, "sshd.pid");
-        var port = new Random().Next(10000, 60000);
-        await File.WriteAllTextAsync(configPath, $"""
-            Port {port}
-            ListenAddress 127.0.0.1
-            HostKey {hostKeyPath}
-            AuthorizedKeysFile {authKeysPath}
-            PasswordAuthentication no
-            PubkeyAuthentication yes
-            StrictModes no
-            PidFile {pidFile}
-            LogLevel DEBUG
-            {(kexAlgorithms != null ? $"KexAlgorithms {kexAlgorithms}" : "")}
-            {(ciphers != null ? $"Ciphers {ciphers}" : "")}
-            {(macs != null ? $"MACs {macs}" : "")}
-            {(rekeyLimit != null ? $"RekeyLimit {rekeyLimit}" : "")}
-            """);
-
-        // Start sshd in debug/foreground mode
-        var psi = new ProcessStartInfo(sshdPath, $"-D -e -f {configPath}")
+        Process? process = null;
+        try
         {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        };
+            var hostKeyPath = Path.Combine(tempDir, "host_key");
+            await RunAsync(tools.SshKeygen, ["-t", "ecdsa", "-b", "256", "-f", hostKeyPath, "-N", ""]);
 
-        var process = Process.Start(psi) ?? throw new Exception("Failed to start sshd");
+            var userKeyPath = Path.Combine(tempDir, "user_key");
+            await RunAsync(tools.SshKeygen, ["-t", "ecdsa", "-b", "256", "-f", userKeyPath, "-N", "", "-m", "PEM"]);
 
-        // Wait for sshd to start listening
-        var deadline = DateTime.UtcNow.AddSeconds(10);
-        while (DateTime.UtcNow < deadline)
-        {
-            var line = await process.StandardError.ReadLineAsync() ?? "";
-            if (line.Contains("Server listening"))
-                break;
-            if (process.HasExited)
+            var rsaKeyPath = Path.Combine(tempDir, "user_key_rsa");
+            await RunAsync(tools.SshKeygen, ["-t", "rsa", "-b", "2048", "-f", rsaKeyPath, "-N", "", "-m", "PEM"]);
+
+            var pubKey = await File.ReadAllTextAsync($"{userKeyPath}.pub");
+            var rsaPubKey = await File.ReadAllTextAsync($"{rsaKeyPath}.pub");
+            var authKeysPath = Path.Combine(tempDir, "authorized_keys");
+            await File.WriteAllTextAsync(authKeysPath, pubKey.TrimEnd() + "\n" + rsaPubKey.TrimEnd() + "\n");
+
+            var configPath = Path.Combine(tempDir, "sshd_config");
+            var pidFile = Path.Combine(tempDir, "sshd.pid");
+
+            for (var attempt = 1; ; attempt++)
             {
-                var stderr = await process.StandardError.ReadToEndAsync();
-                throw new Exception($"sshd exited immediately: {line}{stderr}");
+                var port = Random.Shared.Next(10000, 60000);
+                await File.WriteAllTextAsync(configPath, $"""
+                    Port {port}
+                    ListenAddress 127.0.0.1
+                    HostKey {QuoteConfigValue(hostKeyPath)}
+                    AuthorizedKeysFile {QuoteConfigValue(authKeysPath)}
+                    PasswordAuthentication no
+                    PubkeyAuthentication yes
+                    StrictModes no
+                    PidFile {QuoteConfigValue(pidFile)}
+                    LogLevel DEBUG
+                    {(kexAlgorithms != null ? $"KexAlgorithms {kexAlgorithms}" : "")}
+                    {(ciphers != null ? $"Ciphers {ciphers}" : "")}
+                    {(macs != null ? $"MACs {macs}" : "")}
+                    {(rekeyLimit != null ? $"RekeyLimit {rekeyLimit}" : "")}
+                    """);
+
+                var psi = new ProcessStartInfo(tools.Sshd)
+                {
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                };
+                psi.ArgumentList.Add("-D");
+                psi.ArgumentList.Add("-e");
+                psi.ArgumentList.Add("-f");
+                psi.ArgumentList.Add(configPath);
+
+                process = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start sshd");
+                var sink = new StderrSink();
+                var startup = await WaitForListeningAsync(process, sink, startupTimeout);
+                if (startup.Listening)
+                {
+                    var stdoutPump = PumpAsync(process.StandardOutput, _ => { });
+                    var stderrPump = PumpAsync(process.StandardError, sink.Add);
+                    return new OpenSshTestServer(
+                        process,
+                        tempDir,
+                        startup.Port > 0 ? startup.Port : port,
+                        userKeyPath,
+                        rsaKeyPath,
+                        sink,
+                        stdoutPump,
+                        stderrPump);
+                }
+
+                KillAndDispose(process);
+                process = null;
+                if (attempt >= 5 || !sink.Text.Contains("Address already in use", StringComparison.Ordinal))
+                    throw new InvalidOperationException(
+                        $"sshd did not report listening within {startupTimeout.TotalSeconds:0.#}s ({startup.Error}).\n" +
+                        $"Captured stderr:\n{sink.Text}");
             }
         }
+        catch
+        {
+            if (process != null)
+                KillAndDispose(process);
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+            throw;
+        }
+    }
 
-        // sshd logs at LogLevel DEBUG for its whole lifetime; keep draining stdout and
-        // stderr so the child never blocks writing to a full pipe (T-1).
-        var stdoutDrain = process.StandardOutput.ReadToEndAsync();
-        var stderrDrain = process.StandardError.ReadToEndAsync();
-
-        return new OpenSshTestServer(process, tempDir, port, userKeyPath, rsaKeyPath, stdoutDrain, stderrDrain);
+    public async Task<bool> WaitForStderrAsync(string value, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (true)
+        {
+            if (_stderr.Text.Contains(value, StringComparison.Ordinal))
+                return true;
+            if (_stderrPump.IsCompleted || DateTime.UtcNow >= deadline)
+                return _stderr.Text.Contains(value, StringComparison.Ordinal);
+            await Task.Delay(50);
+        }
     }
 
     public async ValueTask DisposeAsync()
     {
         try { if (!_process.HasExited) _process.Kill(entireProcessTree: true); } catch { }
         try { await _process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
-        try { await Task.WhenAll(_stdoutDrain, _stderrDrain).WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+        try { await Task.WhenAll(_stdoutPump, _stderrPump).WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
         _process.Dispose();
         try { Directory.Delete(_tempDir, recursive: true); } catch { }
     }
 
-    private static string? FindSshd()
+    private static async Task<(bool Listening, int Port, string? Error)> WaitForListeningAsync(
+        Process process,
+        StderrSink sink,
+        TimeSpan timeout)
     {
-        var overridePath = Environment.GetEnvironmentVariable("SURFUS_TEST_SSHD");
+        using var cts = new CancellationTokenSource(timeout);
+        try
+        {
+            while (true)
+            {
+                var line = await process.StandardError.ReadLineAsync(cts.Token);
+                if (line == null)
+                    return (false, 0, $"sshd exited with code {ExitCodeOrUnknown(process)} before reporting listening");
+                sink.Add(line);
+                if (line.Contains("Server listening", StringComparison.Ordinal))
+                    return (true, ParseListeningPort(line), null);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return (false, 0, $"timed out after {timeout.TotalSeconds:0.#}s");
+        }
+    }
+
+    private static Task PumpAsync(StreamReader reader, Action<string> onLine) => Task.Run(async () =>
+    {
+        try
+        {
+            while (await reader.ReadLineAsync() is { } line)
+                onLine(line);
+        }
+        catch { }
+    });
+
+    private static int ParseListeningPort(string line)
+    {
+        var match = Regex.Match(line, @" Server listening on \S+ port (\d+)");
+        return match.Success && int.TryParse(match.Groups[1].Value, out var port) ? port : 0;
+    }
+
+    private static string ExitCodeOrUnknown(Process process) =>
+        process.HasExited ? process.ExitCode.ToString() : "unknown";
+
+    private static void KillAndDispose(Process process)
+    {
+        try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+        try { process.WaitForExit(5000); } catch { }
+        try { process.Dispose(); } catch { }
+    }
+
+    private static string QuoteConfigValue(string value)
+    {
+        if (value.Any(c => char.IsControl(c) || c == '"'))
+            throw new ArgumentException("sshd_config values cannot contain control characters or quotes.", nameof(value));
+        return "\"" + value + "\"";
+    }
+
+    private static void CreatePrivateDirectory(string path)
+    {
+        if (OperatingSystem.IsWindows())
+            Directory.CreateDirectory(path);
+        else
+            Directory.CreateDirectory(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+
+    internal static OpenSshTools ResolveTools() => ResolveTools(
+        Environment.GetEnvironmentVariable("SURFUS_TEST_SSHD"),
+        Environment.GetEnvironmentVariable("PATH"),
+        FindRepoRoot(),
+        OperatingSystem.IsMacOS() ? OpenSshPlatform.MacOS : OperatingSystem.IsWindows() ? OpenSshPlatform.Windows : OpenSshPlatform.Linux,
+        IsExecutable,
+        Directory.Exists);
+
+    internal static OpenSshTools ResolveTools(
+        string? overridePath,
+        string? pathEnv,
+        string? repoRoot,
+        OpenSshPlatform platform,
+        Func<string, bool> isExecutable,
+        Func<string, bool> directoryExists)
+    {
+        var pathDirs = (pathEnv ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries);
+
         if (!string.IsNullOrEmpty(overridePath))
         {
-            if (!Path.IsPathFullyQualified(overridePath) || !File.Exists(overridePath))
-                throw new InvalidOperationException("SURFUS_TEST_SSHD must name an existing absolute sshd path.");
-            return overridePath;
+            if (!Path.IsPathFullyQualified(overridePath) || !isExecutable(overridePath))
+                throw new InvalidOperationException($"SURFUS_TEST_SSHD must name an executable absolute sshd path (got '{overridePath}').");
+            var overrideDir = Path.GetDirectoryName(overridePath)!;
+            var dirs = new[] { overrideDir }.Concat(pathDirs);
+            var keygen = FindOnPath(dirs, "ssh-keygen", isExecutable);
+            var agent = FindOnPath(dirs, "ssh-agent", isExecutable);
+            var add = FindOnPath(dirs, "ssh-add", isExecutable);
+            if (keygen == null || agent == null || add == null)
+                throw new InvalidOperationException(
+                    $"SURFUS_TEST_SSHD directory {overrideDir} and PATH must contain executable ssh-keygen, ssh-agent and ssh-add.");
+            return new OpenSshTools(overridePath, keygen, agent, add);
         }
 
-        foreach (var directory in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator))
+        var localBin = repoRoot == null ? null : Path.Combine(repoRoot, ".tools", "openssh", "bin");
+        if (localBin != null && directoryExists(localBin))
         {
-            if (string.IsNullOrEmpty(directory)) continue;
-            var candidate = Path.GetFullPath(Path.Combine(directory, "sshd"));
-            if (File.Exists(candidate)) return candidate;
+            var missing = RequiredTools.Where(tool => !isExecutable(Path.Combine(localBin, tool))).ToArray();
+            if (missing.Length > 0)
+                throw new InvalidOperationException(
+                    $"The OpenSSH install in {localBin} is incomplete or not executable (missing {string.Join(", ", missing)}). " +
+                    "Run `mise run install-openssh` to rebuild it.");
+            return ToolsFromDirectory(localBin);
         }
 
-        // macOS Homebrew
-        var brewPath = "/opt/homebrew/opt/openssh/sbin/sshd";
-        if (File.Exists(brewPath)) return brewPath;
+        // macOS system, Homebrew and conda builds use sandbox_init, which fails in the Kiro sandbox.
+        if (platform == OpenSshPlatform.MacOS)
+            throw new InvalidOperationException(
+                "No sandbox-disabled OpenSSH install was found. Run `mise run install-openssh` to build OpenSSH into .tools/openssh.");
 
-        // Intel Mac Homebrew
-        var brewIntelPath = "/usr/local/opt/openssh/sbin/sshd";
-        if (File.Exists(brewIntelPath)) return brewIntelPath;
+        foreach (var dir in pathDirs)
+            if (RuntimeTools.All(tool => isExecutable(Path.Combine(dir, tool))))
+                return ToolsFromDirectory(dir);
 
-        // Linux — system sshd
-        var linuxPath = "/usr/sbin/sshd";
-        if (File.Exists(linuxPath)) return linuxPath;
+        // Distro packages split sshd and the client tools across PATH directories or /usr/sbin.
+        var sshd = FindOnPath(pathDirs, "sshd", isExecutable);
+        if (sshd == null && platform != OpenSshPlatform.Windows && isExecutable("/usr/sbin/sshd"))
+            sshd = "/usr/sbin/sshd";
+        if (sshd != null)
+        {
+            var keygen = FindOnPath(pathDirs, "ssh-keygen", isExecutable);
+            var agent = FindOnPath(pathDirs, "ssh-agent", isExecutable);
+            var add = FindOnPath(pathDirs, "ssh-add", isExecutable);
+            if (keygen != null && agent != null && add != null)
+                return new OpenSshTools(sshd, keygen, agent, add);
+        }
 
+        throw new InvalidOperationException(
+            "OpenSSH was not found. Install OpenSSH or set SURFUS_TEST_SSHD to an executable sshd path.");
+    }
+
+    internal static bool IsExecutable(string path)
+    {
+        if (!File.Exists(path)) return false;
+        if (OperatingSystem.IsWindows()) return true;
+        var mode = File.GetUnixFileMode(path);
+        return (mode & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0;
+    }
+
+    private static OpenSshTools ToolsFromDirectory(string dir) => new(
+        Path.Combine(dir, "sshd"),
+        Path.Combine(dir, "ssh-keygen"),
+        Path.Combine(dir, "ssh-agent"),
+        Path.Combine(dir, "ssh-add"));
+
+    private static string? FindOnPath(IEnumerable<string> dirs, string tool, Func<string, bool> isExecutable)
+    {
+        foreach (var dir in dirs)
+        {
+            var candidate = Path.Combine(dir, tool);
+            if (isExecutable(candidate)) return candidate;
+        }
         return null;
     }
 
-    private static async Task RunAsync(string command, string args)
+    private static string? FindRepoRoot()
     {
-        var psi = new ProcessStartInfo(command, args)
+        foreach (var start in new[] { AppContext.BaseDirectory, Directory.GetCurrentDirectory() })
+        {
+            for (var dir = new DirectoryInfo(start); dir != null; dir = dir.Parent)
+            {
+                var isRepo = File.Exists(Path.Combine(dir.FullName, "mise.toml")) ||
+                    File.Exists(Path.Combine(dir.FullName, "Surfus.Shell.sln"));
+                if (isRepo && Directory.Exists(Path.Combine(dir.FullName, ".tools")))
+                    return dir.FullName;
+            }
+        }
+        return null;
+    }
+
+    private static async Task RunAsync(string command, IReadOnlyList<string> args)
+    {
+        var psi = new ProcessStartInfo(command)
         {
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
         };
-        var proc = Process.Start(psi) ?? throw new Exception($"Failed to run {command}");
-        await proc.WaitForExitAsync();
-        if (proc.ExitCode != 0)
+        foreach (var arg in args)
+            psi.ArgumentList.Add(arg);
+
+        using var proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to run {command}");
+        var stdout = proc.StandardOutput.ReadToEndAsync();
+        var stderr = proc.StandardError.ReadToEndAsync();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        try
         {
-            var err = await proc.StandardError.ReadToEndAsync();
-            throw new Exception($"{command} failed: {err}");
+            await proc.WaitForExitAsync(cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            KillAndDispose(proc);
+            throw new TimeoutException($"{command} timed out after 30s");
+        }
+
+        await stdout;
+        if (proc.ExitCode != 0)
+            throw new InvalidOperationException($"{command} failed (exit {proc.ExitCode}): {await stderr}");
+    }
+
+    private sealed class StderrSink
+    {
+        private readonly object _gate = new();
+        private readonly StringBuilder _text = new();
+
+        public void Add(string line)
+        {
+            lock (_gate) _text.AppendLine(line);
+        }
+
+        public string Text
+        {
+            get { lock (_gate) return _text.ToString(); }
         }
     }
 }
