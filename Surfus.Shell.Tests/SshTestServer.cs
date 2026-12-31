@@ -28,7 +28,8 @@ public sealed class SshTestServer : IAsyncDisposable
         string? macs = null,
         string user = "testuser",
         string pass = "testpass",
-        string? authorizedKeyPath = null
+        string? authorizedKeyPath = null,
+        string? originatorLogPath = null
     )
     {
         var serverPath = FindServerBinary();
@@ -42,6 +43,8 @@ public sealed class SshTestServer : IAsyncDisposable
             args += $" --macs {macs}";
         if (authorizedKeyPath != null)
             args += $" --authorized-key {authorizedKeyPath}";
+        if (originatorLogPath != null)
+            args += $" --originator-log \"{originatorLogPath}\"";
 
         var psi = new ProcessStartInfo(serverPath, args)
         {

@@ -38,6 +38,7 @@ func main() {
 	ciphers := flag.String("ciphers", "", "comma-separated ciphers (empty = all supported)")
 	macs := flag.String("macs", "", "comma-separated MACs (empty = all supported)")
 	authorizedKey := flag.String("authorized-key", "", "path to authorized public key file for publickey auth")
+	originatorLog := flag.String("originator-log", "", "path to append direct-tcpip originator address and port")
 	flag.Parse()
 
 	signer := generateHostKey(*hostKeyType)
@@ -138,11 +139,11 @@ func main() {
 				continue
 			}
 		}
-		go handleConn(conn, config, *shellMode)
+		go handleConn(conn, config, *shellMode, *originatorLog)
 	}
 }
 
-func handleConn(conn net.Conn, config *ssh.ServerConfig, shellMode string) {
+func handleConn(conn net.Conn, config *ssh.ServerConfig, shellMode string, originatorLog string) {
 	defer conn.Close()
 
 	sshConn, chans, reqs, err := ssh.NewServerConn(conn, config)
@@ -163,7 +164,7 @@ func handleConn(conn net.Conn, config *ssh.ServerConfig, shellMode string) {
 			}
 			go handleSession(channel, requests, shellMode)
 		case "direct-tcpip":
-			go handleDirectTcpIp(newChannel)
+			go handleDirectTcpIp(newChannel, originatorLog)
 		default:
 			newChannel.Reject(ssh.UnknownChannelType, "unknown channel type")
 		}
@@ -226,18 +227,24 @@ func parsePtyModes(payload []byte) []byte {
 
 // --- Direct TCP/IP forwarding: connects to the requested host:port ---
 
-func handleDirectTcpIp(newChannel ssh.NewChannel) {
+func handleDirectTcpIp(newChannel ssh.NewChannel, originatorLog string) {
 	// Parse the direct-tcpip payload: host(string), port(uint32), originator(string), originatorPort(uint32)
 	type directTcpIpMsg struct {
-		Host          string
-		Port          uint32
-		OriginatorIP  string
+		Host           string
+		Port           uint32
+		OriginatorIP   string
 		OriginatorPort uint32
 	}
 	var msg directTcpIpMsg
 	if err := ssh.Unmarshal(newChannel.ExtraData(), &msg); err != nil {
 		newChannel.Reject(ssh.ConnectionFailed, "failed to parse direct-tcpip request")
 		return
+	}
+	if originatorLog != "" {
+		if f, err := os.OpenFile(originatorLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644); err == nil {
+			fmt.Fprintf(f, "ORIGINATOR:%s:%d\n", msg.OriginatorIP, msg.OriginatorPort)
+			f.Close()
+		}
 	}
 
 	dest := net.JoinHostPort(msg.Host, fmt.Sprintf("%d", msg.Port))

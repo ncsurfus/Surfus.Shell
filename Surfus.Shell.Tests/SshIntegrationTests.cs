@@ -19,6 +19,22 @@ public class SshIntegrationTests
         return Encoding.UTF8.GetString(ms.ToArray());
     }
 
+    private static async Task<string> ReadUntilAsync(Stream stream, string marker, CancellationToken ct)
+    {
+        var output = new StringBuilder();
+        var buf = new byte[4096];
+        while (!output.ToString().Contains(marker))
+        {
+            var n = await stream.ReadAsync(buf.AsMemory(), ct);
+            if (n == 0)
+            {
+                break;
+            }
+            output.Append(Encoding.UTF8.GetString(buf, 0, n));
+        }
+        return output.ToString();
+    }
+
     // --- Auth ---
 
     [Fact]
@@ -157,15 +173,13 @@ public class SshIntegrationTests
         await client.AuthenticateAsync(User, Pass, Timeout());
         var terminal = await client.CreateTerminalAsync(Timeout());
         // Read initial prompt
-        var buf = new byte[4096];
-        await terminal.StandardOutput.ReadAsync(buf, 0, buf.Length, Timeout());
+        await ReadUntilAsync(terminal.StandardOutput, "$ ", Timeout());
         // Send window-change and verify the terminal still works
         await terminal.SendWindowChangeAsync(120, 40, Timeout());
         var data = Encoding.UTF8.GetBytes("hello\n");
         await terminal.StandardInput.WriteAsync(data, 0, data.Length, Timeout());
         await terminal.StandardInput.FlushAsync(Timeout());
-        var n = await terminal.StandardOutput.ReadAsync(buf, 0, buf.Length, Timeout());
-        var output = Encoding.UTF8.GetString(buf, 0, n);
+        var output = await ReadUntilAsync(terminal.StandardOutput, "hello", Timeout());
         Assert.Contains("hello", output);
     }
 

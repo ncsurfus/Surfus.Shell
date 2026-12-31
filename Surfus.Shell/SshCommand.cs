@@ -14,12 +14,17 @@ namespace Surfus.Shell
     {
         private readonly SshChannel _channel;
         private State _commandState;
+        private int _pseudoTerminalRequested;
 
         /// <summary>
         /// When true, stderr data is interleaved into StandardOutput.
         /// Must be set before calling StartAsync.
         /// </summary>
-        public bool CombineStderr { get; init; }
+        public bool CombineStderr
+        {
+            get => _channel.CombineStderr;
+            init => _channel.CombineStderr = value;
+        }
 
         /// <summary>
         /// Writable stream to send data to the remote process stdin.
@@ -55,13 +60,18 @@ namespace Surfus.Shell
 
         /// <summary>
         /// Optionally requests a pseudo-terminal before starting the command.
-        /// Must be called after OpenAsync and before StartAsync.
+        /// Can be called at most once, after OpenAsync and before StartAsync.
         /// </summary>
         public async Task RequestPseudoTerminalAsync(CancellationToken cancellationToken, TerminalOptions? options = null)
         {
             if (_commandState != State.Opened)
             {
                 throw new Exception("Command is not opened.");
+            }
+
+            if (Interlocked.Exchange(ref _pseudoTerminalRequested, 1) != 0)
+            {
+                throw new Exception("Pseudo-terminal was already requested.");
             }
 
             var opts = options ?? new TerminalOptions();

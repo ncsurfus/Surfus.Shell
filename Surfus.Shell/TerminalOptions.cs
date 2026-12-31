@@ -85,17 +85,11 @@ namespace Surfus.Shell
             if (OutputNewlineTranslation.HasValue)
                 modes.Add(new TerminalMode(OpOnlcr, OutputNewlineTranslation.Value ? 1u : 0u));
 
-            if (modes.Count == 0)
-                return ReadOnlyMemory<byte>.Empty;
-
             return Encode(modes);
         }
 
         private static ReadOnlyMemory<byte> Encode(IReadOnlyList<TerminalMode> modes)
         {
-            if (modes.Count == 0)
-                return ReadOnlyMemory<byte>.Empty;
-
             var buf = new byte[modes.Count * 5 + 1];
             var pos = 0;
             foreach (var mode in modes)
@@ -104,7 +98,7 @@ namespace Surfus.Shell
                 BinaryPrimitives.WriteUInt32BigEndian(buf.AsSpan(pos), mode.Value);
                 pos += 4;
             }
-            buf[pos] = 0; // TTY_OP_END
+            buf[pos] = OpEnd;
             return buf;
         }
     }

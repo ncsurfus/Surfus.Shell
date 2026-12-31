@@ -29,10 +29,10 @@ public class TerminalOptionsTests
     }
 
     [Fact]
-    public void BuildTerminalModes_NoModesSet_ReturnsEmpty()
+    public void BuildTerminalModes_NoModesSet_ReturnsTerminatorOnly()
     {
         var options = new TerminalOptions();
-        Assert.True(options.BuildTerminalModes().IsEmpty);
+        Assert.Equal(new byte[] { 0 }, options.BuildTerminalModes().ToArray());
     }
 
     [Fact]
@@ -126,14 +126,14 @@ public class TerminalOptionsTests
     }
 
     [Fact]
-    public void BuildTerminalModes_RawTerminalModesEmpty_ReturnsEmpty()
+    public void BuildTerminalModes_RawTerminalModesEmpty_ReturnsTerminatorOnly()
     {
         var options = new TerminalOptions
         {
             RawTerminalModes = Array.Empty<TerminalMode>(),
             Echo = true, // should be ignored — Raw takes precedence even when empty
         };
-        Assert.True(options.BuildTerminalModes().IsEmpty);
+        Assert.Equal(new byte[] { 0 }, options.BuildTerminalModes().ToArray());
     }
 
     [Fact]
@@ -165,13 +165,22 @@ public class TerminalModeIntegrationTests
 
     private static async Task<string> ReadInitialOutput(SshTerminal terminal, CancellationToken ct)
     {
+        var output = new StringBuilder();
         var buf = new byte[4096];
-        var n = await terminal.StandardOutput.ReadAsync(buf, 0, buf.Length, ct);
-        return Encoding.UTF8.GetString(buf, 0, n);
+        while (!output.ToString().Contains("$ "))
+        {
+            var n = await terminal.StandardOutput.ReadAsync(buf.AsMemory(), ct);
+            if (n == 0)
+            {
+                break;
+            }
+            output.Append(Encoding.UTF8.GetString(buf, 0, n));
+        }
+        return output.ToString();
     }
 
     [Fact]
-    public async Task Terminal_NoModes_ServerReceivesEmptyModes()
+    public async Task Terminal_NoModes_ServerReceivesTerminatorOnly()
     {
         await using var server = await SshTestServer.StartAsync(shellMode: "echo");
         await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
@@ -182,7 +191,7 @@ public class TerminalModeIntegrationTests
         var output = await ReadInitialOutput(terminal, Timeout());
 
         Assert.True(terminal.IsOpen);
-        Assert.DoesNotContain("TERMMODES:", output);
+        Assert.Contains("TERMMODES:00\r\n", output);
         Assert.Contains("$ ", output);
     }
 

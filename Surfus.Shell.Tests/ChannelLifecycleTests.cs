@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using Surfus.Shell.Exceptions;
 using Surfus.Shell.Messages;
 using Surfus.Shell.Messages.Channel;
 using Surfus.Shell.Messages.Channel.Open;
@@ -125,5 +126,39 @@ public class ChannelLifecycleTests
         var adjust = Assert.IsType<ChannelWindowAdjust>(Assert.Single(sent));
         Assert.Equal(7u, adjust.RecipientChannel);
         Assert.Equal((uint)halfWindow, adjust.BytesToAdd);
+    }
+
+    [Fact]
+    public async Task ProcessMessage_NonChannelShortMessage_ReturnsFalse()
+    {
+        var (channel, _) = await OpenTestChannelAsync();
+
+        using var message = CreateMessage(MessageType.SSH_MSG_REQUEST_FAILURE, ReadOnlySpan<byte>.Empty);
+
+        Assert.False(await ((IMessageHandler)channel).ProcessMessageAsync(message));
+    }
+
+    [Theory]
+    [InlineData(MessageType.SSH_MSG_CHANNEL_OPEN)]
+    [InlineData((MessageType)101)]
+    public async Task ProcessMessage_NonChannelTypeWithMatchingBytes_ReturnsFalse(MessageType type)
+    {
+        var channel = new SshChannel(1);
+
+        var payload = new byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(payload, channel.ClientId);
+
+        using var message = CreateMessage(type, payload);
+
+        Assert.False(await ((IMessageHandler)channel).ProcessMessageAsync(message));
+    }
+
+    [Fact]
+    public async Task ProcessMessage_ChannelMessageShorterThanRecipient_ThrowsSshException()
+    {
+        var (channel, _) = await OpenTestChannelAsync();
+        using var message = CreateMessage(MessageType.SSH_MSG_CHANNEL_DATA, new byte[] { 1, 2 });
+
+        await Assert.ThrowsAsync<SshException>(async () => await ((IMessageHandler)channel).ProcessMessageAsync(message));
     }
 }
