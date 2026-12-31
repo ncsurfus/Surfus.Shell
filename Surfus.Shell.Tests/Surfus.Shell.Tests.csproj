@@ -22,8 +22,32 @@
     <Using Include="Xunit" />
   </ItemGroup>
 
-  <!-- Build the Go test SSH server before running tests -->
-  <Target Name="BuildGoTestServer" BeforeTargets="Build">
-    <Exec Command="mise exec -- go build -o testserver ." WorkingDirectory="$(MSBuildProjectDirectory)/testserver" />
+  <PropertyGroup>
+    <GoTestServerDir>$(MSBuildProjectDirectory)/testserver</GoTestServerDir>
+    <GoTestServerBinary>$(GoTestServerDir)/testserver</GoTestServerBinary>
+    <GoTestServerBinary Condition="$([MSBuild]::IsOSPlatform('Windows'))">$(GoTestServerBinary).exe</GoTestServerBinary>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <GoTestServerSource Include="$(GoTestServerDir)/*.go" />
+  </ItemGroup>
+
+  <!-- Tests spawn this Go SSH fixture binary. -->
+  <Target Name="BuildGoTestServer"
+          BeforeTargets="Build"
+          Inputs="$(GoTestServerDir)/go.mod;$(GoTestServerDir)/go.sum;@(GoTestServerSource)"
+          Outputs="$(GoTestServerBinary)">
+    <Exec Command="command -v mise &gt;/dev/null 2&gt;&amp;1 || { echo 'error: mise not found. Install mise (https://mise.jdx.dev) and run: mise install' &gt;&amp;2; exit 1; }; mise exec -- go version &gt;/dev/null 2&gt;&amp;1 || { echo 'error: Go toolchain unavailable through mise. Run: mise install (or mise trust if the config is untrusted)' &gt;&amp;2; exit 1; }"
+          Condition="!$([MSBuild]::IsOSPlatform('Windows'))"
+          WorkingDirectory="$(GoTestServerDir)" />
+    <Exec Command="where mise &gt;nul 2&gt;nul || (echo error: mise not found. Install mise and run: mise install 1&gt;&amp;2 &amp; exit /b 1)"
+          Condition="$([MSBuild]::IsOSPlatform('Windows'))"
+          WorkingDirectory="$(GoTestServerDir)" />
+    <Exec Command="mise exec -- go version &gt;nul 2&gt;nul || (echo error: Go toolchain unavailable through mise. Run: mise install and mise trust as needed 1&gt;&amp;2 &amp; exit /b 1)"
+          Condition="$([MSBuild]::IsOSPlatform('Windows'))"
+          WorkingDirectory="$(GoTestServerDir)" />
+    <Exec Command="mise exec -- go build -o &quot;$(GoTestServerBinary)&quot; ."
+          WorkingDirectory="$(GoTestServerDir)"
+          EnvironmentVariables="GOTOOLCHAIN=local" />
   </Target>
 </Project>

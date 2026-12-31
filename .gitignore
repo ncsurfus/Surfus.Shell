@@ -8,7 +8,6 @@ packages/
 PublishProfiles
 Surfus.Shell/Properties/
 publish/
-*.user
 *.psess
 *.vsp
 .vscode/
@@ -19,3 +18,5 @@ Surfus.Shell.Tests/testserver/server_*.txt
 /testserver.exe
 /reviews
 results/
+TestResults/
+Surfus.Shell.Benchmarks/BenchmarkDotNet.Artifacts/
