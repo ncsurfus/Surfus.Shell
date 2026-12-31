@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace Surfus.Shell.Tests;
 
@@ -34,46 +35,127 @@ public sealed class SshTestServer : IAsyncDisposable
     {
         var serverPath = FindServerBinary();
 
-        var args = $"--timeout 30 --hostkey {hostKey} --shell {shellMode} --user {user} --pass {pass}";
-        if (kex != null)
-            args += $" --kex {kex}";
-        if (ciphers != null)
-            args += $" --ciphers {ciphers}";
-        if (macs != null)
-            args += $" --macs {macs}";
-        if (authorizedKeyPath != null)
-            args += $" --authorized-key {authorizedKeyPath}";
-        if (originatorLogPath != null)
-            args += $" --originator-log \"{originatorLogPath}\"";
-
-        var psi = new ProcessStartInfo(serverPath, args)
+        var psi = new ProcessStartInfo(serverPath)
         {
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
             CreateNoWindow = true,
         };
+        psi.ArgumentList.Add("--timeout");
+        psi.ArgumentList.Add("30");
+        psi.ArgumentList.Add("--hostkey");
+        psi.ArgumentList.Add(hostKey);
+        psi.ArgumentList.Add("--shell");
+        psi.ArgumentList.Add(shellMode);
+        psi.ArgumentList.Add("--user");
+        psi.ArgumentList.Add(user);
+        psi.ArgumentList.Add("--pass");
+        psi.ArgumentList.Add(pass);
+
+        if (kex != null)
+        {
+            psi.ArgumentList.Add("--kex");
+            psi.ArgumentList.Add(kex);
+        }
+        if (ciphers != null)
+        {
+            psi.ArgumentList.Add("--ciphers");
+            psi.ArgumentList.Add(ciphers);
+        }
+        if (macs != null)
+        {
+            psi.ArgumentList.Add("--macs");
+            psi.ArgumentList.Add(macs);
+        }
+        if (authorizedKeyPath != null)
+        {
+            psi.ArgumentList.Add("--authorized-key");
+            psi.ArgumentList.Add(authorizedKeyPath);
+        }
+        if (originatorLogPath != null)
+        {
+            psi.ArgumentList.Add("--originator-log");
+            psi.ArgumentList.Add(originatorLogPath);
+        }
 
         var process = Process.Start(psi) ?? throw new Exception("Failed to start test SSH server");
 
-        int port = 0;
-        string fingerprint = "";
-
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        for (var i = 0; i < 2; i++)
+        var stderr = new StringBuilder();
+        var stderrClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        process.ErrorDataReceived += (_, e) =>
         {
-            var line = await process.StandardOutput.ReadLineAsync(cts.Token) ?? throw new Exception("Test SSH server exited unexpectedly");
+            if (e.Data == null)
+            {
+                stderrClosed.TrySetResult();
+                return;
+            }
+            lock (stderr)
+                stderr.AppendLine(e.Data);
+        };
+        process.BeginErrorReadLine();
 
-            if (line.StartsWith("LISTENING:"))
-                port = int.Parse(line["LISTENING:".Length..]);
-            else if (line.StartsWith("HOSTKEY:"))
-                fingerprint = line["HOSTKEY:".Length..];
+        string StderrText()
+        {
+            lock (stderr)
+                return stderr.ToString();
         }
 
-        if (port == 0)
-            throw new Exception("Failed to read port from test SSH server");
+        try
+        {
+            int port = 0;
+            string fingerprint = "";
 
-        return new SshTestServer(process, port, fingerprint);
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            try
+            {
+                for (var i = 0; i < 2; i++)
+                {
+                    var line = await process.StandardOutput.ReadLineAsync(cts.Token);
+                    if (line == null)
+                        throw new Exception("Test SSH server exited unexpectedly");
+
+                    if (line.StartsWith("LISTENING:"))
+                        port = int.Parse(line["LISTENING:".Length..]);
+                    else if (line.StartsWith("HOSTKEY:"))
+                        fingerprint = line["HOSTKEY:".Length..];
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw new TimeoutException("Timed out waiting for test SSH server to start");
+            }
+
+            if (port == 0)
+                throw new Exception("Failed to read port from test SSH server");
+
+            return new SshTestServer(process, port, fingerprint);
+        }
+        catch (Exception ex)
+        {
+            try
+            {
+                if (!process.HasExited)
+                    process.Kill(entireProcessTree: true);
+            }
+            catch { }
+
+            try
+            {
+                await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            catch { }
+
+            try
+            {
+                await stderrClosed.Task.WaitAsync(TimeSpan.FromSeconds(1));
+            }
+            catch { }
+
+            var capturedStderr = StderrText();
+            process.Dispose();
+            throw new Exception($"Test SSH server failed to start: {ex.Message}\nstderr:\n{capturedStderr}", ex);
+        }
     }
 
     public async ValueTask DisposeAsync()

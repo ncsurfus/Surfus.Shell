@@ -7,6 +7,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/binary"
 	"encoding/pem"
 	"flag"
 	"fmt"
@@ -171,36 +172,111 @@ func handleConn(conn net.Conn, config *ssh.ServerConfig, shellMode string, origi
 	}
 }
 
-func handleSession(channel ssh.Channel, requests <-chan *ssh.Request, shellMode string) {
-	defer channel.Close()
+// serializedChannel serializes writes because x/crypto/ssh's WriteExtended
+// reuses a per-stream packet buffer that is not safe for concurrent writers.
+type serializedChannel struct {
+	ssh.Channel
+	mu       sync.Mutex
+	stderrMu sync.Mutex
+}
 
+func (c *serializedChannel) Write(data []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Channel.Write(data)
+}
+
+func (c *serializedChannel) Stderr() io.ReadWriter {
+	return &serializedWriter{ReadWriter: c.Channel.Stderr(), mu: &c.stderrMu}
+}
+
+type serializedWriter struct {
+	io.ReadWriter
+	mu *sync.Mutex
+}
+
+func (w *serializedWriter) Write(data []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.ReadWriter.Write(data)
+}
+
+func handleSession(channel ssh.Channel, requests <-chan *ssh.Request, shellMode string) {
+	ch := &serializedChannel{Channel: channel}
 	var termModes []byte
-	for req := range requests {
-		switch req.Type {
-		case "pty-req":
-			termModes = parsePtyModes(req.Payload)
-			req.Reply(true, nil)
-		case "shell":
-			req.Reply(true, nil)
-			switch shellMode {
-			case "cisco":
-				runCiscoShell(channel)
-			default:
-				runEchoShell(channel, termModes)
-			}
-			return
-		case "exec":
-			req.Reply(true, nil)
-			handleExec(channel, req.Payload)
-			return
-		case "subsystem":
-			req.Reply(false, nil)
-		default:
-			if req.WantReply {
+	started := false
+	done := make(chan struct{})
+	var once sync.Once
+	finish := func() { once.Do(func() { close(done) }) }
+
+	// Keep reading requests while the shell or command runs so later
+	// window-change and env requests are still handled.
+	go func() {
+		for req := range requests {
+			switch req.Type {
+			case "pty-req":
+				termModes = parsePtyModes(req.Payload)
+				req.Reply(true, nil)
+			case "env":
+				if req.WantReply {
+					req.Reply(true, nil)
+				}
+			case "window-change":
+				cols, rows := parseWindowChange(req.Payload)
+				ch.Write([]byte(fmt.Sprintf("RESIZE:%dx%d\r\n", cols, rows)))
+				if req.WantReply {
+					req.Reply(true, nil)
+				}
+			case "shell":
+				if started {
+					req.Reply(false, nil)
+					continue
+				}
+				started = true
+				req.Reply(true, nil)
+				modes := termModes
+				go func() {
+					defer finish()
+					switch shellMode {
+					case "cisco":
+						runCiscoShell(ch)
+					default:
+						runEchoShell(ch, modes)
+					}
+				}()
+			case "exec":
+				if started {
+					req.Reply(false, nil)
+					continue
+				}
+				started = true
+				req.Reply(true, nil)
+				payload := req.Payload
+				go func() {
+					defer finish()
+					handleExec(ch, payload)
+				}()
+			case "subsystem":
 				req.Reply(false, nil)
+			default:
+				if req.WantReply {
+					req.Reply(false, nil)
+				}
 			}
 		}
+		finish()
+	}()
+
+	<-done
+	ch.Close()
+}
+
+// RFC 4254 encodes window width before height.
+func parseWindowChange(payload []byte) (uint32, uint32) {
+	if len(payload) < 8 {
+		return 0, 0
 	}
+	return binary.BigEndian.Uint32(payload[0:4]), binary.BigEndian.Uint32(payload[4:8])
 }
 
 // parsePtyModes extracts the encoded terminal modes bytes from a pty-req payload.
@@ -292,24 +368,53 @@ func runEchoShell(ch ssh.Channel, termModes []byte) {
 
 	buf := make([]byte, 4096)
 	var line strings.Builder
+	pendingCR := false
+	handleLine := func() bool {
+		cmd := strings.TrimSpace(line.String())
+		line.Reset()
+		if cmd == "exit" {
+			ch.Write([]byte("\r\nbye\r\n"))
+			ch.SendRequest("exit-status", false, ssh.Marshal(struct{ S uint32 }{0}))
+			return false
+		}
+		ch.Write([]byte("\r\n$ "))
+		return true
+	}
+
 	for {
 		n, err := ch.Read(buf)
-		if err != nil {
-			return
-		}
-		data := string(buf[:n])
-		ch.Write(buf[:n]) // echo
-
-		line.WriteString(data)
-		if strings.Contains(data, "\n") || strings.Contains(data, "\r") {
-			cmd := strings.TrimSpace(line.String())
-			line.Reset()
-			if cmd == "exit" {
-				ch.Write([]byte("\r\nbye\r\n"))
-				ch.SendRequest("exit-status", false, ssh.Marshal(struct{ S uint32 }{0}))
-				return
+		if n > 0 {
+			ch.Write(buf[:n])
+			for _, b := range buf[:n] {
+				if pendingCR {
+					pendingCR = false
+					if b == '\n' {
+						if !handleLine() {
+							return
+						}
+						continue
+					}
+					if !handleLine() {
+						return
+					}
+				}
+				switch b {
+				case '\r':
+					pendingCR = true
+				case '\n':
+					if !handleLine() {
+						return
+					}
+				default:
+					line.WriteByte(b)
+				}
 			}
-			ch.Write([]byte("\r\n$ "))
+		}
+		if err != nil {
+			if pendingCR {
+				handleLine()
+			}
+			return
 		}
 	}
 }
@@ -466,12 +571,23 @@ func handleExec(ch ssh.Channel, payload []byte) {
 	go func() { defer wg.Done(); io.Copy(ch, stdout) }()
 	go func() { defer wg.Done(); io.Copy(ch.Stderr(), stderr) }()
 	wg.Wait()
-	cmd.Wait()
-	stdin.Close() // Ensure stdin goroutine terminates if channel hasn't sent EOF
+	waitErr := cmd.Wait()
+	// Keep stdin open until the output pipes finish so uploads such as
+	// `cat > /dev/null` can stream until the client sends EOF.
+	stdin.Close()
 
-	exitCode := uint32(0)
-	if cmd.ProcessState != nil && !cmd.ProcessState.Success() {
-		exitCode = 1
+	exitCode := uint32(255)
+	if cmd.ProcessState != nil {
+		if ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			exitCode = uint32(128 + int(ws.Signal()))
+		} else if code := cmd.ProcessState.ExitCode(); code >= 0 {
+			exitCode = uint32(code)
+		}
+	}
+	if waitErr != nil {
+		if _, ok := waitErr.(*exec.ExitError); !ok {
+			log.Printf("command wait error: %v", waitErr)
+		}
 	}
 	ch.SendRequest("exit-status", false, ssh.Marshal(struct{ S uint32 }{exitCode}))
 }
