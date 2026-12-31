@@ -6,6 +6,7 @@ go = "1.26.5"
 
 [env]
 MISE_CONDA_CHANNEL = "conda-forge"
+GOTOOLCHAIN = "local"
 _.path = ["./.tools/openssh/bin"]
 
 [tasks.install-openssh]

@@ -217,8 +217,12 @@ mise run install-openssh
 GOTOOLCHAIN=local mise exec -- dotnet test --verbosity normal
 ```
 
-The suite uses both a Go SSH fixture and a real OpenSSH server. Unix commands are required. Linux, Intel macOS and WSL require separate validation.
+The suite uses both a Go SSH fixture and a real OpenSSH server. Unix commands are required. CI runs the full suite on `ubuntu-latest`; Intel macOS and WSL have not been validated.
 
 On macOS, install the Xcode Command Line Tools once before running the setup commands: `xcode-select --install`. This provides clang, make and the SDK headers OpenSSH builds against. OpenSSL 3 from Homebrew is optional; without it the build uses the system LibreSSL.
 
-The suite uses OpenSSH, including sshd, ssh-agent and ssh-add, from mise. On macOS, `mise run install-openssh` builds the pinned OpenSSH version with `--with-sandbox=no` into `.tools/openssh` and puts it first on `PATH`, because the macOS seatbelt sandbox used by some agents denies sshd's nested `sandbox_init()` call. On Linux the task is a no-op and the mise-managed or system OpenSSH is used. The task is also what installs the macOS binaries, so run it after a clean `mise install`. It starts a local SSH server and requires loopback networking, local authentication and PTY support. The conda package pin does not lock its dependencies. Native Windows support has not been verified.
+The suite uses OpenSSH, including sshd, ssh-agent and ssh-add, from mise. On macOS, `mise run install-openssh` builds the pinned OpenSSH version with `--with-sandbox=no` into `.tools/openssh`, because the macOS seatbelt sandbox used by some agents denies sshd's nested `sandbox_init()` call. On Linux the task is a no-op and the mise-managed or system OpenSSH is used. The task is also what installs the macOS binaries, so run it after a clean `mise install`.
+
+The OpenSSH tests look up `sshd` in this order: the `SURFUS_TEST_SSHD` environment variable (an absolute path to an executable `sshd`); then `.tools/openssh/bin` when it holds an executable `sshd`, using the matching `ssh-keygen`, `ssh`, `ssh-agent` and `ssh-add` from that prefix; then the first executable `sshd` on `PATH`; then the usual Homebrew and system locations. `mise.toml` and CI both set `GOTOOLCHAIN=local`, so Go uses the mise-installed toolchain and never downloads another one.
+
+The OpenSSH tests start a local SSH server and require loopback networking, local authentication and PTY support. They log in as the current OS user, so that account must be a valid local login. The conda package pin does not lock its dependencies. Native Windows support has not been verified.
