@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -181,30 +181,28 @@ namespace Surfus.Shell
         public async Task<string> ExpectAsync(string plainText, CancellationToken cancellationToken)
         {
             var matchBytes = Encoding.UTF8.GetBytes(plainText);
-
-            // Check if the match is already in the buffer.
-            int index;
-            if ((index = _buffer.Span.IndexOf(matchBytes)) != -1)
+            while (true)
             {
-                _buffer = _buffer.Slice(0, index + matchBytes.Length);
-                return Encoding.UTF8.GetString(_buffer.Span.Slice(index, matchBytes.Length));
-            }
+                var index = _buffer.Span.IndexOf(matchBytes);
+                if (index != -1)
+                {
+                    var end = index + matchBytes.Length;
+                    var result = Encoding.UTF8.GetString(_buffer.Span.Slice(0, end));
+                    _buffer = _buffer.Slice(end);
+                    return result;
+                }
 
-            // Write data into a memory stream. The code must ensure that any data ends up in the _buffer.
-            // In the event of a Cancellation, all data should be in _buffer, so the caller could further
-            // get the data.
-            using var memory = new MemoryStream();
-            memory.Write(_buffer.Span);
-            while ((index = _buffer.Span.IndexOf(matchBytes)) != -1)
-            {
                 var newData = await _channel.ReadDataAsync(cancellationToken).ConfigureAwait(false);
-                memory.Write(newData.Span);
-                memory.TryGetBuffer(out var bufferSegment);
-                _buffer = bufferSegment.AsMemory();
+                if (newData.IsEmpty)
+                {
+                    throw new EndOfStreamException("Channel closed before expected text was received.");
+                }
+
+                var combined = new byte[_buffer.Length + newData.Length];
+                _buffer.Span.CopyTo(combined);
+                newData.Span.CopyTo(combined.AsSpan(_buffer.Length));
+                _buffer = combined;
             }
-            var data = _buffer.Slice(0, index + matchBytes.Length);
-            _buffer = _buffer.Slice(index + matchBytes.Length);
-            return Encoding.UTF8.GetString(data.Span);
         }
 
         /// <summary>
