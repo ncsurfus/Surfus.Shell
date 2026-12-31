@@ -68,7 +68,7 @@ namespace Surfus.Shell
         private readonly CancellationTokenSource _closeCts = new();
 
         /// <summary>
-        /// _stream holds the underlying stream for the SSH connection.
+        /// _stream holds the transport stream for the SSH connection, wrapped for read buffering.
         /// </summary>
         private Stream? _stream;
 
@@ -727,7 +727,7 @@ namespace Surfus.Shell
         private async Task<string> ExchangeVersionAsync(CancellationToken cancellationToken)
         {
             var (stream, onCloseAsync) = await _streamFactory(cancellationToken).ConfigureAwait(false);
-            _stream = stream;
+            _stream = new TransportReadStream(stream); // Read-ahead so each packet's header and body share one read.
             _onCloseAsync = onCloseAsync;
 
             var result = await SshVersionExchange.ExchangeAsync(
