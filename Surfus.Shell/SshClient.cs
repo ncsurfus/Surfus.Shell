@@ -476,20 +476,21 @@ namespace Surfus.Shell
         {
             lock (_handlerLock)
             {
-                foreach (var handler in _handlers)
+                for (var i = 0; i < _handlers.Count; i++)
                 {
-                    if (handler.Channel.Reader == channelReader)
+                    if (_handlers[i].Channel.Reader == channelReader)
                     {
-                        _handlers = _handlers.Remove(handler);
+                        _handlers[i].Channel.Writer.TryComplete();
+                        _handlers = _handlers.RemoveAt(i);
+                        break;
                     }
-                    return;
                 }
             }
         }
 
         internal void CleanupHandlers(Exception ex)
         {
-            lock (_handlers)
+            lock (_handlerLock)
             {
                 foreach (var handler in _handlers)
                 {
