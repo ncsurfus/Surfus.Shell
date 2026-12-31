@@ -99,8 +99,38 @@ namespace Surfus.Shell
         /// <param name="cancellationToken">Cancellation token.</param>
         public async Task DownloadAsync(string remotePath, string localPath, CancellationToken cancellationToken = default)
         {
-            await using var stream = File.Create(localPath);
-            await DownloadAsync(remotePath, stream, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var directory = Path.GetDirectoryName(localPath);
+            if (string.IsNullOrEmpty(directory))
+            {
+                directory = ".";
+            }
+
+            // Download into a temp file beside the destination and move it into place only once the transfer succeeds,
+            // so a failed, cancelled, or truncated download never truncates or overwrites an existing local file.
+            var tempPath = Path.Combine(directory, $".{Path.GetFileName(localPath)}.{Guid.NewGuid():N}.tmp");
+            try
+            {
+                await using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, useAsync: true))
+                {
+                    await DownloadAsync(remotePath, stream, cancellationToken).ConfigureAwait(false);
+                }
+
+                File.Move(tempPath, localPath, overwrite: true);
+            }
+            catch
+            {
+                try
+                {
+                    File.Delete(tempPath);
+                }
+                catch
+                {
+                    // Preserve the original exception if cleanup fails.
+                }
+                throw;
+            }
         }
 
         /// <summary>
@@ -156,9 +186,14 @@ namespace Surfus.Shell
                 // Read completion byte (0x00)
                 var completionBuf = new byte[1];
                 var n = await command.StandardOutput.ReadAsync(completionBuf, cancellationToken).ConfigureAwait(false);
-                if (n == 1 && completionBuf[0] != 0)
+                if (n == 0)
                 {
-                    throw new SshException("SCP transfer failed: remote error.");
+                    throw new SshException("Connection closed before SCP transfer completed.");
+                }
+                if (completionBuf[0] != 0)
+                {
+                    var msg = await ReadLineAsync(command.StandardOutput, cancellationToken).ConfigureAwait(false);
+                    throw new SshException($"SCP error: {msg}");
                 }
 
                 // Acknowledge completion
