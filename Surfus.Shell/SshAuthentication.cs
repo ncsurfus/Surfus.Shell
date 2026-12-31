@@ -28,7 +28,7 @@ namespace Surfus.Shell
         internal async Task LoginAsync(string username, IAuthMethod method, CancellationToken cancellationToken)
         {
             await EnsureServiceAcceptedAsync(cancellationToken).ConfigureAwait(false);
-            await AuthenticateWithMethodAsync(username, method, cancellationToken).ConfigureAwait(false);
+            await AuthenticateWithMethodAsync(username, method, isLastMethod: true, cancellationToken).ConfigureAwait(false);
         }
 
         internal async Task LoginAsync(string username, IReadOnlyList<IAuthMethod> methods, CancellationToken cancellationToken)
@@ -43,12 +43,10 @@ namespace Surfus.Shell
             for (var i = 0; i < methods.Count; i++)
             {
                 var isLast = i == methods.Count - 1;
-                try
+                if (await AuthenticateWithMethodAsync(username, methods[i], isLast, cancellationToken).ConfigureAwait(false))
                 {
-                    await AuthenticateWithMethodAsync(username, methods[i], cancellationToken).ConfigureAwait(false);
                     return;
                 }
-                catch (SshInvalidCredentials) when (!isLast) { }
             }
         }
 
@@ -70,9 +68,27 @@ namespace Surfus.Shell
             _serviceAccepted = true;
         }
 
-        private async Task AuthenticateWithMethodAsync(string username, IAuthMethod method, CancellationToken cancellationToken)
+        /// <summary>
+        /// Runs one authentication method. Returns true on success, or false when the
+        /// method failed and another method may be tried. Throws when this is the last method.
+        /// </summary>
+        private async Task<bool> AuthenticateWithMethodAsync(
+            string username,
+            IAuthMethod method,
+            bool isLastMethod,
+            CancellationToken cancellationToken
+        )
         {
-            var request = await method.CreateRequestAsync(username, cancellationToken).ConfigureAwait(false);
+            IClientMessage request;
+            try
+            {
+                request = await method.CreateRequestAsync(username, cancellationToken).ConfigureAwait(false);
+            }
+            catch (SshException ex) when (ex is not SshDisconnectException && !isLastMethod)
+            {
+                return false;
+            }
+
             await _inbox.SendAsync(request, cancellationToken).ConfigureAwait(false);
 
             while (true)
@@ -82,19 +98,52 @@ namespace Surfus.Shell
                 switch (msg.Type)
                 {
                     case MessageType.SSH_MSG_USERAUTH_SUCCESS:
-                        return;
+                        return true;
 
                     case MessageType.SSH_MSG_USERAUTH_FAILURE:
-                        throw new SshInvalidCredentials();
+                        var failure = new MessageViews.UserAuth.UserAuthFailureView(msg.Payload);
+                        if (failure.PartialSuccess)
+                        {
+                            if (!isLastMethod)
+                            {
+                                return false;
+                            }
+
+                            throw new SshPartialSuccessException(failure.AllowedMethods.ToStringArray());
+                        }
+
+                        if (!isLastMethod)
+                        {
+                            return false;
+                        }
+
+                        throw new SshInvalidCredentials(failure.AllowedMethods.ToStringArray());
 
                     case MessageType.SSH_MSG_USERAUTH_INFO_REQUEST:
-                        var response = await method
-                            .HandleMessage60Async(username, _getSessionIdentifier(), msg, cancellationToken)
-                            .ConfigureAwait(false);
-                        if (response != null)
+                        IClientMessage? response;
+                        try
                         {
-                            await _inbox.SendAsync(response, cancellationToken).ConfigureAwait(false);
+                            response = await method
+                                .HandleMessage60Async(username, _getSessionIdentifier(), msg, cancellationToken)
+                                .ConfigureAwait(false);
                         }
+                        catch (SshException ex) when (ex is not SshDisconnectException && !isLastMethod)
+                        {
+                            return false;
+                        }
+
+                        // A null response (e.g. password auth receiving message 60) means
+                        // the server is waiting for a reply that will never arrive.
+                        if (response == null)
+                        {
+                            if (!isLastMethod)
+                            {
+                                return false;
+                            }
+                            throw new SshInvalidCredentials();
+                        }
+
+                        await _inbox.SendAsync(response, cancellationToken).ConfigureAwait(false);
                         continue;
 
                     default:
