@@ -46,9 +46,21 @@ namespace Surfus.Shell
         private int _isDisposed;
 
         /// <summary>
-        /// Holds the value of us getting a disconnected message or not.
+        /// True once the server has sent SSH_MSG_DISCONNECT.
         /// </summary>
-        private bool _disconnectReceived;
+        private volatile bool _disconnectReceived;
+
+        private volatile SshDisconnectException? _disconnectException;
+
+        /// <summary>
+        /// Ensures handlers are notified of a connection error at most once.
+        /// </summary>
+        private int _handlersNotified;
+
+        /// <summary>
+        /// Ensures DisposeAsync tears down only once.
+        /// </summary>
+        private int _disposeStarted;
 
         /// <summary>
         /// Cancellation Token Source that is cancelled when the client is closing.
@@ -131,11 +143,82 @@ namespace Surfus.Shell
 
         private void NotifyHandlersOfError(Exception? error)
         {
+            if (Interlocked.Exchange(ref _handlersNotified, 1) != 0)
+            {
+                return;
+            }
             var handlers = _messageHandlers;
             foreach (var handler in handlers)
             {
-                handler.OnError(error ?? new Exceptions.SshException("Connection closed."));
+                try
+                {
+                    handler.OnError(error ?? new Exceptions.SshException("Connection closed."));
+                }
+                catch { }
             }
+        }
+
+        private async ValueTask InvokeOnCloseOnceAsync()
+        {
+            var onClose = _onCloseAsync;
+            if (onClose == null || Interlocked.Exchange(ref _onCloseCalled, 1) != 0)
+            {
+                return;
+            }
+            try
+            {
+                await onClose().ConfigureAwait(false);
+            }
+            catch { }
+        }
+
+        private void InvokeOnCloseBestEffort()
+        {
+            var onClose = _onCloseAsync;
+            if (onClose == null || Interlocked.Exchange(ref _onCloseCalled, 1) != 0)
+            {
+                return;
+            }
+            try
+            {
+                var pending = onClose();
+                if (!pending.IsCompletedSuccessfully)
+                {
+                    Observe(pending.AsTask());
+                }
+            }
+            catch { }
+        }
+
+        private void DisposeDisposablesBestEffort()
+        {
+            foreach (var disposable in SnapshotDisposables())
+            {
+                try
+                {
+                    var pending = disposable.DisposeAsync();
+                    if (!pending.IsCompletedSuccessfully)
+                    {
+                        Observe(pending.AsTask());
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private static void Observe(Task task)
+        {
+            if (task.IsCompleted)
+            {
+                _ = task.Exception;
+                return;
+            }
+            _ = task.ContinueWith(
+                static t => _ = t.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default
+            );
         }
 
         private sealed class HandlerRegistration : IDisposable, IAsyncDisposable
@@ -255,8 +338,13 @@ namespace Surfus.Shell
         /// </summary>
         public bool IsConnected =>
             !_disconnectReceived
-            && _isDisposed == 0
+            && Volatile.Read(ref _isDisposed) == 0
             && (_sshClientState == State.Connected || _sshClientState == State.Authenticated);
+
+        /// <summary>
+        /// Details of the server's disconnect, once received.
+        /// </summary>
+        public SshDisconnectException? DisconnectException => _disconnectException;
 
         /// <summary>
         /// ConnectionInfo contains connection information of the SshClient.
@@ -375,35 +463,17 @@ namespace Surfus.Shell
                 await ConnectionInfo.KeyExchanger.Ready.ConfigureAwait(false);
 
                 // Start the read loop. When the loop exits for any reason, cancel and notify handlers.
-                async Task readLoop()
-                {
-                    Exception? loopError = null;
-                    try
-                    {
-                        while (true)
-                        {
-                            await ReadMessageAsync(_closeCts.Token);
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        loopError = ex;
-                    }
-                    finally
-                    {
-                        _closeCts.Cancel();
-                        FailWriteGate(loopError ?? new SshException("Connection closed."));
-                        NotifyHandlersOfError(loopError);
-                    }
-                }
-                _readLoop = readLoop();
+                _readLoop = ReadLoopAsync();
 
                 await ConnectionInfo.KeyExchanger.InitialKeyExchangeComplete.ConfigureAwait(false);
                 _sshClientState = State.Connected;
             }
             catch (Exception ex)
             {
-                _sshClientState = State.Error;
+                if (_sshClientState != State.Closed)
+                {
+                    _sshClientState = State.Error;
+                }
                 _closeCts.Cancel();
                 FailWriteGate(ex);
 
@@ -425,10 +495,7 @@ namespace Surfus.Shell
                     RemoveDisposable(disposable);
                 }
 
-                if (_onCloseAsync != null && Interlocked.Exchange(ref _onCloseCalled, 1) == 0)
-                {
-                    await _onCloseAsync().ConfigureAwait(false);
-                }
+                await InvokeOnCloseOnceAsync().ConfigureAwait(false);
 
                 if (_readLoop != null)
                 {
@@ -439,6 +506,46 @@ namespace Surfus.Shell
                     catch { }
                 }
                 throw;
+            }
+        }
+
+        private async Task ReadLoopAsync()
+        {
+            Exception? loopError = null;
+            try
+            {
+                while (true)
+                {
+                    await ReadMessageAsync(_closeCts.Token).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                loopError = ex;
+            }
+            finally
+            {
+                _closeCts.Cancel();
+                FailWriteGate(loopError ?? new SshException("Connection closed."));
+                NotifyHandlersOfError(loopError);
+                if (_sshClientState == State.Connected || _sshClientState == State.Authenticated)
+                {
+                    _sshClientState = State.Error;
+                }
+
+                if (loopError != null)
+                {
+                    // The connection failed or the server asked to disconnect; close the transport even if
+                    // TCP stays open. Fire-and-observe so a close callback that disposes the client cannot
+                    // deadlock the read loop.
+                    try
+                    {
+                        _stream?.Dispose();
+                    }
+                    catch { }
+
+                    InvokeOnCloseBestEffort();
+                }
             }
         }
 
@@ -493,6 +600,31 @@ namespace Surfus.Shell
         )
         {
             // Validate current state of SshClient
+            if (!IsConnected)
+            {
+                ThrowOnInvalidState();
+            }
+
+            var auth = EnsureAuthentication();
+            using var _ = RegisterMessageHandler(auth);
+            await auth.LoginAsync(username, new KeyboardInteractiveAuth(interactiveResponse), cancellationToken).ConfigureAwait(false);
+            _sshClientState = State.Authenticated;
+        }
+
+        /// <summary>
+        /// Authenticates to the SSH server with keyboard-interactive authentication, passing each prompt's
+        /// echo flag and request metadata to the callback.
+        /// </summary>
+        /// <param name="username">The username to login as</param>
+        /// <param name="interactiveResponse">Callback returning the answer for each prompt</param>
+        /// <param name="cancellationToken">The cancellation token used to cancel the authentication request</param>
+        public async Task AuthenticateKeyboardInteractiveAsync(
+            string username,
+            KeyboardInteractiveResponseHandler interactiveResponse,
+            CancellationToken cancellationToken
+        )
+        {
+            ArgumentNullException.ThrowIfNull(interactiveResponse);
             if (!IsConnected)
             {
                 ThrowOnInvalidState();
@@ -653,13 +785,15 @@ namespace Surfus.Shell
                 throw;
             }
 
+            SshDisconnectException? disconnect = null;
             try
             {
-                // Key Exchange Messages
                 switch (messageEvent.Type)
                 {
                     case MessageType.SSH_MSG_DISCONNECT:
                         _disconnectReceived = true;
+                        disconnect = SshDisconnectException.FromPayload(messageEvent.Payload);
+                        _disconnectException = disconnect;
                         break;
                 }
 
@@ -692,7 +826,16 @@ namespace Surfus.Shell
             catch
             {
                 messageEvent.Dispose();
+                if (disconnect != null)
+                {
+                    throw disconnect;
+                }
                 throw;
+            }
+
+            if (disconnect != null)
+            {
+                throw disconnect;
             }
         }
 
@@ -799,18 +942,31 @@ namespace Surfus.Shell
         }
 
         /// <summary>
-        /// Closes the SshClient
+        /// Closes the client with synchronous, best-effort local teardown: marks the client closed,
+        /// cancels pending work, fails registered handlers and channels, closes the transport stream,
+        /// starts disposing tracked resources and invokes the transport close callback.
+        /// It cannot await the read loop, in-flight writes, resource disposal or an asynchronous close
+        /// callback; call <see cref="DisposeAsync"/> (or use <c>await using</c>) for complete release.
         /// </summary>
         public void Close()
         {
-            if (Interlocked.Exchange(ref _isDisposed, 1) == 0)
+            if (Interlocked.Exchange(ref _isDisposed, 1) != 0)
             {
-                _sshClientState = State.Closed;
-                _closeCts.Cancel();
-                FailWriteGate(new SshException("The client has been closed."));
-                ConnectionInfo.Dispose();
+                return;
+            }
+            _sshClientState = State.Closed;
+            _closeCts.Cancel();
+            FailWriteGate(new SshException("The client has been closed."));
+            NotifyHandlersOfError(null);
+
+            try
+            {
                 _stream?.Dispose();
             }
+            catch { }
+
+            DisposeDisposablesBestEffort();
+            InvokeOnCloseBestEffort();
         }
 
         /// <summary>
@@ -849,6 +1005,11 @@ namespace Surfus.Shell
 
         public async ValueTask DisposeAsync()
         {
+            if (Interlocked.Exchange(ref _disposeStarted, 1) != 0)
+            {
+                return;
+            }
+
             // Best-effort: send disconnect before tearing down
             if (IsConnected)
             {
@@ -867,8 +1028,19 @@ namespace Surfus.Shell
                 catch { }
             }
 
+            Interlocked.Exchange(ref _isDisposed, 1);
+            _sshClientState = State.Closed;
             _closeCts.Cancel();
             FailWriteGate(new SshException("The client is closing."));
+            NotifyHandlersOfError(null);
+
+            // Stop in-flight I/O first: disposing the stream aborts reads and writes that ignore
+            // cancellation, so tracked resources finish disposing instead of waiting on them.
+            try
+            {
+                _stream?.Dispose();
+            }
+            catch { }
 
             foreach (var disposable in SnapshotDisposables())
             {
@@ -879,21 +1051,35 @@ namespace Surfus.Shell
                 catch { }
             }
 
-            Close();
-            if (_onCloseAsync != null && Interlocked.Exchange(ref _onCloseCalled, 1) == 0)
-            {
-                await _onCloseAsync().ConfigureAwait(false);
-            }
             if (_readLoop != null)
             {
                 try
                 {
-                    await _readLoop;
+                    await _readLoop.ConfigureAwait(false);
                 }
                 catch (Exception) { }
             }
-            _closeCts.Dispose();
-            _writeSemaphore.Dispose();
+
+            // Wait for any in-flight write to leave the semaphore before shared state is disposed.
+            var drained = false;
+            try
+            {
+                drained = await _writeSemaphore.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException) { }
+
+            await InvokeOnCloseOnceAsync().ConfigureAwait(false);
+
+            ConnectionInfo.Dispose();
+            try
+            {
+                _closeCts.Dispose();
+            }
+            catch (ObjectDisposedException) { }
+            if (drained)
+            {
+                _writeSemaphore.Dispose();
+            }
         }
 
         /// <summary>

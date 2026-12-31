@@ -172,10 +172,9 @@ namespace Surfus.Shell
 
                 if (msg.Type == MessageType.SSH_MSG_DISCONNECT)
                 {
-                    var reader = new SpanReader(msg.Payload);
-                    var reason = (Disconnect.DisconnectReason)reader.ReadUInt32();
+                    var exception = SshDisconnectException.FromPayload(msg.Payload);
                     msg.Dispose();
-                    throw new SshDisconnectException(reason);
+                    throw exception;
                 }
 
                 return msg;

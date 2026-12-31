@@ -156,6 +156,50 @@ public class SshAuthenticationTests
     }
 
     [Fact]
+    public async Task KeyboardInteractive_ExposesEchoAndMetadata()
+    {
+        var received = new List<KeyboardInteractivePrompt>();
+        KeyboardInteractiveResponseHandler handler = (prompt, ct) =>
+        {
+            received.Add(prompt);
+            return Task.FromResult(prompt.Echo ? "visible" : "secret");
+        };
+        var method = new KeyboardInteractiveAuth(handler);
+
+        var auth = CreateAuth();
+        var task = auth.LoginAsync("user", method, CancellationToken.None);
+
+        await auth.ProcessMessageAsync(FakeMessage(MessageType.SSH_MSG_SERVICE_ACCEPT));
+        await auth.ProcessMessageAsync(
+            FakeInfoRequest(
+                "OTP",
+                "Enter your one-time code",
+                "en-US",
+                ("Password: ", false),
+                ("Code: ", true)
+            )
+        );
+        await auth.ProcessMessageAsync(FakeMessage(MessageType.SSH_MSG_USERAUTH_SUCCESS));
+
+        await task;
+
+        Assert.Equal(2, received.Count);
+        Assert.Equal("Password: ", received[0].Prompt);
+        Assert.False(received[0].Echo);
+        Assert.Equal("Code: ", received[1].Prompt);
+        Assert.True(received[1].Echo);
+        Assert.All(
+            received,
+            prompt =>
+            {
+                Assert.Equal("OTP", prompt.Name);
+                Assert.Equal("Enter your one-time code", prompt.Instruction);
+                Assert.Equal("en-US", prompt.Language);
+            }
+        );
+    }
+
+    [Fact]
     public async Task Banner_InvokedAndSkipped()
     {
         string? receivedBanner = null;
@@ -182,7 +226,28 @@ public class SshAuthenticationTests
         await auth.ProcessMessageAsync(FakeMessage(MessageType.SSH_MSG_SERVICE_ACCEPT));
         await auth.ProcessMessageAsync(FakeDisconnect());
 
-        await Assert.ThrowsAsync<SshDisconnectException>(() => task);
+        var ex = await Assert.ThrowsAsync<SshDisconnectException>(() => task);
+        Assert.Equal("bye", ex.Description);
+        Assert.Contains("bye", ex.Message);
+        Assert.Equal((uint)Disconnect.DisconnectReason.SSH_DISCONNECT_BY_APPLICATION, ex.ReasonCode);
+        Assert.True(ex.Graceful);
+    }
+
+    [Fact]
+    public async Task Disconnect_ExposesDescriptionLanguageAndReason()
+    {
+        var auth = CreateAuth();
+        var task = auth.LoginAsync("user", new PasswordAuth("pass"), CancellationToken.None);
+
+        await auth.ProcessMessageAsync(FakeMessage(MessageType.SSH_MSG_SERVICE_ACCEPT));
+        await auth.ProcessMessageAsync(FakeDisconnect("Too many authentication failures", "en-US", 14));
+
+        var ex = await Assert.ThrowsAsync<SshDisconnectException>(() => task);
+        Assert.Equal("Too many authentication failures", ex.Description);
+        Assert.Equal("en-US", ex.Language);
+        Assert.Equal("SSH_DISCONNECT_NO_MORE_AUTH_METHODS_AVAILABLE", ex.Reason);
+        Assert.False(ex.Graceful);
+        Assert.Contains("Too many authentication failures", ex.Message);
     }
 
     [Fact]
@@ -229,28 +294,38 @@ public class SshAuthenticationTests
 
     // --- Helpers to build fake messages with payloads ---
 
-    private static MessageEvent FakeInfoRequest(string prompt)
+    private static MessageEvent FakeInfoRequest(string prompt) =>
+        FakeInfoRequest("", "", "", (prompt, false));
+
+    private static MessageEvent FakeInfoRequest(
+        string name,
+        string instruction,
+        string language,
+        params (string Prompt, bool Echo)[] prompts
+    )
     {
         // INFO_REQUEST format: string name, string instruction, string language, uint32 num-prompts, [string prompt, bool echo]...
         var size =
             1 // message type
-            + "".GetStringSize() // name
-            + "".GetStringSize() // instruction
-            + "".GetStringSize() // language
+            + name.GetStringSize()
+            + instruction.GetStringSize()
+            + language.GetStringSize()
             + 4 // num-prompts
-            + prompt.GetStringSize() // prompt
-            + 1; // echo
+            + prompts.Sum(p => p.Prompt.GetStringSize() + 1);
 
         var buffer = new byte[5 + size];
         buffer[4] = 0; // padding
         var pos = 5;
         buffer[pos++] = (byte)MessageType.SSH_MSG_USERAUTH_INFO_REQUEST;
-        WriteString(buffer, ref pos, "");
-        WriteString(buffer, ref pos, "");
-        WriteString(buffer, ref pos, "");
-        WriteUInt32(buffer, ref pos, 1);
-        WriteString(buffer, ref pos, prompt);
-        buffer[pos++] = 0; // echo = false
+        WriteString(buffer, ref pos, name);
+        WriteString(buffer, ref pos, instruction);
+        WriteString(buffer, ref pos, language);
+        WriteUInt32(buffer, ref pos, (uint)prompts.Length);
+        foreach (var (prompt, echo) in prompts)
+        {
+            WriteString(buffer, ref pos, prompt);
+            buffer[pos++] = (byte)(echo ? 1 : 0);
+        }
 
         var packet = new SshPacket(buffer, packetStart: 0, packetLength: pos);
         return new MessageEvent(packet);
@@ -270,16 +345,20 @@ public class SshAuthenticationTests
         return new MessageEvent(packet);
     }
 
-    private static MessageEvent FakeDisconnect()
+    private static MessageEvent FakeDisconnect(
+        string description = "bye",
+        string language = "",
+        uint reason = (uint)Disconnect.DisconnectReason.SSH_DISCONNECT_BY_APPLICATION
+    )
     {
-        var size = 1 + 4 + "bye".GetStringSize() + "".GetStringSize();
+        var size = 1 + 4 + description.GetStringSize() + language.GetStringSize();
         var buffer = new byte[5 + size];
         buffer[4] = 0;
         var pos = 5;
         buffer[pos++] = (byte)MessageType.SSH_MSG_DISCONNECT;
-        WriteUInt32(buffer, ref pos, 11); // SSH_DISCONNECT_BY_APPLICATION
-        WriteString(buffer, ref pos, "bye");
-        WriteString(buffer, ref pos, "");
+        WriteUInt32(buffer, ref pos, reason);
+        WriteString(buffer, ref pos, description);
+        WriteString(buffer, ref pos, language);
 
         var packet = new SshPacket(buffer, packetStart: 0, packetLength: pos);
         return new MessageEvent(packet);
