@@ -22,6 +22,19 @@ if [ -x "$PREFIX/bin/sshd" ] && [ -f "$MARKER" ] && [ "$(cat "$MARKER")" = "$OPE
     exit 0
 fi
 
+if ! command -v clang >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1 || ! command -v xcrun >/dev/null 2>&1; then
+    echo "Missing macOS build toolchain (clang, make and xcrun are required)." >&2
+    echo "Install the Xcode Command Line Tools once with: xcode-select --install" >&2
+    exit 1
+fi
+
+sdk_path="$(xcrun --show-sdk-path 2>/dev/null || true)"
+if [ -z "$sdk_path" ] || [ ! -d "$sdk_path/usr/include" ]; then
+    echo "macOS SDK headers were not found through xcrun." >&2
+    echo "Install the Xcode Command Line Tools once with: xcode-select --install" >&2
+    exit 1
+fi
+
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR" "$PREFIX"
 
