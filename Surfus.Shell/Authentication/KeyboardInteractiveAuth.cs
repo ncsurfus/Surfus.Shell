@@ -6,11 +6,24 @@ using Surfus.Shell.Messages.UserAuth;
 
 namespace Surfus.Shell.Authentication
 {
+    /// <summary>
+    /// A single keyboard-interactive prompt together with the server's request metadata.
+    /// </summary>
+    public sealed record KeyboardInteractivePrompt(string Prompt, bool Echo, string Name, string Instruction, string Language);
+
+    /// <summary>
+    /// Answers a keyboard-interactive prompt, receiving the server's echo flag and metadata with each prompt.
+    /// </summary>
+    public delegate Task<string> KeyboardInteractiveResponseHandler(KeyboardInteractivePrompt prompt, CancellationToken cancellationToken);
+
     internal class KeyboardInteractiveAuth : IAuthMethod
     {
-        private readonly Func<string, CancellationToken, Task<string>> _responseCallback;
+        private readonly KeyboardInteractiveResponseHandler _responseCallback;
 
-        internal KeyboardInteractiveAuth(Func<string, CancellationToken, Task<string>> responseCallback) =>
+        internal KeyboardInteractiveAuth(Func<string, CancellationToken, Task<string>> responseCallback)
+            : this((prompt, cancellationToken) => responseCallback(prompt.Prompt, cancellationToken)) { }
+
+        internal KeyboardInteractiveAuth(KeyboardInteractiveResponseHandler responseCallback) =>
             _responseCallback = responseCallback;
 
         public Task<IClientMessage> CreateRequestAsync(string username, CancellationToken cancellationToken) =>
@@ -29,10 +42,15 @@ namespace Surfus.Shell.Authentication
             var echo = new bool[count];
             infoReq.ReadPrompts(prompts, echo);
 
+            var name = infoReq.Name.ToString();
+            var instruction = infoReq.Instruction.ToString();
+            var language = infoReq.Language.ToString();
+
             var responses = new string[count];
             for (var i = 0; i < count; i++)
             {
-                responses[i] = await _responseCallback(prompts[i], cancellationToken).ConfigureAwait(false);
+                var prompt = new KeyboardInteractivePrompt(prompts[i], echo[i], name, instruction, language);
+                responses[i] = await _responseCallback(prompt, cancellationToken).ConfigureAwait(false);
             }
             return new UaInfoResponse((uint)responses.Length, responses);
         }
