@@ -889,15 +889,16 @@ namespace Surfus.Shell
 
                 var blockSize = Math.Max(ConnectionInfo.WriteCryptoAlgorithm.CipherBlockSize, 8);
                 var isEtm = ConnectionInfo.WriteMacAlgorithm.IsEtm || ConnectionInfo.WriteCryptoAlgorithm.IsAead;
-                var sshPacket = SshPacket.Create(message, ConnectionInfo.OutboundPacketSequence, blockSize, isEtm);
+                var macSize = ConnectionInfo.WriteMacAlgorithm.OutputSize;
+                var sshPacket = SshPacket.Create(message, ConnectionInfo.OutboundPacketSequence, blockSize, isEtm, macSize);
 
                 try
                 {
-                    byte[]? macOutput = null;
+                    var macDestination = sshPacket.Buffer.AsSpan(sshPacket.Offset + sshPacket.Length, macSize);
                     if (ConnectionInfo.WriteMacAlgorithm.IsEtm)
                     {
                         ConnectionInfo.WriteCryptoAlgorithm.Encrypt(sshPacket.Buffer, sshPacket.Offset + 4, sshPacket.Length - 4);
-                        macOutput = ConnectionInfo.WriteMacAlgorithm.ComputeHash(ConnectionInfo.OutboundPacketSequence, sshPacket);
+                        ConnectionInfo.WriteMacAlgorithm.ComputeHash(ConnectionInfo.OutboundPacketSequence, sshPacket, macDestination);
                     }
                     else if (ConnectionInfo.WriteCryptoAlgorithm.IsAead)
                     {
@@ -905,21 +906,15 @@ namespace Surfus.Shell
                     }
                     else
                     {
-                        macOutput = ConnectionInfo.WriteMacAlgorithm.ComputeHash(ConnectionInfo.OutboundPacketSequence, sshPacket);
+                        // Non-ETM: the MAC covers the plaintext, so compute it before encrypting in place.
+                        ConnectionInfo.WriteMacAlgorithm.ComputeHash(ConnectionInfo.OutboundPacketSequence, sshPacket, macDestination);
                         ConnectionInfo.WriteCryptoAlgorithm.Encrypt(sshPacket.Buffer, sshPacket.Offset, sshPacket.Length);
                     }
 
-                    var writeLength = ConnectionInfo.WriteCryptoAlgorithm.IsAead
-                        ? sshPacket.Length + 16
-                        : sshPacket.Length;
+                    // The MAC sits directly after the packet, so packet and MAC go out in one write.
+                    var writeLength = ConnectionInfo.WriteCryptoAlgorithm.IsAead ? sshPacket.Length + 16 : sshPacket.Length + macSize;
 
                     await _stream!.WriteAsync(sshPacket.Buffer.AsMemory(sshPacket.Offset, writeLength), cancellationToken).ConfigureAwait(false);
-
-                    if (macOutput != null && ConnectionInfo.WriteMacAlgorithm.OutputSize != 0)
-                    {
-                        await _stream.WriteAsync(macOutput.AsMemory(0, ConnectionInfo.WriteMacAlgorithm.OutputSize), cancellationToken).ConfigureAwait(false);
-                    }
-
                     await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
                     ConnectionInfo.OutboundPacketSequence =
                         ConnectionInfo.OutboundPacketSequence != uint.MaxValue ? ConnectionInfo.OutboundPacketSequence + 1 : 0;

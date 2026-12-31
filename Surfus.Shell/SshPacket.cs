@@ -164,7 +164,7 @@ namespace Surfus.Shell
         /// Creates an outbound packet from an IClientMessage, writing directly into a pooled buffer.
         /// The caller must call Return() or dispose via the pooled buffer when done.
         /// </summary>
-        internal static SshPacket Create(IClientMessage message, uint sequenceNumber, int blockSize, bool isEtm)
+        internal static SshPacket Create(IClientMessage message, uint sequenceNumber, int blockSize, bool isEtm, int macSize)
         {
             var payloadSize = 1 + message.GetPayloadSize(); // type byte + payload
 
@@ -175,8 +175,9 @@ namespace Surfus.Shell
 
             // packet_length = padding_length_byte + payload + padding
             var packetLength = 1 + payloadSize + paddingLength;
-            var tagSize = 16; // max AEAD tag — caller trims if not AEAD
-            var bufferSize = 4 + 4 + packetLength + tagSize;
+            // Room after the packet for either an AEAD tag or an HMAC output (up to 64 bytes).
+            var trailerSize = Math.Max(16, macSize);
+            var bufferSize = 4 + 4 + packetLength + trailerSize;
 
             var buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
 

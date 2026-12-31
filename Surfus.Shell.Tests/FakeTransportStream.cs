@@ -13,15 +13,21 @@ internal sealed class FakeTransportStream : Stream
     private readonly bool _endOfStreamWhenDrained;
     private int _position;
 
-    public FakeTransportStream(byte[] incoming, bool endOfStreamWhenDrained = true)
+    public FakeTransportStream(byte[] incoming, bool endOfStreamWhenDrained = true, bool captureWrites = false)
     {
         _incoming = incoming;
         _endOfStreamWhenDrained = endOfStreamWhenDrained;
+        Writes = captureWrites ? new List<byte[]>() : null;
     }
 
     public bool IsDisposed { get; private set; }
 
     public int WriteCount { get; private set; }
+
+    /// <summary>
+    /// Each write's bytes when the stream was created with captureWrites; null otherwise.
+    /// </summary>
+    public List<byte[]>? Writes { get; }
 
     public TaskCompletionSource BlockingReadStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -60,6 +66,7 @@ internal sealed class FakeTransportStream : Stream
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
         WriteCount++;
+        Writes?.Add(buffer.ToArray());
         return ValueTask.CompletedTask;
     }
 
