@@ -11,6 +11,13 @@ public class LargeDataTransferTests
 
     private static CancellationToken Timeout(int seconds = 15) => new CancellationTokenSource(TimeSpan.FromSeconds(seconds)).Token;
 
+    private static async Task<int> WaitForExitCodeAsync(SshCommand command, CancellationToken ct)
+    {
+        while (command.ExitCode == null)
+            await Task.Delay(10, ct);
+        return command.ExitCode!.Value;
+    }
+
     [Fact]
     public async Task ExecChannel_LargeOutput_AllDataReceived()
     {
@@ -25,7 +32,10 @@ public class LargeDataTransferTests
 
         var ms = new MemoryStream();
         await command.StandardOutput.CopyToAsync(ms, Timeout());
+        var exitCode = await WaitForExitCodeAsync(command, Timeout());
 
         Assert.Equal(80000, ms.Length);
+        Assert.Equal(0, exitCode);
+        Assert.All(ms.ToArray(), b => Assert.Equal((byte)'.', b));
     }
 }

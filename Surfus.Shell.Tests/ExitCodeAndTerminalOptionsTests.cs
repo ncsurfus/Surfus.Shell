@@ -19,6 +19,13 @@ public class ExitCodeAndTerminalOptionsTests
         return Encoding.UTF8.GetString(ms.ToArray());
     }
 
+    private static async Task<int> WaitForExitCodeAsync(SshCommand command, CancellationToken ct)
+    {
+        while (command.ExitCode == null)
+            await Task.Delay(10, ct);
+        return command.ExitCode!.Value;
+    }
+
     // --- Exit Code ---
 
     [Fact]
@@ -49,6 +56,36 @@ public class ExitCodeAndTerminalOptionsTests
         await ReadAllAsync(command.StandardOutput, Timeout());
 
         Assert.Equal(1, command.ExitCode);
+    }
+
+    [Fact]
+    public async Task ExecCommand_ExitCode_NonZeroPreserved()
+    {
+        await using var server = await SshTestServer.StartAsync();
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await client.ConnectAsync(Timeout());
+        await client.AuthenticateAsync(User, Pass, Timeout());
+
+        var command = await client.CreateCommandAsync(Timeout());
+        await command.StartAsync("exit 42", Timeout());
+        await ReadAllAsync(command.StandardOutput, Timeout());
+
+        Assert.Equal(42, await WaitForExitCodeAsync(command, Timeout()));
+    }
+
+    [UnixFact]
+    public async Task ExecCommand_ExitCode_SignaledProcessMapsTo128PlusSignal()
+    {
+        await using var server = await SshTestServer.StartAsync();
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await client.ConnectAsync(Timeout());
+        await client.AuthenticateAsync(User, Pass, Timeout());
+
+        var command = await client.CreateCommandAsync(Timeout());
+        await command.StartAsync("kill -9 $$", Timeout());
+        await ReadAllAsync(command.StandardOutput, Timeout());
+
+        Assert.Equal(137, await WaitForExitCodeAsync(command, Timeout()));
     }
 
     [Fact]

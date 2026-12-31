@@ -22,23 +22,24 @@ public class SshAgentIntegrationTests : IAsyncLifetime
         if (IsWindows)
             return;
 
-        _tempDir = Path.Combine(Path.GetTempPath(), $"ss-{Guid.NewGuid().ToString("N")[..8]}");
+        // Space in the path proves arguments are passed without shell-style splitting.
+        _tempDir = Path.Combine(Path.GetTempPath(), $"ss agent {Guid.NewGuid().ToString("N")[..8]}");
         Directory.CreateDirectory(_tempDir);
 
         _keyPath = Path.Combine(_tempDir, "testkey");
         _pubKeyPath = _keyPath + ".pub";
         _agentSocket = Path.Combine(_tempDir, "agent.sock");
 
-        await RunAsync("ssh-keygen", $"-t ed25519 -f {_keyPath} -N \"\" -q");
+        await RunAsync("ssh-keygen", new[] { "-t", "ed25519", "-f", _keyPath, "-N", "", "-q" });
 
-        var agentOutput = await RunAsync("ssh-agent", $"-a {_agentSocket}");
+        var agentOutput = await RunAsync("ssh-agent", new[] { "-a", _agentSocket });
         foreach (var line in agentOutput.Split('\n'))
         {
             if (line.StartsWith("SSH_AGENT_PID="))
                 _agentPid = int.Parse(line.Split('=', ';')[1]);
         }
 
-        await RunAsync("ssh-add", _keyPath, ("SSH_AUTH_SOCK", _agentSocket));
+        await RunAsync("ssh-add", new[] { _keyPath }, ("SSH_AUTH_SOCK", _agentSocket));
     }
 
     public Task DisposeAsync()
@@ -62,24 +63,18 @@ public class SshAgentIntegrationTests : IAsyncLifetime
         return Task.CompletedTask;
     }
 
-    [Fact]
+    [UnixFact]
     public async Task AgentAuth_ListKeys()
     {
-        if (IsWindows)
-            return;
-
         using var agent = await SshAgentClient.ConnectAsync(_agentSocket, Timeout());
         var keys = await agent.ListKeysAsync(Timeout());
         Assert.Single(keys);
         Assert.Equal("ssh-ed25519", keys[0].KeyType);
     }
 
-    [Fact]
+    [UnixFact]
     public async Task AgentAuth_ConnectAndAuthenticate()
     {
-        if (IsWindows)
-            return;
-
         await using var server = await SshTestServer.StartAsync(authorizedKeyPath: _pubKeyPath);
         using var agent = await SshAgentClient.ConnectAsync(_agentSocket, Timeout());
         var keys = await agent.ListKeysAsync(Timeout());
@@ -91,12 +86,9 @@ public class SshAgentIntegrationTests : IAsyncLifetime
         Assert.True(client.IsConnected);
     }
 
-    [Fact]
+    [UnixFact]
     public async Task AgentAuth_TryAllKeys()
     {
-        if (IsWindows)
-            return;
-
         await using var server = await SshTestServer.StartAsync(authorizedKeyPath: _pubKeyPath);
         using var agent = await SshAgentClient.ConnectAsync(_agentSocket, Timeout());
 
@@ -107,12 +99,9 @@ public class SshAgentIntegrationTests : IAsyncLifetime
         Assert.True(client.IsConnected);
     }
 
-    [Fact]
+    [UnixFact]
     public async Task AgentAuth_ExecAfterAuth()
     {
-        if (IsWindows)
-            return;
-
         await using var server = await SshTestServer.StartAsync(authorizedKeyPath: _pubKeyPath);
         using var agent = await SshAgentClient.ConnectAsync(_agentSocket, Timeout());
         var keys = await agent.ListKeysAsync(Timeout());
@@ -129,25 +118,27 @@ public class SshAgentIntegrationTests : IAsyncLifetime
         Assert.Contains("agent-works", result);
     }
 
-    private static async Task<string> RunAsync(string command, string args, params (string key, string value)[] env)
+    private static async Task<string> RunAsync(string command, string[] args, params (string key, string value)[] env)
     {
-        var psi = new ProcessStartInfo(command, args)
+        var psi = new ProcessStartInfo(command)
         {
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
         };
+        foreach (var arg in args)
+            psi.ArgumentList.Add(arg);
+
         foreach (var (key, value) in env)
             psi.Environment[key] = value;
 
-        var proc = Process.Start(psi)!;
+        using var proc = Process.Start(psi)!;
+        var stderrTask = proc.StandardError.ReadToEndAsync();
         var stdout = await proc.StandardOutput.ReadToEndAsync();
         await proc.WaitForExitAsync();
+        var stderr = await stderrTask;
         if (proc.ExitCode != 0)
-        {
-            var stderr = await proc.StandardError.ReadToEndAsync();
-            throw new Exception($"{command} {args} failed (exit {proc.ExitCode}): {stderr}");
-        }
+            throw new Exception($"{command} {string.Join(' ', args)} failed (exit {proc.ExitCode}): {stderr}");
         return stdout;
     }
 }

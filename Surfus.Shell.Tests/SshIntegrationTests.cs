@@ -1,5 +1,6 @@
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace Surfus.Shell.Tests;
@@ -27,9 +28,7 @@ public class SshIntegrationTests
         {
             var n = await stream.ReadAsync(buf.AsMemory(), ct);
             if (n == 0)
-            {
                 break;
-            }
             output.Append(Encoding.UTF8.GetString(buf, 0, n));
         }
         return output.ToString();
@@ -158,10 +157,15 @@ public class SshIntegrationTests
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
         var terminal = await client.CreateTerminalAsync(Timeout());
-        // Read some initial output from the shell
-        var buf = new byte[4096];
-        var n = await terminal.StandardOutput.ReadAsync(buf, 0, buf.Length, Timeout());
-        Assert.True(n > 0);
+        var initial = await ReadUntilAsync(terminal.StandardOutput, "$ ", Timeout());
+        Assert.Contains("$ ", initial);
+
+        // "bye" only comes from the shell acting on the command, not from echo.
+        var data = Encoding.UTF8.GetBytes("exit\n");
+        await terminal.StandardInput.WriteAsync(data, 0, data.Length, Timeout());
+        await terminal.StandardInput.FlushAsync(Timeout());
+        var output = await ReadAllAsync(terminal.StandardOutput, Timeout());
+        Assert.Contains("bye", output);
     }
 
     [Fact]
@@ -172,15 +176,59 @@ public class SshIntegrationTests
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
         var terminal = await client.CreateTerminalAsync(Timeout());
-        // Read initial prompt
         await ReadUntilAsync(terminal.StandardOutput, "$ ", Timeout());
-        // Send window-change and verify the terminal still works
+
+        // window-change has wantReply=false, so the fixture writes a marker we can read.
         await terminal.SendWindowChangeAsync(120, 40, Timeout());
+        var resized = await ReadUntilAsync(terminal.StandardOutput, "RESIZE:120x40", Timeout());
+        Assert.Contains("RESIZE:120x40", resized);
+
         var data = Encoding.UTF8.GetBytes("hello\n");
         await terminal.StandardInput.WriteAsync(data, 0, data.Length, Timeout());
         await terminal.StandardInput.FlushAsync(Timeout());
         var output = await ReadUntilAsync(terminal.StandardOutput, "hello", Timeout());
         Assert.Contains("hello", output);
+    }
+
+    [Fact]
+    public async Task ShellChannel_ProcessesSeveralLinesInOneChunk()
+    {
+        await using var server = await SshTestServer.StartAsync(shellMode: "echo");
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await client.ConnectAsync(Timeout());
+        await client.AuthenticateAsync(User, Pass, Timeout());
+        var terminal = await client.CreateTerminalAsync(Timeout());
+        await ReadUntilAsync(terminal.StandardOutput, "$ ", Timeout());
+
+        // Both lines arrive in a single write; the second must still be executed.
+        var data = Encoding.UTF8.GetBytes("first line\nexit\n");
+        await terminal.StandardInput.WriteAsync(data, 0, data.Length, Timeout());
+        await terminal.StandardInput.FlushAsync(Timeout());
+        var output = await ReadAllAsync(terminal.StandardOutput, Timeout());
+        Assert.Contains("bye", output);
+    }
+
+    [Fact]
+    public async Task ShellChannel_HandlesCrLfSplitAcrossChunks()
+    {
+        await using var server = await SshTestServer.StartAsync(shellMode: "echo");
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await client.ConnectAsync(Timeout());
+        await client.AuthenticateAsync(User, Pass, Timeout());
+        var terminal = await client.CreateTerminalAsync(Timeout());
+        await ReadUntilAsync(terminal.StandardOutput, "$ ", Timeout());
+
+        // The CR ends one write and the LF starts the next; wait for the echo
+        // so the server has read the CR before the LF arrives.
+        var first = Encoding.UTF8.GetBytes("exit\r");
+        await terminal.StandardInput.WriteAsync(first, 0, first.Length, Timeout());
+        await terminal.StandardInput.FlushAsync(Timeout());
+        await ReadUntilAsync(terminal.StandardOutput, "exit\r", Timeout());
+        var second = Encoding.UTF8.GetBytes("\n");
+        await terminal.StandardInput.WriteAsync(second, 0, second.Length, Timeout());
+        await terminal.StandardInput.FlushAsync(Timeout());
+        var output = await ReadAllAsync(terminal.StandardOutput, Timeout());
+        Assert.Contains("bye", output);
     }
 
     // --- Host key ---
@@ -201,7 +249,8 @@ public class SshIntegrationTests
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
         Assert.NotNull(receivedKey);
-        Assert.True(receivedKey!.Length > 0);
+        var fingerprint = "SHA256:" + Convert.ToBase64String(SHA256.HashData(receivedKey!)).TrimEnd('=');
+        Assert.Equal(server.HostKeyFingerprint, fingerprint);
     }
 
     [Fact]
