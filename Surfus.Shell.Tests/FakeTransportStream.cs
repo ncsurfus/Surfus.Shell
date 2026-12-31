@@ -21,6 +21,10 @@ internal sealed class FakeTransportStream : Stream
 
     public bool IsDisposed { get; private set; }
 
+    public int MaxReadChunk { get; init; } = int.MaxValue;
+
+    public int ReadCount { get; private set; }
+
     public int WriteCount { get; private set; }
 
     public TaskCompletionSource BlockingReadStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -43,9 +47,10 @@ internal sealed class FakeTransportStream : Stream
 
     public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
+        ReadCount++;
         if (_position < _incoming.Length)
         {
-            var count = Math.Min(buffer.Length, _incoming.Length - _position);
+            var count = Math.Min(Math.Min(buffer.Length, _incoming.Length - _position), MaxReadChunk);
             _incoming.AsSpan(_position, count).CopyTo(buffer.Span);
             _position += count;
             return ValueTask.FromResult(count);
