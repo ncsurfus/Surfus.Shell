@@ -18,8 +18,10 @@ namespace Surfus.Shell.Crypto
     {
         private const int TagSize = 16;
         private const int NonceSize = 12;
+        private const int MaxPacketSize = 35000;
 
         private readonly int _keyBits;
+        private readonly byte[] _lengthBuffer = new byte[4];
         private AesGcm? _aesGcm;
         private byte[]? _nonce;
 
@@ -65,34 +67,25 @@ namespace Surfus.Shell.Crypto
             CancellationToken cancellationToken
         )
         {
-            var lengthBuf = ArrayPool<byte>.Shared.Rent(4);
-            int packetSize;
+            await ReadExactAsync(stream, _lengthBuffer, 0, 4, cancellationToken).ConfigureAwait(false);
+            var rawSize = BinaryPrimitives.ReadUInt32BigEndian(_lengthBuffer);
+            if (rawSize > MaxPacketSize)
+            {
+                throw new SshException("Invalid message sent, packet was too large!");
+            }
+            var packetSize = (int)rawSize;
+
+            // One buffer: seq [0..4], length (AAD) [4..8], body [8..], tag after the body.
+            var buffer = ArrayPool<byte>.Shared.Rent(4 + 4 + packetSize + TagSize);
             try
             {
-                await ReadExactAsync(stream, lengthBuf, 4, cancellationToken).ConfigureAwait(false);
-                var rawSize = BinaryPrimitives.ReadUInt32BigEndian(lengthBuf.AsSpan(0));
-                if (rawSize > 35000)
-                {
-                    throw new SshException("Invalid message sent, packet was too large!");
-                }
-                packetSize = (int)rawSize;
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(lengthBuf);
-            }
+                await ReadExactAsync(stream, buffer, 8, packetSize + TagSize, cancellationToken).ConfigureAwait(false);
 
-            var ciphertextAndTag = ArrayPool<byte>.Shared.Rent(packetSize + TagSize);
-            try
-            {
-                await ReadExactAsync(stream, ciphertextAndTag, packetSize + TagSize, cancellationToken).ConfigureAwait(false);
-
-                var body = ciphertextAndTag.AsSpan(0, packetSize);
-                var tag = ciphertextAndTag.AsSpan(packetSize, TagSize);
-
-                // Need the length bytes for AAD
-                var aad = new byte[4];
-                ByteWriter.WriteUint(aad.AsSpan(0), (uint)packetSize);
+                // AAD is the validated length, kept at [4..8] so the sequence write cannot clobber it.
+                var aad = buffer.AsSpan(4, 4);
+                ByteWriter.WriteUint(aad, (uint)packetSize);
+                var body = buffer.AsSpan(8, packetSize);
+                var tag = buffer.AsSpan(8 + packetSize, TagSize);
 
                 try
                 {
@@ -105,26 +98,22 @@ namespace Surfus.Shell.Crypto
 
                 IncrementNonce();
 
-                // Build SshPacket: [4 bytes seq_num][4 bytes packet_length][decrypted body]
-                var buffer = ArrayPool<byte>.Shared.Rent(4 + 4 + packetSize);
                 ByteWriter.WriteUint(buffer.AsSpan(0), packetSequenceNumber);
-                ByteWriter.WriteUint(buffer.AsSpan(4), (uint)packetSize);
-                body.CopyTo(buffer.AsSpan(8));
-
                 return new SshPacket(buffer, 4, 4 + packetSize, pooled: true);
             }
-            finally
+            catch
             {
-                ArrayPool<byte>.Shared.Return(ciphertextAndTag);
+                ArrayPool<byte>.Shared.Return(buffer);
+                throw;
             }
         }
 
-        private static async Task ReadExactAsync(Stream stream, byte[] buffer, int count, CancellationToken ct)
+        private static async Task ReadExactAsync(Stream stream, byte[] buffer, int offset, int count, CancellationToken ct)
         {
             var pos = 0;
             while (pos < count)
             {
-                var n = await stream.ReadAsync(buffer.AsMemory(pos, count - pos), ct).ConfigureAwait(false);
+                var n = await stream.ReadAsync(buffer.AsMemory(offset + pos, count - pos), ct).ConfigureAwait(false);
                 if (n == 0)
                 {
                     throw new SshException("Connection closed.");
