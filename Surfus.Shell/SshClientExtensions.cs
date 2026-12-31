@@ -20,7 +20,16 @@ namespace Surfus.Shell
         {
             var channel = await client.OpenChannelAsync(new ChannelOpenSession(0, 50000), cancellationToken).ConfigureAwait(false);
             var terminal = new SshTerminal(channel, options);
-            await terminal.RequestAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await terminal.RequestAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                // The caller never receives the terminal, so it cannot dispose the channel.
+                await channel.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
             return terminal;
         }
 

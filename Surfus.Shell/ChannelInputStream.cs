@@ -7,7 +7,8 @@ namespace Surfus.Shell
 {
     /// <summary>
     /// A writable stream that sends data to the remote process via the SSH channel.
-    /// Use DisposeAsync to close the stream and send EOF to the remote side.
+    /// Call DisposeAsync to send EOF to the remote side. Synchronous Dispose
+    /// closes the stream locally without sending EOF.
     /// </summary>
     internal class ChannelInputStream : Stream, IAsyncDisposable
     {
@@ -88,7 +89,7 @@ namespace Surfus.Shell
             if (disposing && !_closed)
             {
                 _closed = true;
-                // Best-effort EOF — prefer DisposeAsync.
+                // Local only; EOF needs DisposeAsync.
             }
             base.Dispose(disposing);
         }

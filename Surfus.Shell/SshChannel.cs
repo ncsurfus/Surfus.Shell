@@ -23,8 +23,7 @@ namespace Surfus.Shell
         internal IDisposable? Registration { get; set; }
 
         // Remaining bytes the server allows us to send. Claimed atomically via CompareExchange in WriteDataAsync,
-        // incremented via Interlocked.Add from the read loop (WindowAdjust).
-        // Uses long to safely hold the full uint32 SSH window range.
+        // and updated via AddSendWindow. Uses long to safely hold the full uint32 SSH window range.
         private long _sendWindow;
 
         // Bytes consumed by the reader since the last window adjust. Accumulated via Interlocked.Add;
@@ -33,8 +32,12 @@ namespace Surfus.Shell
 
         private readonly Channel<bool> _sendWindowSignal = Channel.CreateBounded<bool>(1);
 
-        // Queued TCSs for channel requests with WantReply=true. Completed in FIFO order matching SSH protocol guarantee.
+        // Queued TCSs for channel requests with WantReply=true. Completed in FIFO order matching wire order.
         private readonly Queue<TaskCompletionSource<bool>> _pendingRequests = new();
+
+        // Serializes enqueue-and-send so the queue order matches the order requests reach the wire.
+        private readonly SemaphoreSlim _requestSemaphore = new(1, 1);
+
         private volatile bool _opened;
         private int _closed; // 0 = open, 1 = closed. Used with Interlocked for atomic close.
         private int _closeSent; // 0 = CHANNEL_CLOSE not sent, 1 = sent. Ensures at most one close is sent.
@@ -90,21 +93,42 @@ namespace Surfus.Shell
         /// <exception cref="SshException">Thrown if the server rejects the request.</exception>
         public async Task RequestAsync(ChannelRequest requestMessage, CancellationToken cancellationToken)
         {
-            TaskCompletionSource<bool>? tcs = null;
-            if (requestMessage.WantReply)
+            if (!requestMessage.WantReply)
             {
-                tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                await Inbox.SendAsync(requestMessage, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            await _requestSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
                 lock (_pendingRequests)
                 {
                     _pendingRequests.Enqueue(tcs);
                 }
+
+                if (!IsOpen)
+                {
+                    // The channel closed while this request waited to send, so no reply will arrive.
+                    RemovePendingRequest(tcs);
+                    throw new SshException("Channel closed.");
+                }
+
+                try
+                {
+                    await Inbox.SendAsync(requestMessage, cancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // The request never reached the wire, so its reply will never come.
+                    RemovePendingRequest(tcs);
+                    throw;
+                }
             }
-
-            await Inbox.SendAsync(requestMessage, cancellationToken).ConfigureAwait(false);
-
-            if (tcs == null)
+            finally
             {
-                return;
+                _requestSemaphore.Release();
             }
 
             using var reg = cancellationToken.Register(() => tcs.TrySetCanceled(cancellationToken));
@@ -130,6 +154,7 @@ namespace Surfus.Shell
         {
             Interlocked.Exchange(ref _closed, 1);
             _sendWindowSignal.Writer.TryComplete();
+            FailPendingRequests(new SshException("Channel closed."));
             await SendCloseOnceAsync(cancellationToken).ConfigureAwait(false);
         }
 
@@ -140,13 +165,7 @@ namespace Surfus.Shell
             Stdout.Complete();
             Stderr.Complete();
             _sendWindowSignal.Writer.TryComplete();
-            lock (_pendingRequests)
-            {
-                while (_pendingRequests.Count > 0)
-                {
-                    _pendingRequests.Dequeue().TrySetException(new SshException("Channel closed."));
-                }
-            }
+            FailPendingRequests(new SshException("Channel closed."));
             try
             {
                 await SendCloseOnceAsync(CancellationToken.None).ConfigureAwait(false);
@@ -232,7 +251,17 @@ namespace Surfus.Shell
                     throw new SshException("Channel closed.");
                 }
 
-                await Inbox.SendAsync(new ChannelData(ServerId, buffer.Slice(offset, claimed)), cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    var data = new ChannelData(ServerId, buffer.Slice(offset, claimed));
+                    await Inbox.SendAsync(data, cancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Release the claimed quota so a failed send does not leak window.
+                    AddSendWindow(claimed);
+                    throw;
+                }
                 offset += claimed;
             }
         }
@@ -275,13 +304,7 @@ namespace Surfus.Shell
                 case MessageType.SSH_MSG_CHANNEL_WINDOW_ADJUST:
                 {
                     var msg = new ChannelWindowAdjustView(messageEvent.Payload);
-                    long current, updated;
-                    do
-                    {
-                        current = Interlocked.Read(ref _sendWindow);
-                        updated = Math.Min(current + msg.BytesToAdd, uint.MaxValue);
-                    } while (Interlocked.CompareExchange(ref _sendWindow, updated, current) != current);
-                    _sendWindowSignal.Writer.TryWrite(true);
+                    AddSendWindow(msg.BytesToAdd);
                     return false;
                 }
 
@@ -311,6 +334,7 @@ namespace Surfus.Shell
                     Stdout.Complete();
                     Stderr.Complete();
                     _sendWindowSignal.Writer.TryComplete();
+                    FailPendingRequests(new SshException("Channel closed."));
                     try
                     {
                         await SendCloseOnceAsync(CancellationToken.None).ConfigureAwait(false);
@@ -333,6 +357,11 @@ namespace Surfus.Shell
             Stdout.Complete(error);
             Stderr.Complete(error);
             _sendWindowSignal.Writer.TryComplete();
+            FailPendingRequests(error);
+        }
+
+        private void FailPendingRequests(Exception error)
+        {
             lock (_pendingRequests)
             {
                 while (_pendingRequests.Count > 0)
@@ -340,6 +369,33 @@ namespace Surfus.Shell
                     _pendingRequests.Dequeue().TrySetException(error);
                 }
             }
+        }
+
+        private void RemovePendingRequest(TaskCompletionSource<bool> request)
+        {
+            lock (_pendingRequests)
+            {
+                var remaining = _pendingRequests.Count;
+                while (remaining-- > 0)
+                {
+                    var entry = _pendingRequests.Dequeue();
+                    if (!ReferenceEquals(entry, request))
+                    {
+                        _pendingRequests.Enqueue(entry);
+                    }
+                }
+            }
+        }
+
+        private void AddSendWindow(long bytes)
+        {
+            long current, updated;
+            do
+            {
+                current = Interlocked.Read(ref _sendWindow);
+                updated = Math.Min(current + bytes, uint.MaxValue);
+            } while (Interlocked.CompareExchange(ref _sendWindow, updated, current) != current);
+            _sendWindowSignal.Writer.TryWrite(true);
         }
 
         private void DequeueRequest(bool success)
