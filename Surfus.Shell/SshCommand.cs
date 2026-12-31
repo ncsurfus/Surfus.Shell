@@ -23,7 +23,8 @@ namespace Surfus.Shell
 
         /// <summary>
         /// Writable stream to send data to the remote process stdin.
-        /// Close/dispose this stream to send EOF.
+        /// Call DisposeAsync to send EOF to the remote process. Synchronous Dispose
+        /// closes the stream locally without sending EOF.
         /// </summary>
         public Stream StandardInput => _channel.Stdin;
 
