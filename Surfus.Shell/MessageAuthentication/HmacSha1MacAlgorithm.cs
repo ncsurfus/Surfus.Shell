@@ -26,13 +26,19 @@ namespace Surfus.Shell.MessageAuthentication
             return _macProvider.ComputeHash(sshPacket.Buffer, 0, sshPacket.Length + 4);
         }
 
+        public override void ComputeHash(uint sequenceNumber, SshPacket sshPacket, Span<byte> destination)
+        {
+            if (!_macProvider.TryComputeHash(sshPacket.Buffer.AsSpan(0, sshPacket.Length + 4), destination, out _))
+            {
+                throw new ArgumentException("Destination is too small for the MAC.", nameof(destination));
+            }
+        }
+
         public override bool VerifyMac(uint sequenceNumber, SshPacket sshPacket)
         {
-            var computedMac = ComputeHash(sequenceNumber, sshPacket);
-            return CryptographicOperations.FixedTimeEquals(
-                computedMac.AsSpan(0, OutputSize),
-                sshPacket.Buffer.AsSpan(sshPacket.Length + 4, OutputSize)
-            );
+            Span<byte> computedMac = stackalloc byte[OutputSize];
+            ComputeHash(sequenceNumber, sshPacket, computedMac);
+            return CryptographicOperations.FixedTimeEquals(computedMac, sshPacket.Buffer.AsSpan(sshPacket.Length + 4, OutputSize));
         }
     }
 }

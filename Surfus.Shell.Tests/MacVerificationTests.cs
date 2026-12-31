@@ -26,6 +26,8 @@ public class MacVerificationTests
     [InlineData(typeof(HmacSha512MacAlgorithm))]
     [InlineData(typeof(HmacSha1MacAlgorithm))]
     [InlineData(typeof(HmacSha1B96MacAlgorithm))]
+    [InlineData(typeof(HmacSha256EtmMacAlgorithm))]
+    [InlineData(typeof(HmacSha512EtmMacAlgorithm))]
     public void VerifyMac_ValidMac_ReturnsTrue(Type macType)
     {
         var mac = (MacAlgorithm)Activator.CreateInstance(macType)!;
@@ -41,6 +43,8 @@ public class MacVerificationTests
     [InlineData(typeof(HmacSha512MacAlgorithm))]
     [InlineData(typeof(HmacSha1MacAlgorithm))]
     [InlineData(typeof(HmacSha1B96MacAlgorithm))]
+    [InlineData(typeof(HmacSha256EtmMacAlgorithm))]
+    [InlineData(typeof(HmacSha512EtmMacAlgorithm))]
     public void VerifyMac_CorruptedMac_ReturnsFalse(Type macType)
     {
         var mac = (MacAlgorithm)Activator.CreateInstance(macType)!;
@@ -59,6 +63,8 @@ public class MacVerificationTests
     [InlineData(typeof(HmacSha512MacAlgorithm))]
     [InlineData(typeof(HmacSha1MacAlgorithm))]
     [InlineData(typeof(HmacSha1B96MacAlgorithm))]
+    [InlineData(typeof(HmacSha256EtmMacAlgorithm))]
+    [InlineData(typeof(HmacSha512EtmMacAlgorithm))]
     public void VerifyMac_CorruptedFirstByte_ReturnsFalse(Type macType)
     {
         var mac = (MacAlgorithm)Activator.CreateInstance(macType)!;
