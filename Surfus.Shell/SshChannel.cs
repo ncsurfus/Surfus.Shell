@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -30,6 +30,7 @@ namespace Surfus.Shell
         private int _sendWindow = 0;
         private int _receiveWindow = 0;
         private int _queuedBytes = 0;
+        private int _closing = 0;
 
         private readonly object _lock = new();
         private readonly Channel<Memory<byte>> DataReceived = Channel.CreateUnbounded<Memory<byte>>(new UnboundedChannelOptions
@@ -60,19 +61,30 @@ namespace Surfus.Shell
             {
                 try
                 {
-                    await Task.WhenAll(HandleAsync(_cts.Token), ProcessWindowMessageAsync(_cts.Token));
+                    var handleTask = HandleAsync(_cts.Token);
+                    var windowTask = ProcessWindowMessageAsync(_cts.Token);
+                    await Task.WhenAny(handleTask, windowTask).ConfigureAwait(false);
+                    _cts.Cancel();
+                    await Task.WhenAll(handleTask, windowTask).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+                {
                 }
                 catch (Exception ex)
                 {
                     _eof.TrySetException(ex);
                     _close.TrySetException(ex);
                     DataReceived.Writer.TryComplete(ex);
+                    ExtendedDataReceived.Writer.TryComplete(ex);
                     WindowAdjust.Writer.TryComplete(ex);
                     throw;
                 }
                 finally
                 {
                     _cts.Cancel();
+                    DataReceived.Writer.TryComplete();
+                    ExtendedDataReceived.Writer.TryComplete();
+                    WindowAdjust.Writer.TryComplete();
                 }
             });
         }
@@ -107,9 +119,8 @@ namespace Surfus.Shell
         {
             // Maybe handle this logic in the "switch", but just have a "Window Adjust indicator"?
             // Perhaps a 1 buffer channel?
-            while (true)
+            while (await WindowAdjust.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                await WindowAdjust.Reader.WaitToReadAsync(CancellationToken.None).ConfigureAwait(false);
                 await _sendSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
                 try
                 {
@@ -184,7 +195,10 @@ namespace Surfus.Shell
                             break;
                         case ChannelClose close:
                             _close.TrySetResult();
-                            throw new Exception("Channel closed!");
+                            _eof.TrySetResult();
+                            DataReceived.Writer.TryComplete();
+                            ExtendedDataReceived.Writer.TryComplete();
+                            return;
                         case ChannelExtendedData data when ExtendedDataHandling == ExtendedDataHandling.IGNORE:
                             await UpdateWindow(data.Data.Length, cancellationToken).ConfigureAwait(false);
                             break;
@@ -414,6 +428,18 @@ namespace Surfus.Shell
         /// </summary>
         public async Task CloseAsync(CancellationToken cancellationToken)
         {
+            if (Interlocked.Exchange(ref _closing, 1) != 0)
+            {
+                try
+                {
+                    await _backgroundTask.ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+                return;
+            }
+
             try
             {
                 // Mark the channel as closed on our end if there wasn't some other related error.
