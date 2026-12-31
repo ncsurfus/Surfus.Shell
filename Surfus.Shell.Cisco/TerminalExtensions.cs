@@ -1,4 +1,6 @@
 using System;
+using System.Buffers;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -20,27 +22,105 @@ namespace Surfus.Shell.Cisco
         private sealed class PendingBuffer
         {
             private readonly object _gate = new();
-            private string _text = string.Empty;
+            private byte[] _bytes = Array.Empty<byte>();
 
             // shortcut: assumes one reader per terminal at a time; guard the whole call if concurrent readers appear.
-            public string Take()
+            public byte[] Take()
             {
                 lock (_gate)
                 {
-                    var text = _text;
-                    _text = string.Empty;
-                    return text;
+                    var bytes = _bytes;
+                    _bytes = Array.Empty<byte>();
+                    return bytes;
                 }
             }
 
-            public void Put(string text)
+            public void Put(ReadOnlySpan<byte> bytes)
             {
-                if (text.Length == 0)
+                if (bytes.Length == 0)
                     return;
                 lock (_gate)
                 {
-                    _text = text + _text;
+                    var combined = new byte[bytes.Length + _bytes.Length];
+                    bytes.CopyTo(combined);
+                    _bytes.CopyTo(combined.AsSpan(bytes.Length));
+                    _bytes = combined;
                 }
+            }
+        }
+
+        // Accumulates decoded text for one call. Bytes of an incomplete UTF-8 sequence stay in _tail
+        // until the next read completes them, so a character split across reads decodes intact.
+        private sealed class DecodedBuffer
+        {
+            private readonly StringBuilder _text = new();
+            private readonly List<byte> _tail = new();
+
+            public DecodedBuffer(byte[] pending)
+            {
+                Append(pending);
+            }
+
+            public string Text => _text.ToString();
+
+            public void Append(ReadOnlySpan<byte> bytes)
+            {
+                if (_tail.Count > 0)
+                {
+                    var combined = new byte[_tail.Count + bytes.Length];
+                    _tail.CopyTo(combined);
+                    bytes.CopyTo(combined.AsSpan(_tail.Count));
+                    bytes = combined;
+                }
+                var consumed = Decode(bytes);
+                _tail.Clear();
+                for (var i = consumed; i < bytes.Length; i++)
+                    _tail.Add(bytes[i]);
+            }
+
+            // Raw bytes after a text position: the remaining decoded text plus any incomplete sequence.
+            public byte[] RemainingBytes(int textIndex)
+            {
+                var remaining = Encoding.UTF8.GetBytes(_text.ToString(textIndex, _text.Length - textIndex));
+                if (_tail.Count == 0)
+                    return remaining;
+                var result = new byte[remaining.Length + _tail.Count];
+                remaining.CopyTo(result, 0);
+                _tail.CopyTo(result, remaining.Length);
+                return result;
+            }
+
+            // Decodes incomplete trailing bytes as replacement characters at end of stream.
+            public string Flush()
+            {
+                if (_tail.Count > 0)
+                {
+                    _text.Append(Encoding.UTF8.GetString(_tail.ToArray()));
+                    _tail.Clear();
+                }
+                return _text.ToString();
+            }
+
+            private int Decode(ReadOnlySpan<byte> bytes)
+            {
+                var consumed = 0;
+                Span<char> chars = stackalloc char[2];
+                while (consumed < bytes.Length)
+                {
+                    var status = Rune.DecodeFromUtf8(bytes.Slice(consumed), out var rune, out var bytesNeeded);
+                    if (status == OperationStatus.NeedMoreData)
+                        break;
+                    if (status == OperationStatus.InvalidData)
+                    {
+                        _text.Append('\uFFFD');
+                        consumed += Math.Max(bytesNeeded, 1);
+                        continue;
+                    }
+                    var charCount = rune.EncodeToUtf16(chars);
+                    _text.Append(chars.Slice(0, charCount));
+                    consumed += bytesNeeded;
+                }
+                return consumed;
             }
         }
 
@@ -50,13 +130,31 @@ namespace Surfus.Shell.Cisco
         public static async Task<string> ReadAsync(this SshTerminal terminal, CancellationToken cancellationToken)
         {
             var pending = GetPending(terminal);
-            var buffered = pending.Take();
-            if (buffered.Length > 0)
-                return buffered;
-
+            var decoded = new DecodedBuffer(pending.Take());
             var buf = new byte[4096];
-            var n = await terminal.StandardOutput.ReadAsync(buf, 0, buf.Length, cancellationToken).ConfigureAwait(false);
-            return Encoding.UTF8.GetString(buf, 0, n);
+            try
+            {
+                if (decoded.Text.Length == 0)
+                {
+                    while (true)
+                    {
+                        var n = await terminal.StandardOutput.ReadAsync(buf, 0, buf.Length, cancellationToken).ConfigureAwait(false);
+                        if (n == 0)
+                            return decoded.Flush();
+                        decoded.Append(buf.AsSpan(0, n));
+                        if (decoded.Text.Length > 0)
+                            break;
+                    }
+                }
+                var text = decoded.Text;
+                pending.Put(decoded.RemainingBytes(text.Length));
+                return text;
+            }
+            catch
+            {
+                pending.Put(decoded.RemainingBytes(0));
+                throw;
+            }
         }
 
         public static async Task WriteAsync(this SshTerminal terminal, string text, CancellationToken cancellationToken)
@@ -74,26 +172,26 @@ namespace Surfus.Shell.Cisco
         public static async Task<string> ExpectAsync(this SshTerminal terminal, string plainText, CancellationToken cancellationToken)
         {
             var pending = GetPending(terminal);
-            var sb = new StringBuilder(pending.Take());
+            var decoded = new DecodedBuffer(pending.Take());
             var buf = new byte[4096];
             try
             {
                 int index;
-                while ((index = sb.ToString().IndexOf(plainText, StringComparison.Ordinal)) == -1)
+                while ((index = decoded.Text.IndexOf(plainText, StringComparison.Ordinal)) == -1)
                 {
                     var n = await terminal.StandardOutput.ReadAsync(buf, 0, buf.Length, cancellationToken).ConfigureAwait(false);
                     if (n == 0)
                         throw new EndOfStreamException("Connection closed before expected data was received");
-                    sb.Append(Encoding.UTF8.GetString(buf, 0, n));
+                    decoded.Append(buf.AsSpan(0, n));
                 }
-                var text = sb.ToString();
+                var text = decoded.Text;
                 index += plainText.Length;
-                pending.Put(text.Substring(index));
+                pending.Put(decoded.RemainingBytes(index));
                 return text.Substring(0, index);
             }
             catch
             {
-                pending.Put(sb.ToString());
+                pending.Put(decoded.RemainingBytes(0));
                 throw;
             }
         }
@@ -112,25 +210,24 @@ namespace Surfus.Shell.Cisco
         )
         {
             var pending = GetPending(terminal);
-            var sb = new StringBuilder(pending.Take());
+            var decoded = new DecodedBuffer(pending.Take());
             var buf = new byte[4096];
             try
             {
                 Match match;
-                while (!(match = Regex.Match(sb.ToString(), regexText, regexOptions)).Success)
+                while (!(match = Regex.Match(decoded.Text, regexText, regexOptions)).Success)
                 {
                     var n = await terminal.StandardOutput.ReadAsync(buf, 0, buf.Length, cancellationToken).ConfigureAwait(false);
                     if (n == 0)
                         throw new EndOfStreamException("Connection closed before expected data was received");
-                    sb.Append(Encoding.UTF8.GetString(buf, 0, n));
+                    decoded.Append(buf.AsSpan(0, n));
                 }
-                var text = sb.ToString();
-                pending.Put(text.Substring(match.Index + match.Length));
+                pending.Put(decoded.RemainingBytes(match.Index + match.Length));
                 return match;
             }
             catch
             {
-                pending.Put(sb.ToString());
+                pending.Put(decoded.RemainingBytes(0));
                 throw;
             }
         }
