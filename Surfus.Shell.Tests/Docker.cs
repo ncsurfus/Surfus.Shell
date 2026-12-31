@@ -56,6 +56,7 @@ public class UnitTest1
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         await using var ssh = new SshClient("127.0.0.1", 40022);
+        ssh.HostKeyCallback = _ => true; // Test server only.
         await ssh.ConnectAsync(cts.Token);
         var auth = await ssh.AuthenticateAsync("testuser", "testpassword", cts.Token);
         Assert.IsTrue(auth);
@@ -70,6 +71,7 @@ public class UnitTest1
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         await using var ssh = new SshClient("127.0.0.1", 40022);
+        ssh.HostKeyCallback = _ => true; // Test server only.
         await ssh.ConnectAsync(cts.Token);
         var auth = await ssh.AuthenticateAsync("testuser", "badpassword", cts.Token);
         Assert.IsFalse(auth);
@@ -80,6 +82,7 @@ public class UnitTest1
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         await using var ssh = new SshClient("127.0.0.1", 40022);
+        ssh.HostKeyCallback = _ => true; // Test server only.
         await ssh.ConnectAsync(cts.Token);
         var auth = await ssh.AuthenticateAsync("testuser", (m, c) => ValueTask.FromResult("testpassword"), cts.Token);
         Assert.IsTrue(auth);
@@ -94,6 +97,7 @@ public class UnitTest1
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         await using var ssh = new SshClient("127.0.0.1", 40022);
+        ssh.HostKeyCallback = _ => true; // Test server only.
         await ssh.ConnectAsync(cts.Token);
         var auth = await ssh.AuthenticateAsync("testuser", (m, c) => ValueTask.FromResult("badpassword"), cts.Token);
         Assert.IsFalse(auth);
@@ -104,6 +108,7 @@ public class UnitTest1
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         await using var ssh = new SshClient("127.0.0.1", 40022);
+        ssh.HostKeyCallback = _ => true; // Test server only.
         await ssh.ConnectAsync(cts.Token);
         var auth = await ssh.AuthenticateAsync("testuser", "testpassword", cts.Token);
 
@@ -118,6 +123,7 @@ public class UnitTest1
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         await using var ssh = new SshClient("127.0.0.1", 40022);
+        ssh.HostKeyCallback = _ => true; // Test server only.
         await ssh.ConnectAsync(cts.Token);
         var auth = await ssh.AuthenticateAsync("testuser", "testpassword", cts.Token);
 
@@ -148,6 +154,7 @@ public class UnitTest1
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         await using var ssh = new SshClient("127.0.0.1", 40022);
+        ssh.HostKeyCallback = _ => true; // Test server only.
         await ssh.ConnectAsync(cts.Token);
         var auth = await ssh.AuthenticateAsync("testuser", "testpassword", cts.Token);
 

@@ -1,4 +1,4 @@
-﻿using Surfus.Shell.Authentication;
+using Surfus.Shell.Authentication;
 using Surfus.Shell.Exceptions;
 using Surfus.Shell.Messages;
 using Surfus.Shell.Messages.Channel;
@@ -103,6 +103,19 @@ namespace Surfus.Shell
         /// When set, calls this callback function to determine if the host key is valid and if the connection should continue.
         /// </summary>
         public Func<byte[], bool> HostKeyCallback = null;
+
+        internal void ValidateHostKey(byte[] certificate)
+        {
+            ConnectionInfo.ServerCertificate = certificate;
+            if (HostKeyCallback == null)
+            {
+                throw new SshException("Host key verification is required. Set HostKeyCallback before connecting.");
+            }
+            if (!HostKeyCallback(certificate))
+            {
+                throw new SshException("Rejected Host Key.");
+            }
+        }
 
         /// <summary>
         /// An SshClient that can connect designated hostname and port.

@@ -1,4 +1,4 @@
-﻿using System.Numerics;
+using System.Numerics;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Channels;
@@ -114,6 +114,19 @@ namespace Surfus.Shell.KeyExchange.DiffieHellmanGroupExchange
                 .ConfigureAwait(false);
             var dhgGroupMessage = await channelReader.ReadAsync(MessageType.SSH_MSG_KEX_Exchange_31, cancellationToken);
             var dhgGroup = new DhgGroup(dhgGroupMessage.Packet);
+            var groupBits = dhgGroup.P.BigInteger.GetBitLength();
+            if (groupBits < MinimumGroupSize || groupBits > MaximumGroupSize)
+            {
+                throw new SshException("Invalid Diffie-Hellman group size from server!");
+            }
+            if (dhgGroup.P.BigInteger < 3 || dhgGroup.P.BigInteger % 2 == 0)
+            {
+                throw new SshException("Invalid Diffie-Hellman group prime from server!");
+            }
+            if (dhgGroup.G.BigInteger < 2 || dhgGroup.G.BigInteger >= dhgGroup.P.BigInteger)
+            {
+                throw new SshException("Invalid Diffie-Hellman generator from server!");
+            }
 
             // Generate random number 'x'.
             var x = GenerateRandomBigInteger(1, (dhgGroup.P.BigInteger - 1) / 2);
@@ -141,8 +154,8 @@ namespace Surfus.Shell.KeyExchange.DiffieHellmanGroupExchange
                 replyMessage.ServerPublicHostKeyAndCertificates
             );
 
-            _client.ConnectionInfo.ServerCertificate = replyMessage.ServerPublicHostKeyAndCertificates;
             _client.ConnectionInfo.ServerCertificateSize = _signingAlgorithm.KeySize;
+            _client.ValidateHostKey(replyMessage.ServerPublicHostKeyAndCertificates);
 
             // Generate 'H', the computed hash. If data has been tampered via man-in-the-middle-attack 'H' will be incorrect and the connection will be terminated.
             var totalBytes =

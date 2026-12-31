@@ -122,13 +122,8 @@ namespace Surfus.Shell.KeyExchange.DiffieHellman
                 reply.ServerPublicHostKeyAndCertificates
             );
 
-            _sshClient.ConnectionInfo.ServerCertificate = reply.ServerPublicHostKeyAndCertificates;
             _sshClient.ConnectionInfo.ServerCertificateSize = signingAlgorithm.KeySize;
-
-            if (_sshClient.HostKeyCallback != null && !_sshClient.HostKeyCallback(reply.ServerPublicHostKeyAndCertificates))
-            {
-                throw new SshException("Rejected Host Key.");
-            }
+            _sshClient.ValidateHostKey(reply.ServerPublicHostKeyAndCertificates);
 
             // Generate 'H', the computed hash. If data has been tampered via man-in-the-middle-attack 'H' will be incorrect and the connection will be terminated.s
             var totalBytes =
