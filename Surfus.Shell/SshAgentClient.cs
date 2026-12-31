@@ -37,6 +37,8 @@ namespace Surfus.Shell
         private const byte SSH_AGENTC_SIGN_REQUEST = 13;
         private const byte SSH_AGENT_SIGN_RESPONSE = 14;
         private const byte SSH_AGENT_FAILURE = 5;
+        private const uint SSH_AGENT_RSA_SHA2_256 = 0x02;
+        private const uint SSH_AGENT_RSA_SHA2_512 = 0x04;
 
         private readonly Socket? _socket;
         private readonly Stream _stream;
@@ -109,10 +111,40 @@ namespace Surfus.Shell
         /// <summary>
         /// Asks the agent to sign data with the specified key.
         /// </summary>
-        public async Task<byte[]> SignAsync(
+        public Task<byte[]> SignAsync(
             ReadOnlyMemory<byte> keyBlob,
             ReadOnlyMemory<byte> data,
             CancellationToken cancellationToken = default
+        ) => SignAsync(keyBlob, data, 0u, cancellationToken);
+
+        /// <summary>
+        /// Asks the agent to sign data with the specified key using the given public key
+        /// algorithm name (for example "rsa-sha2-512" for an RSA key). The signature the
+        /// agent returns uses the requested algorithm.
+        /// </summary>
+        public Task<byte[]> SignAsync(
+            ReadOnlyMemory<byte> keyBlob,
+            ReadOnlyMemory<byte> data,
+            string algorithm,
+            CancellationToken cancellationToken = default
+        )
+        {
+            // RFC 8332 / draft-miller-ssh-agent: an RSA sign request must set a flag for the
+            // SHA-2 signature; flags=0 yields a legacy SHA-1 "ssh-rsa" signature.
+            var flags = algorithm switch
+            {
+                "rsa-sha2-256" => SSH_AGENT_RSA_SHA2_256,
+                "rsa-sha2-512" => SSH_AGENT_RSA_SHA2_512,
+                _ => 0u,
+            };
+            return SignAsync(keyBlob, data, flags, cancellationToken);
+        }
+
+        private async Task<byte[]> SignAsync(
+            ReadOnlyMemory<byte> keyBlob,
+            ReadOnlyMemory<byte> data,
+            uint flags,
+            CancellationToken cancellationToken
         )
         {
             // Build: byte type + string key_blob + string data + uint32 flags
@@ -126,10 +158,7 @@ namespace Surfus.Shell
             WriteUInt32(buf, ref pos, (uint)data.Length);
             data.Span.CopyTo(buf.AsSpan(pos));
             pos += data.Length;
-            // TODO: flags=0 means SSH_AGENT_RSA_SHA2_256/512 are not requested, so the agent
-            // defaults to SHA-1 for RSA keys. For rsa-sha2-256 set flags=2, for rsa-sha2-512 set flags=4.
-            // This requires knowing which algorithm was negotiated.
-            WriteUInt32(buf, ref pos, 0); // flags
+            WriteUInt32(buf, ref pos, flags);
 
             await SendAsync(buf, cancellationToken).ConfigureAwait(false);
             var response = await ReceiveAsync(cancellationToken).ConfigureAwait(false);

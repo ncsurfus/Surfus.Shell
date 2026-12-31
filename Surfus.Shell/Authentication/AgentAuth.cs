@@ -10,15 +10,19 @@ namespace Surfus.Shell.Authentication
     {
         private readonly SshAgentClient _agent;
         private readonly SshAgentKey _key;
+        private readonly string _publicKeyAlgorithm;
 
         internal AgentAuth(SshAgentClient agent, SshAgentKey key)
         {
             _agent = agent;
             _key = key;
+            // RFC 8332: RSA keys authenticate with rsa-sha2-512 while the key blob keeps
+            // the "ssh-rsa" key type; the agent must sign with the same algorithm.
+            _publicKeyAlgorithm = key.KeyType == "ssh-rsa" ? "rsa-sha2-512" : key.KeyType;
         }
 
         public Task<IClientMessage> CreateRequestAsync(string username, CancellationToken cancellationToken) =>
-            Task.FromResult<IClientMessage>(new UaRequest(username, "ssh-connection", _key.KeyType, _key.KeyBlob, null));
+            Task.FromResult<IClientMessage>(new UaRequest(username, "ssh-connection", _publicKeyAlgorithm, _key.KeyBlob, null));
 
         public async Task<IClientMessage?> HandleMessage60Async(
             string username,
@@ -34,7 +38,7 @@ namespace Surfus.Shell.Authentication
                 + "ssh-connection".GetAsciiStringSize()
                 + "publickey".GetAsciiStringSize()
                 + 1
-                + _key.KeyType.GetAsciiStringSize()
+                + _publicKeyAlgorithm.GetAsciiStringSize()
                 + _key.KeyBlob.GetBinaryStringSize();
 
             var w = new ByteWriter(dataSize);
@@ -44,11 +48,13 @@ namespace Surfus.Shell.Authentication
             w.WriteAsciiString("ssh-connection");
             w.WriteAsciiString("publickey");
             w.WriteByte(1);
-            w.WriteAsciiString(_key.KeyType);
+            w.WriteAsciiString(_publicKeyAlgorithm);
             w.WriteBinaryString(_key.KeyBlob);
 
-            var signature = await _agent.SignAsync(_key.KeyBlob, w.Bytes, cancellationToken).ConfigureAwait(false);
-            return new UaRequest(username, "ssh-connection", _key.KeyType, _key.KeyBlob, signature);
+            var signature = await _agent
+                .SignAsync(_key.KeyBlob, w.Bytes, _publicKeyAlgorithm, cancellationToken)
+                .ConfigureAwait(false);
+            return new UaRequest(username, "ssh-connection", _publicKeyAlgorithm, _key.KeyBlob, signature);
         }
     }
 }

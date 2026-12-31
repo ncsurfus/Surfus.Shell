@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -25,6 +26,58 @@ public class OpenSshIntegrationTests
         await client.AuthenticateAsync(Environment.UserName, key, Timeout());
 
         Assert.True(client.IsConnected);
+    }
+
+    [Fact]
+    public async Task ConnectAndAuthenticate_PublicKey_Rsa()
+    {
+        await using var server = await OpenSshTestServer.StartAsync();
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await client.ConnectAsync(Timeout());
+
+        var key = new PrivateKeyAuth(File.ReadAllText(server.RsaPrivateKeyPath));
+        await client.AuthenticateAsync(Environment.UserName, key, Timeout());
+
+        Assert.True(client.IsConnected);
+    }
+
+    [Fact]
+    public async Task ConnectAndAuthenticate_AgentRsa()
+    {
+        await using var server = await OpenSshTestServer.StartAsync();
+        var agentDir = Path.Combine(Path.GetTempPath(), "sa-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+        Directory.CreateDirectory(agentDir);
+        var socketPath = Path.Combine(agentDir, "agent.sock");
+        var agentPid = 0;
+        try
+        {
+            var agentOutput = await RunAsync("ssh-agent", $"-a {socketPath}");
+            foreach (var line in agentOutput.Split('\n'))
+            {
+                if (line.StartsWith("SSH_AGENT_PID="))
+                    agentPid = int.Parse(line.Split('=', ';')[1]);
+            }
+            await RunAsync("ssh-add", server.RsaPrivateKeyPath, ("SSH_AUTH_SOCK", socketPath));
+
+            using var agent = await SshAgentClient.ConnectAsync(socketPath, Timeout());
+            var keys = await agent.ListKeysAsync(Timeout());
+            Assert.Single(keys);
+            Assert.Equal("ssh-rsa", keys[0].KeyType);
+
+            await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+            await client.ConnectAsync(Timeout(20));
+            await client.AuthenticateAsync(Environment.UserName, agent, keys[0], Timeout(20));
+
+            Assert.True(client.IsConnected);
+        }
+        finally
+        {
+            if (agentPid > 0)
+            {
+                try { Process.GetProcessById(agentPid).Kill(); } catch { }
+            }
+            try { Directory.Delete(agentDir, recursive: true); } catch { }
+        }
     }
 
     [Theory]
@@ -174,5 +227,27 @@ public class OpenSshIntegrationTests
         }
 
         Assert.Contains("test123", output);
+    }
+
+    private static async Task<string> RunAsync(string command, string args, params (string key, string value)[] env)
+    {
+        var psi = new ProcessStartInfo(command, args)
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        foreach (var (key, value) in env)
+            psi.Environment[key] = value;
+
+        var proc = Process.Start(psi) ?? throw new Exception($"Failed to run {command}");
+        var stdout = await proc.StandardOutput.ReadToEndAsync();
+        await proc.WaitForExitAsync();
+        if (proc.ExitCode != 0)
+        {
+            var stderr = await proc.StandardError.ReadToEndAsync();
+            throw new Exception($"{command} {args} failed (exit {proc.ExitCode}): {stderr}");
+        }
+        return stdout;
     }
 }

@@ -10,18 +10,31 @@ public sealed class OpenSshTestServer : IAsyncDisposable
 {
     private readonly Process _process;
     private readonly string _tempDir;
+    private readonly Task _stdoutDrain;
+    private readonly Task _stderrDrain;
 
     public int Port { get; }
     public string User { get; } = "testuser";
     public string Password { get; } = "testpass";
     public string PrivateKeyPath { get; }
+    public string RsaPrivateKeyPath { get; }
 
-    private OpenSshTestServer(Process process, string tempDir, int port, string privateKeyPath)
+    private OpenSshTestServer(
+        Process process,
+        string tempDir,
+        int port,
+        string privateKeyPath,
+        string rsaPrivateKeyPath,
+        Task stdoutDrain,
+        Task stderrDrain)
     {
         _process = process;
         _tempDir = tempDir;
+        _stdoutDrain = stdoutDrain;
+        _stderrDrain = stderrDrain;
         Port = port;
         PrivateKeyPath = privateKeyPath;
+        RsaPrivateKeyPath = rsaPrivateKeyPath;
     }
 
     public static async Task<OpenSshTestServer> StartAsync(
@@ -44,10 +57,15 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         var userKeyPath = Path.Combine(tempDir, "user_key");
         await RunAsync("ssh-keygen", $"-t ecdsa -b 256 -f {userKeyPath} -N \"\" -m PEM");
 
-        // Create authorized_keys
+        // Generate an RSA user key pair (PEM/PKCS#1, the format PrivateKeyAuth loads)
+        var rsaKeyPath = Path.Combine(tempDir, "user_key_rsa");
+        await RunAsync("ssh-keygen", $"-t rsa -b 2048 -f {rsaKeyPath} -N \"\" -m PEM");
+
+        // Create authorized_keys with both user keys
         var pubKey = await File.ReadAllTextAsync($"{userKeyPath}.pub");
+        var rsaPubKey = await File.ReadAllTextAsync($"{rsaKeyPath}.pub");
         var authKeysPath = Path.Combine(tempDir, "authorized_keys");
-        await File.WriteAllTextAsync(authKeysPath, pubKey);
+        await File.WriteAllTextAsync(authKeysPath, pubKey.TrimEnd() + "\n" + rsaPubKey.TrimEnd() + "\n");
 
         // Write sshd_config
         var configPath = Path.Combine(tempDir, "sshd_config");
@@ -94,13 +112,19 @@ public sealed class OpenSshTestServer : IAsyncDisposable
             }
         }
 
-        return new OpenSshTestServer(process, tempDir, port, userKeyPath);
+        // sshd logs at LogLevel DEBUG for its whole lifetime; keep draining stdout and
+        // stderr so the child never blocks writing to a full pipe (T-1).
+        var stdoutDrain = process.StandardOutput.ReadToEndAsync();
+        var stderrDrain = process.StandardError.ReadToEndAsync();
+
+        return new OpenSshTestServer(process, tempDir, port, userKeyPath, rsaKeyPath, stdoutDrain, stderrDrain);
     }
 
     public async ValueTask DisposeAsync()
     {
         try { if (!_process.HasExited) _process.Kill(entireProcessTree: true); } catch { }
         try { await _process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+        try { await Task.WhenAll(_stdoutDrain, _stderrDrain).WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
         _process.Dispose();
         try { Directory.Delete(_tempDir, recursive: true); } catch { }
     }
