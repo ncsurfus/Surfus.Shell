@@ -29,7 +29,7 @@ namespace Surfus.Shell
 
         // Bytes consumed by the reader since the last window adjust. Accumulated via Interlocked.Add;
         // flushed in FlushWindowAdjustAsync using a CompareExchange loop to avoid losing concurrent additions.
-        private int _consumedBytes;
+        private long _consumedBytes;
 
         private readonly Channel<bool> _sendWindowSignal = Channel.CreateBounded<bool>(1);
 
@@ -37,11 +37,13 @@ namespace Surfus.Shell
         private readonly Queue<TaskCompletionSource<bool>> _pendingRequests = new();
         private volatile bool _opened;
         private int _closed; // 0 = open, 1 = closed. Used with Interlocked for atomic close.
+        private int _closeSent; // 0 = CHANNEL_CLOSE not sent, 1 = sent. Ensures at most one close is sent.
 
         /// <summary>
         /// Number of consumed bytes that triggers sending a window adjust to the server.
+        /// Set in <see cref="OpenAsync"/> from the initial window advertised in the open message.
         /// </summary>
-        internal int WindowRefill { get; set; } = 50000;
+        internal int WindowRefill { get; set; }
 
         public uint ServerId { get; private set; }
         internal uint ClientId { get; }
@@ -126,15 +128,13 @@ namespace Surfus.Shell
         /// </summary>
         public async Task CloseAsync(CancellationToken cancellationToken)
         {
-            if (Interlocked.CompareExchange(ref _closed, 1, 0) == 0)
-            {
-                _sendWindowSignal.Writer.TryComplete();
-                await Inbox.SendAsync(new ChannelClose(ServerId), cancellationToken).ConfigureAwait(false);
-            }
+            Interlocked.Exchange(ref _closed, 1);
+            _sendWindowSignal.Writer.TryComplete();
+            await SendCloseOnceAsync(cancellationToken).ConfigureAwait(false);
         }
 
         /// <inheritdoc/>
-        public ValueTask DisposeAsync()
+        public async ValueTask DisposeAsync()
         {
             Interlocked.Exchange(ref _closed, 1);
             Stdout.Complete();
@@ -147,13 +147,32 @@ namespace Surfus.Shell
                     _pendingRequests.Dequeue().TrySetException(new SshException("Channel closed."));
                 }
             }
+            try
+            {
+                await SendCloseOnceAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best-effort: the connection may already be gone.
+            }
             Registration?.Dispose();
             Inbox.Dispose();
-            return ValueTask.CompletedTask;
+        }
+
+        private Task SendCloseOnceAsync(CancellationToken cancellationToken)
+        {
+            if (!_opened || Interlocked.CompareExchange(ref _closeSent, 1, 0) != 0)
+            {
+                return Task.CompletedTask;
+            }
+            return Inbox.SendAsync(new ChannelClose(ServerId), cancellationToken);
         }
 
         internal async Task OpenAsync(ChannelOpen openMessage, CancellationToken cancellationToken)
         {
+            // Refill the window after consuming half of the advertised initial window so a
+            // WINDOW_ADJUST goes out before the peer's send window runs out, whatever size was chosen.
+            WindowRefill = (int)Math.Clamp((long)openMessage.InitialWindowSize / 2, 1L, int.MaxValue);
             await Inbox.SendAsync(openMessage, cancellationToken).ConfigureAwait(false);
 
             while (true)
@@ -292,6 +311,14 @@ namespace Surfus.Shell
                     Stdout.Complete();
                     Stderr.Complete();
                     _sendWindowSignal.Writer.TryComplete();
+                    try
+                    {
+                        await SendCloseOnceAsync(CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // Best-effort reciprocal close; the connection may already be gone.
+                    }
                     return false;
 
                 default:
@@ -343,7 +370,7 @@ namespace Surfus.Shell
         {
             // Use CompareExchange loop to subtract only what we're claiming, so concurrent
             // additions from the other stream's OnConsumed are not lost.
-            int toRefill;
+            long toRefill;
             while (true)
             {
                 var current = Volatile.Read(ref _consumedBytes);
