@@ -9,21 +9,28 @@ namespace Surfus.Shell.Cisco
 {
     public static class CiscoExtensions
     {
+        // Case-insensitive: platforms spell the password prompt differently.
+        private const string PasswordOrPromptPattern = @"(?<passwordPrompt>password:?\s*)|((?<privileged>\#)|(?<user>[^#>]*)>)\s*";
+
         public static async Task<CiscoTerminal> CiscoInitializeAndEnable(
             this SshTerminal terminal,
             string enablePassword,
             CancellationToken cancellationToken
         )
         {
-            // Wait for the initial prompt.
-            await terminal.ReadAsync(cancellationToken);
+            // Wait for the initial prompt; an empty read means the device closed the connection.
+            var initialOutput = await terminal.ReadAsync(cancellationToken);
+            if (string.IsNullOrEmpty(initialOutput))
+            {
+                throw new SshException("Connection closed before the initial prompt was received.");
+            }
 
             // Get the prompt
             var prompt = await terminal.GetPromptAsync(cancellationToken);
 
             if (prompt.Groups["privileged"].Success)
             {
-                await terminal.FixTerminalLength(cancellationToken);
+                await terminal.FixTerminalLength(prompt.Groups["fullPrompt"].Value, cancellationToken);
                 return new CiscoTerminal
                 {
                     Prompt = prompt.Groups["fullPrompt"].Value,
@@ -33,8 +40,9 @@ namespace Surfus.Shell.Cisco
             }
 
             await terminal.GetEnableModeAsync(enablePassword, cancellationToken);
+
             prompt = await terminal.GetPromptAsync(cancellationToken);
-            await terminal.FixTerminalLength(cancellationToken);
+            await terminal.FixTerminalLength(prompt.Groups["fullPrompt"].Value, cancellationToken);
             return new CiscoTerminal
             {
                 Prompt = prompt.Groups["fullPrompt"].Value,
@@ -59,6 +67,10 @@ namespace Surfus.Shell.Cisco
                     )
                     .ConfigureAwait(false);
             }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
                 throw new SshException("Failed to get prompt", ex);
@@ -68,6 +80,10 @@ namespace Surfus.Shell.Cisco
             {
                 await terminal.WriteLineAsync(cancellationToken);
                 await terminal.ExpectAsync(prompt.Groups["fullPrompt"].Value, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -83,10 +99,7 @@ namespace Surfus.Shell.Cisco
             await terminal.WriteLineAsync("enable", cancellationToken).ConfigureAwait(false);
 
             var enablePrompt = await terminal
-                .ExpectRegexMatchAsync(
-                    @"(?<passwordPrompt>(Password|password):?\s*)|((?<privileged>\#)|(?<user>[^#>]*)>)\s*",
-                    cancellationToken
-                )
+                .ExpectRegexMatchAsync(PasswordOrPromptPattern, RegexOptions.IgnoreCase, cancellationToken)
                 .ConfigureAwait(false);
 
             // Server gave privileged prompt with no password.
@@ -112,10 +125,7 @@ namespace Surfus.Shell.Cisco
 
             // Check result of new prompt
             var enableResult = await terminal
-                .ExpectRegexMatchAsync(
-                    @"(?<passwordPrompt>(Password|password):?\s*)|((?<privileged>\#)|(?<user>[^#>]*)>)\s*",
-                    cancellationToken
-                )
+                .ExpectRegexMatchAsync(PasswordOrPromptPattern, RegexOptions.IgnoreCase, cancellationToken)
                 .ConfigureAwait(false);
             if (enableResult.Groups["privileged"].Success)
             {
@@ -133,12 +143,23 @@ namespace Surfus.Shell.Cisco
             }
         }
 
-        private static async Task FixTerminalLength(this SshTerminal terminal, CancellationToken cancellationToken)
+        internal static async Task FixTerminalLength(this SshTerminal terminal, string prompt, CancellationToken cancellationToken)
         {
-            await terminal.WriteLineAsync("terminal length 0", cancellationToken);
-            await terminal.ExpectAsync("terminal length 0", cancellationToken);
-            await terminal.WriteLineAsync("terminal pager 0", cancellationToken);
-            await terminal.ExpectAsync("terminal pager 0", cancellationToken);
+            // Wait for the prompt, not the echo: the device echoes input first and may reject either command.
+            await RunCommandToPromptAsync(terminal, "terminal length 0", prompt, cancellationToken).ConfigureAwait(false);
+            await RunCommandToPromptAsync(terminal, "terminal pager 0", prompt, cancellationToken).ConfigureAwait(false);
+        }
+
+        private static async Task RunCommandToPromptAsync(
+            SshTerminal terminal,
+            string command,
+            string prompt,
+            CancellationToken cancellationToken
+        )
+        {
+            await terminal.WriteLineAsync(command, cancellationToken).ConfigureAwait(false);
+            // Consumes the echo, any command output or error text, and the prompt.
+            await terminal.ExpectAsync(prompt, cancellationToken).ConfigureAwait(false);
         }
     }
 
