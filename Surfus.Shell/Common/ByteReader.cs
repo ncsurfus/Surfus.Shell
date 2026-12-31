@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Numerics;
 using System.Text;
 using Surfus.Shell.Exceptions;
@@ -59,28 +60,14 @@ namespace Surfus.Shell
         internal uint ReadUInt32()
         {
             EnsureAvailable(4);
-            var span = Span;
-            uint value;
-            if (BitConverter.IsLittleEndian)
-            {
-                value = (uint)(span[Position] << 24 | span[Position + 1] << 16 | span[Position + 2] << 8 | span[Position + 3]);
-            }
-            else
-            {
-                value = (uint)(span[Position] | span[Position + 1] << 8 | span[Position + 2] << 16 | span[Position + 3] << 24);
-            }
-
+            var value = BinaryPrimitives.ReadUInt32BigEndian(Span.Slice(Position, 4));
             Position += 4;
             return value;
         }
 
         internal static uint ReadUInt32(ReadOnlySpan<byte> buffer)
         {
-            if (BitConverter.IsLittleEndian)
-            {
-                return (uint)(buffer[0] << 24 | buffer[1] << 16 | buffer[2] << 8 | buffer[3]);
-            }
-            return (uint)(buffer[0] | buffer[1] << 8 | buffer[2] << 16 | buffer[3] << 24);
+            return BinaryPrimitives.ReadUInt32BigEndian(buffer);
         }
 
         internal NameList ReadNameList()

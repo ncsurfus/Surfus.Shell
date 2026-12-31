@@ -121,6 +121,10 @@ namespace Surfus.Shell.KeyExchange.DiffieHellmanGroupExchange
             {
                 throw new SshException("Server DH group P is too small (must be at least 2048 bits).");
             }
+            if (p.BigInteger.GetBitLength() > MaximumGroupSize)
+            {
+                throw new SshException("Server DH group P is too large (must be at most 8192 bits).");
+            }
             if (p.BigInteger % 2 == 0)
             {
                 throw new SshException("Server DH group P must be odd.");

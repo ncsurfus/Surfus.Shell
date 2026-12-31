@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Text;
 using Surfus.Shell.Extensions;
@@ -105,20 +106,8 @@ namespace Surfus.Shell
         internal void WriteUint(uint value)
         {
             Debug.Assert(Position + 4 <= Bytes.Length, "ByteWriter overflow: Position exceeds buffer length.");
-            if (BitConverter.IsLittleEndian)
-            {
-                Bytes[Position++] = (byte)(value >> 24);
-                Bytes[Position++] = (byte)(value >> 16);
-                Bytes[Position++] = (byte)(value >> 8);
-                Bytes[Position++] = (byte)value;
-            }
-            else
-            {
-                Bytes[Position++] = (byte)value;
-                Bytes[Position++] = (byte)(value >> 8);
-                Bytes[Position++] = (byte)(value >> 16);
-                Bytes[Position++] = (byte)(value >> 24);
-            }
+            BinaryPrimitives.WriteUInt32BigEndian(Bytes.AsSpan(Position, 4), value);
+            Position += 4;
         }
 
         /// <summary>
@@ -127,20 +116,7 @@ namespace Surfus.Shell
         /// <param name="value"></param>
         internal static void WriteUint(Span<byte> bytes, uint value)
         {
-            if (BitConverter.IsLittleEndian)
-            {
-                bytes[0] = (byte)(value >> 24);
-                bytes[1] = (byte)(value >> 16);
-                bytes[2] = (byte)(value >> 8);
-                bytes[3] = (byte)value;
-            }
-            else
-            {
-                bytes[0] = (byte)value;
-                bytes[1] = (byte)(value >> 8);
-                bytes[2] = (byte)(value >> 16);
-                bytes[3] = (byte)(value >> 24);
-            }
+            BinaryPrimitives.WriteUInt32BigEndian(bytes, value);
         }
 
         /// <summary>

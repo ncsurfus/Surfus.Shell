@@ -1,5 +1,6 @@
 using System;
 using System.Security.Cryptography;
+using Surfus.Shell.Exceptions;
 
 namespace Surfus.Shell.Signing
 {
@@ -7,18 +8,25 @@ namespace Surfus.Shell.Signing
     {
         internal RsaSha512(ReadOnlyMemory<byte> publicCertificate)
         {
-            var reader = new SpanReader(publicCertificate.Span);
-            var keyType = reader.ReadSshAsciiString();
-            if (!keyType.Is("ssh-rsa"u8))
+            try
             {
-                throw new Exception("Expected ssh-rsa signature type");
+                var reader = new SpanReader(publicCertificate.Span);
+                var keyType = reader.ReadSshAsciiString();
+                if (!keyType.Is("ssh-rsa"u8))
+                {
+                    throw new SshException("Expected ssh-rsa signature type");
+                }
+
+                var exponent = reader.ReadRsaParameter();
+                var modulus = reader.ReadRsaParameter();
+
+                RsaParameters = new RSAParameters { Exponent = exponent, Modulus = modulus };
+                KeySize = modulus.Length * 8;
             }
-
-            var exponent = reader.ReadRsaParameter();
-            var modulus = reader.ReadRsaParameter();
-
-            RsaParameters = new RSAParameters { Exponent = exponent, Modulus = modulus };
-            KeySize = modulus.Length * 8;
+            catch (Exception ex) when (ex is ArgumentException or IndexOutOfRangeException)
+            {
+                throw new SshException("Malformed ssh-rsa public key.", ex);
+            }
         }
 
         public RSAParameters RsaParameters { get; }
@@ -27,18 +35,25 @@ namespace Surfus.Shell.Signing
 
         public override bool VerifySignature(ReadOnlySpan<byte> data, ReadOnlySpan<byte> signature)
         {
-            using var rsaService = RSA.Create();
-            rsaService.ImportParameters(RsaParameters);
-
-            var reader = new SpanReader(signature);
-            var sigType = reader.ReadSshAsciiString();
-            if (!sigType.Is("rsa-sha2-512"u8))
+            try
             {
-                throw new Exception($"Expected {Name} signature type");
-            }
+                var reader = new SpanReader(signature);
+                var sigType = reader.ReadSshAsciiString();
+                if (!sigType.Is("rsa-sha2-512"u8))
+                {
+                    return false;
+                }
 
-            var sigData = reader.ReadBinaryString();
-            return rsaService.VerifyData(data, sigData, HashAlgorithmName.SHA512, RSASignaturePadding.Pkcs1);
+                var sigData = reader.ReadBinaryString();
+
+                using var rsaService = RSA.Create();
+                rsaService.ImportParameters(RsaParameters);
+                return rsaService.VerifyData(data, sigData, HashAlgorithmName.SHA512, RSASignaturePadding.Pkcs1);
+            }
+            catch (Exception ex) when (ex is ArgumentException or IndexOutOfRangeException or CryptographicException)
+            {
+                return false;
+            }
         }
     }
 }

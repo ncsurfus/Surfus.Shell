@@ -8,6 +8,15 @@ using Surfus.Shell.Messages.UserAuth;
 namespace Surfus.Shell.Authentication
 {
     /// <summary>
+    /// Thrown when an encrypted private key cannot be decrypted with the supplied passphrase.
+    /// </summary>
+    public class SshInvalidPassphraseException : Exceptions.SshException
+    {
+        public SshInvalidPassphraseException(string message, Exception innerException)
+            : base(message, innerException) { }
+    }
+
+    /// <summary>
     /// Authenticates using a private key loaded from PEM format.
     /// Supports RSA and ECDSA (nistp256/384/521) keys.
     /// </summary>
@@ -174,43 +183,71 @@ namespace Surfus.Shell.Authentication
             buf[pos++] = (byte)value;
         }
 
-        private static (AsymmetricAlgorithm key, string keyType, byte[] publicBlob) LoadKey(string pem, string? passphrase = null)
-        {
-            // Try RSA
-            try
-            {
-                var rsa = RSA.Create();
-                if (passphrase != null)
-                {
-                    rsa.ImportFromEncryptedPem(pem, passphrase);
-                }
-                else
-                {
-                    rsa.ImportFromPem(pem);
-                }
-                var (kt, blob) = DeriveKeyInfo(rsa);
-                return (rsa, kt, blob);
-            }
-            catch { }
+        private static (AsymmetricAlgorithm key, string keyType, byte[] publicBlob) LoadKey(string pem, string? passphrase = null) =>
+            LoadKey(pem, passphrase, RSA.Create, ECDsa.Create);
 
-            // Try ECDSA
-            try
+        // Factories are injectable so tests can verify failed key objects are disposed.
+        internal static (AsymmetricAlgorithm key, string keyType, byte[] publicBlob) LoadKey(
+            string pem,
+            string? passphrase,
+            Func<RSA> rsaFactory,
+            Func<ECDsa> ecdsaFactory
+        )
+        {
+            CryptographicException? passphraseError = null;
+            var decrypted = false;
+
+            Func<AsymmetricAlgorithm>[] attempts = [() => rsaFactory(), () => ecdsaFactory()];
+            foreach (var create in attempts)
             {
-                var ecdsa = ECDsa.Create();
-                if (passphrase != null)
+                var attempt = create();
+                var loaded = false;
+                try
                 {
-                    ecdsa.ImportFromEncryptedPem(pem, passphrase);
+                    ImportPem(attempt, pem, passphrase);
+                    decrypted = true;
+                    var (keyType, blob) = DeriveKeyInfo(attempt);
+                    loaded = true;
+                    return (attempt, keyType, blob);
                 }
-                else
+                catch (CryptographicException ex) when (passphrase != null)
                 {
-                    ecdsa.ImportFromPem(pem);
+                    passphraseError ??= ex;
                 }
-                var (kt, blob) = DeriveKeyInfo(ecdsa);
-                return (ecdsa, kt, blob);
+                catch (Exception)
+                {
+                    // Not this key type; try the next one.
+                }
+                finally
+                {
+                    if (!loaded)
+                    {
+                        attempt.Dispose();
+                    }
+                }
             }
-            catch { }
+
+            if (passphraseError != null && !decrypted)
+            {
+                throw new SshInvalidPassphraseException(
+                    "Could not decrypt private key. The passphrase may be incorrect, or the key is corrupt or unsupported.",
+                    passphraseError
+                );
+            }
 
             throw new NotSupportedException("Could not load private key. Supported formats: RSA, ECDSA (nistp256/384/521).");
+        }
+
+        private static void ImportPem(AsymmetricAlgorithm key, string pem, string? passphrase)
+        {
+            if (passphrase != null)
+            {
+                key.ImportFromEncryptedPem(pem.AsSpan(), passphrase.AsSpan());
+            }
+            else
+            {
+                key.ImportFromPem(pem.AsSpan());
+            }
         }
 
         private static (string keyType, byte[] publicBlob) DeriveKeyInfo(AsymmetricAlgorithm key)
