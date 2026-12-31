@@ -1,3 +1,8 @@
 [tools]
 dotnet = "9.0.315"
 go = "1.26.5"
+
+"conda:openssh" = "10.5p1"
+
+[env]
+MISE_CONDA_CHANNEL = "conda-forge"
