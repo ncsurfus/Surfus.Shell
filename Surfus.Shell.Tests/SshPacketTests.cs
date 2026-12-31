@@ -14,7 +14,7 @@ public class SshPacketTests
 
         Assert.Equal(4, packet.Offset); // Skips sequence number
         Assert.True(packet.Length > 0);
-        Assert.NotNull(packet.Reader);
+        Assert.True(packet.Reader.Bytes.Length > 0);
     }
 
     [Fact]
@@ -73,10 +73,9 @@ public class SshPacketTests
 
         var packet = new SshPacket(writer, paddingMultiplier: 8);
 
-        // The reader should be positioned at the data start (after message type byte)
-        // The message type byte was already written by ByteWriter constructor
-        // Reader starts at DataIndex (9), and the first byte read was the message type
-        Assert.NotNull(packet.Reader);
+        // The reader starts at DataIndex, where ByteWriter wrote the message type byte.
+        Assert.Equal((byte)MessageType.SSH_MSG_IGNORE, packet.Reader.ReadByte());
+        Assert.Equal(12345u, packet.Reader.ReadUInt32());
     }
 
     [Fact]

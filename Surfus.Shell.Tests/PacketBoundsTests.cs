@@ -69,4 +69,45 @@ public class PacketBoundsTests
 
         Assert.Equal(payload, messageEvent.Payload.ToArray());
     }
+
+    [Fact]
+    public void Reader_PositionPersistsAcrossSeparatePropertyAccesses()
+    {
+        byte[] payload = [0x00, 0x00, 0x00, 0x2A, 0x99];
+        var packet = CreatePacket(MessageType.SSH_MSG_IGNORE, payload, paddingLength: 4, pooled: true);
+
+        Assert.Equal((byte)MessageType.SSH_MSG_IGNORE, packet.Reader.ReadByte());
+        Assert.Equal(42u, packet.Reader.ReadUInt32());
+        Assert.Equal(5, packet.Reader.Position);
+    }
+
+    [Fact]
+    public void WirePacket_NoRoomForMessageType_ThrowsOnReaderAccess()
+    {
+        var buffer = new byte[4 + 4 + 5];
+        BinaryPrimitives.WriteUInt32BigEndian(buffer.AsSpan(4), 5);
+        buffer[8] = 4;
+        var packet = new SshPacket(buffer, packetStart: 4, packetLength: 4 + 5, pooled: true);
+
+        Assert.Throws<SshException>(() => packet.Reader.ReadByte());
+    }
+
+    [Fact]
+    public void Reader_DoesNotAllocateOnRead()
+    {
+        byte[] payload = [0x11, 0x22];
+        // Warm up the JIT before measuring.
+        var warmup = CreatePacket(MessageType.SSH_MSG_IGNORE, payload, paddingLength: 4, pooled: true);
+        _ = warmup.Reader.ReadByte();
+
+        var packet = CreatePacket(MessageType.SSH_MSG_IGNORE, payload, paddingLength: 4, pooled: true);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var type = packet.Reader.ReadByte();
+        var position = packet.Reader.Position;
+        var after = GC.GetAllocatedBytesForCurrentThread();
+
+        Assert.Equal((byte)MessageType.SSH_MSG_IGNORE, type);
+        Assert.Equal(1, position);
+        Assert.Equal(0, after - before);
+    }
 }
