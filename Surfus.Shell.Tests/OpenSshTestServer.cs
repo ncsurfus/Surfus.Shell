@@ -4,7 +4,7 @@ namespace Surfus.Shell.Tests;
 
 /// <summary>
 /// Launches an OpenSSH sshd in user mode for integration testing.
-/// Works on macOS (Homebrew) and Linux.
+/// Uses the OpenSSH tools on PATH.
 /// </summary>
 public sealed class OpenSshTestServer : IAsyncDisposable
 {
@@ -32,7 +32,7 @@ public sealed class OpenSshTestServer : IAsyncDisposable
     {
         var sshdPath = FindSshd();
         if (sshdPath == null)
-            throw new InvalidOperationException("sshd not found. Install via 'brew install openssh' (macOS) or ensure /usr/sbin/sshd exists (Linux). Skip these tests with --filter \"!OpenSsh\".");
+            throw new InvalidOperationException("sshd not found. Run mise install and run tests with mise exec.");
         var tempDir = Path.Combine(Path.GetTempPath(), $"surfus-sshd-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir);
 
@@ -113,6 +113,13 @@ public sealed class OpenSshTestServer : IAsyncDisposable
             if (!Path.IsPathFullyQualified(overridePath) || !File.Exists(overridePath))
                 throw new InvalidOperationException("SURFUS_TEST_SSHD must name an existing absolute sshd path.");
             return overridePath;
+        }
+
+        foreach (var directory in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator))
+        {
+            if (string.IsNullOrEmpty(directory)) continue;
+            var candidate = Path.GetFullPath(Path.Combine(directory, "sshd"));
+            if (File.Exists(candidate)) return candidate;
         }
 
         // macOS Homebrew
