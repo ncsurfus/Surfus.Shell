@@ -15,6 +15,7 @@ namespace Surfus.Shell.Authentication
     {
         private readonly AsymmetricAlgorithm _key;
         private readonly string _keyType;
+        private readonly string _publicKeyAlgorithm;
         private readonly byte[] _publicKeyBlob;
 
         /// <summary>
@@ -23,6 +24,7 @@ namespace Surfus.Shell.Authentication
         public PrivateKeyAuth(string pemKey)
         {
             (_key, _keyType, _publicKeyBlob) = LoadKey(pemKey);
+            _publicKeyAlgorithm = GetPublicKeyAlgorithm(_keyType);
         }
 
         /// <summary>
@@ -31,6 +33,7 @@ namespace Surfus.Shell.Authentication
         public PrivateKeyAuth(string pemKey, string passphrase)
         {
             (_key, _keyType, _publicKeyBlob) = LoadKey(pemKey, passphrase);
+            _publicKeyAlgorithm = GetPublicKeyAlgorithm(_keyType);
         }
 
         /// <summary>
@@ -40,11 +43,17 @@ namespace Surfus.Shell.Authentication
         {
             _key = key;
             (_keyType, _publicKeyBlob) = DeriveKeyInfo(key);
+            _publicKeyAlgorithm = GetPublicKeyAlgorithm(_keyType);
         }
+
+        // RFC 8332: the publickey request algorithm must match the signature algorithm
+        // (rsa-sha2-512 for RSA here), while the public key blob keeps the "ssh-rsa" key type.
+        private static string GetPublicKeyAlgorithm(string keyType) =>
+            keyType == "ssh-rsa" ? "rsa-sha2-512" : keyType;
 
         public Task<IClientMessage> CreateRequestAsync(string username, CancellationToken cancellationToken) =>
             Task.FromResult<IClientMessage>(
-                new UaRequest(username, "ssh-connection", _keyType, (ReadOnlyMemory<byte>)_publicKeyBlob, ReadOnlyMemory<byte>.Empty)
+                new UaRequest(username, "ssh-connection", _publicKeyAlgorithm, (ReadOnlyMemory<byte>)_publicKeyBlob, ReadOnlyMemory<byte>.Empty)
             );
 
         public Task<IClientMessage?> HandleMessage60Async(
@@ -62,7 +71,7 @@ namespace Surfus.Shell.Authentication
                 + "ssh-connection".GetAsciiStringSize()
                 + "publickey".GetAsciiStringSize()
                 + 1
-                + _keyType.GetAsciiStringSize()
+                + _publicKeyAlgorithm.GetAsciiStringSize()
                 + blobMem.GetBinaryStringSize();
 
             var w = new ByteWriter(dataSize);
@@ -72,12 +81,12 @@ namespace Surfus.Shell.Authentication
             w.WriteAsciiString("ssh-connection");
             w.WriteAsciiString("publickey");
             w.WriteByte(1);
-            w.WriteAsciiString(_keyType);
+            w.WriteAsciiString(_publicKeyAlgorithm);
             w.WriteBinaryString(blobMem);
 
             var signature = Sign(w.Bytes);
             return Task.FromResult<IClientMessage?>(
-                new UaRequest(username, "ssh-connection", _keyType, blobMem, (ReadOnlyMemory<byte>)signature)
+                new UaRequest(username, "ssh-connection", _publicKeyAlgorithm, blobMem, (ReadOnlyMemory<byte>)signature)
             );
         }
 
