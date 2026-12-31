@@ -1,0 +1,72 @@
+using System.Buffers.Binary;
+using Surfus.Shell.Exceptions;
+using Surfus.Shell.Messages;
+
+namespace Surfus.Shell.Tests;
+
+public class PacketBoundsTests
+{
+    private static SshPacket CreatePacket(
+        MessageType type,
+        ReadOnlySpan<byte> payload,
+        byte paddingLength,
+        bool pooled,
+        int trailingBytes = 0
+    )
+    {
+        // Wire layout from index 0: [4 seq][4 packet_length][1 padding_length][1 type][payload][padding][trailing]
+        var packetLengthField = 1 + 1 + payload.Length + paddingLength;
+        var buffer = new byte[4 + 4 + packetLengthField + trailingBytes];
+        BinaryPrimitives.WriteUInt32BigEndian(buffer.AsSpan(4), (uint)packetLengthField);
+        buffer[8] = paddingLength;
+        buffer[9] = (byte)type;
+        payload.CopyTo(buffer.AsSpan(10));
+        buffer.AsSpan(10 + payload.Length, paddingLength).Fill(0xCC);
+        buffer.AsSpan(10 + payload.Length + paddingLength, trailingBytes).Fill(0xEE);
+        return new SshPacket(buffer, packetStart: 4, packetLength: 4 + packetLengthField, pooled: pooled);
+    }
+
+    [Fact]
+    public void WirePacket_PayloadSpansExactlyThePayload()
+    {
+        byte[] payload = [0x11, 0x22, 0x33];
+        var packet = CreatePacket(MessageType.SSH_MSG_CHANNEL_DATA, payload, paddingLength: 4, pooled: true, trailingBytes: 8);
+
+        using var messageEvent = new MessageEvent(packet);
+
+        Assert.Equal(MessageType.SSH_MSG_CHANNEL_DATA, messageEvent.Type);
+        Assert.Equal(payload, messageEvent.Payload.ToArray());
+        Assert.Equal(new byte[] { (byte)MessageType.SSH_MSG_CHANNEL_DATA }.Concat(payload), messageEvent.RawMessage.ToArray());
+    }
+
+    [Fact]
+    public void WirePacket_PaddingShorterThanFour_Throws()
+    {
+        var packet = CreatePacket(MessageType.SSH_MSG_IGNORE, [0x01], paddingLength: 2, pooled: true);
+
+        Assert.Throws<SshException>(() => new MessageEvent(packet));
+    }
+
+    [Fact]
+    public void WirePacket_PaddingWithoutRoomForPayload_Throws()
+    {
+        // packet_length 5 = padding_length byte + 4 padding bytes; no room for a message type byte.
+        var buffer = new byte[4 + 4 + 5];
+        BinaryPrimitives.WriteUInt32BigEndian(buffer.AsSpan(4), 5);
+        buffer[8] = 4;
+        var packet = new SshPacket(buffer, packetStart: 4, packetLength: 4 + 5, pooled: true);
+
+        Assert.Throws<SshException>(() => new MessageEvent(packet));
+    }
+
+    [Fact]
+    public void SyntheticPacket_ZeroPadding_StillParsesBoundedPayload()
+    {
+        byte[] payload = [0x44, 0x55];
+        var packet = CreatePacket(MessageType.SSH_MSG_IGNORE, payload, paddingLength: 0, pooled: false, trailingBytes: 5);
+
+        using var messageEvent = new MessageEvent(packet);
+
+        Assert.Equal(payload, messageEvent.Payload.ToArray());
+    }
+}

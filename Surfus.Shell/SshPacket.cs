@@ -3,6 +3,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Threading;
+using Surfus.Shell.Exceptions;
 using Surfus.Shell.Messages;
 
 namespace Surfus.Shell
@@ -38,9 +39,10 @@ namespace Surfus.Shell
         private static readonly RandomNumberGenerator RandomGenerator = RandomNumberGenerator.Create();
 
         /// <summary>
-        /// A ByteReader for the SSH Packet.
+        /// A ByteReader for the SSH Packet, bounded to the payload once the packet is decrypted.
         /// </summary>
-        internal readonly ByteReader Reader;
+        private ByteReader? _reader;
+        internal ByteReader Reader => _reader ??= CreateIncomingReader();
 
         /// <summary>
         /// The raw data of the entire SSH Packet.
@@ -87,7 +89,7 @@ namespace Surfus.Shell
             // Write Padding into 'Raw'
             Array.Copy(padding, 0, Buffer, compressedPayload.PaddingIndex, padding.Length);
 
-            Reader = new ByteReader(((ReadOnlyMemory<byte>)Buffer).Slice(DataIndex));
+            _reader = new ByteReader(((ReadOnlyMemory<byte>)Buffer).Slice(DataIndex));
 
             // The Packet Sequence Identifier isn't part of the actual length.
             Offset = 4;
@@ -124,7 +126,7 @@ namespace Surfus.Shell
             // Write Padding into 'Raw'
             Array.Copy(padding, 0, Buffer, 9 + compressedPayload.Length, padding.Length);
 
-            Reader = new ByteReader(((ReadOnlyMemory<byte>)Buffer).Slice(9));
+            _reader = new ByteReader(((ReadOnlyMemory<byte>)Buffer).Slice(9));
 
             // The Packet Sequence Identifier isn't part of the actual length.
             Offset = 4;
@@ -135,6 +137,23 @@ namespace Surfus.Shell
         /// Whether this packet's buffer was rented from ArrayPool.
         /// </summary>
         private readonly bool _fromPool;
+
+        private ByteReader CreateIncomingReader()
+        {
+            // Relative layout from Offset: 4 length bytes, 1 padding_length byte, payload, padding.
+            var payloadStart = 5 + Offset;
+            var paddingLength = Buffer[Offset + 4];
+            var payloadLength = Length - 5 - paddingLength;
+
+            // Wire packets must carry RFC 4253 padding; tests build synthetic packets with padding 0.
+            if (_fromPool && (paddingLength < 4 || payloadLength < 1))
+            {
+                throw new SshException($"Malformed packet: invalid padding length {paddingLength}.");
+            }
+
+            payloadLength = Math.Clamp(payloadLength, 0, Math.Max(0, Buffer.Length - payloadStart));
+            return new ByteReader(((ReadOnlyMemory<byte>)Buffer).Slice(payloadStart, payloadLength));
+        }
 
         /// <summary>
         /// Creates an outbound packet from an IClientMessage, writing directly into a pooled buffer.
@@ -180,13 +199,9 @@ namespace Surfus.Shell
         /// </summary>
         internal SshPacket(byte[] buffer, int packetStart, int packetLength, bool pooled = false)
         {
-            // An extra 4 bytes were allocated at the start of the packet for the HMAC.
-            // First 4 bytes of buffer is the size.
-            // The 5th byte (index 4) is the amount of padding.
-            // The 6th byte (index 5) is the start of the payload.
-            // The total size of the payload is BufferSize - 4 (Packet Length Bytes) - 1 (Padding Size Byte) - Padding Size
+            // The payload bounds are resolved lazily: ETM packets are still encrypted here and
+            // are only decrypted by the read loop before the first Reader access.
             Buffer = buffer;
-            Reader = new ByteReader(((ReadOnlyMemory<byte>)Buffer).Slice(5 + packetStart)); // Start reading after the first 5 bytes of the packet (skipping the packet length and padding amount)
             Offset = packetStart;
             Length = packetLength;
             _fromPool = pooled;
