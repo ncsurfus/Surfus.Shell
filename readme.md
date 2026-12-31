@@ -205,3 +205,17 @@ await using var client = new SshClient(async ct =>
     return (tcp.GetStream(), () => { tcp.Dispose(); return ValueTask.CompletedTask; });
 });
 ```
+
+## Tests without Docker
+
+Install [mise](https://mise.jdx.dev/), then run from the repository root:
+
+```sh
+mise trust
+mise install
+GOTOOLCHAIN=local mise exec -- dotnet test Surfus.Shell.Tests/Surfus.Shell.Tests.csproj --filter 'FullyQualifiedName~SshIntegrationTests&FullyQualifiedName!~OpenSshIntegrationTests|FullyQualifiedName~LargeDataTransferTests' --verbosity minimal
+```
+
+This focused lane uses the Go SSH fixture. It simulates terminal behavior, not a real PTY or OpenSSH. It does not cover every test class. Unix commands are required; native Windows is not supported by this lane. Linux, Intel macOS and WSL require separate validation.
+
+For a separate OpenSSH lane, install `conda:openssh@10.5p1` with `MISE_CONDA_CHANNEL=conda-forge mise install conda:openssh@10.5p1`. Put that package's bin directory on PATH, set `SURFUS_TEST_SSHD` to its absolute `bin/sshd` path, and run the `OpenSshIntegrationTests` filter. A running daemon alone is not proof of a working login or PTY. The package failed before authentication in one macOS sandbox; normal hosts and Linux remain unverified. Agent tests also need `ssh-agent` and `ssh-add`. The package pin does not lock dependencies. Existing full-suite CI remains unchanged.

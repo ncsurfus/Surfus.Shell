@@ -107,6 +107,14 @@ public sealed class OpenSshTestServer : IAsyncDisposable
 
     private static string? FindSshd()
     {
+        var overridePath = Environment.GetEnvironmentVariable("SURFUS_TEST_SSHD");
+        if (!string.IsNullOrEmpty(overridePath))
+        {
+            if (!Path.IsPathFullyQualified(overridePath) || !File.Exists(overridePath))
+                throw new InvalidOperationException("SURFUS_TEST_SSHD must name an existing absolute sshd path.");
+            return overridePath;
+        }
+
         // macOS Homebrew
         var brewPath = "/opt/homebrew/opt/openssh/sbin/sshd";
         if (File.Exists(brewPath)) return brewPath;
