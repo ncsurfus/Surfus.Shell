@@ -86,32 +86,39 @@ namespace Surfus.Shell
         public async Task<List<SshAgentKey>> ListKeysAsync(CancellationToken cancellationToken = default)
         {
             var response = await ExchangeAsync([SSH_AGENTC_REQUEST_IDENTITIES], cancellationToken).ConfigureAwait(false);
-            var reader = new SpanReader(response);
+            try
+            {
+                var reader = new SpanReader(response);
 
-            var type = reader.ReadByte();
-            if (type == SSH_AGENT_FAILURE)
-            {
-                throw new Exceptions.SshException("SSH agent returned failure for identity request.");
-            }
-            if (type != SSH_AGENT_IDENTITIES_ANSWER)
-            {
-                throw new Exceptions.SshException($"Unexpected agent response type: {type}");
-            }
+                var type = reader.ReadByte();
+                if (type == SSH_AGENT_FAILURE)
+                {
+                    throw new Exceptions.SshException("SSH agent returned failure for identity request.");
+                }
+                if (type != SSH_AGENT_IDENTITIES_ANSWER)
+                {
+                    throw new Exceptions.SshException($"Unexpected agent response type: {type}");
+                }
 
-            var count = reader.ReadUInt32();
-            if (count > (uint)(reader.Remaining / 8))
-            {
-                throw new Exceptions.SshException("SSH agent identity response is malformed.");
-            }
+                var count = reader.ReadUInt32();
+                if (count > (uint)(reader.Remaining / 8))
+                {
+                    throw new Exceptions.SshException("SSH agent identity response is malformed.");
+                }
 
-            var keys = new List<SshAgentKey>((int)count);
-            for (var i = 0; i < (int)count; i++)
-            {
-                var keyBlob = reader.ReadBinaryString().ToArray();
-                var comment = reader.ReadUtf8String();
-                keys.Add(new SshAgentKey(keyBlob, comment));
+                var keys = new List<SshAgentKey>((int)count);
+                for (var i = 0; i < (int)count; i++)
+                {
+                    var keyBlob = reader.ReadBinaryString().ToArray();
+                    var comment = reader.ReadUtf8String();
+                    keys.Add(new SshAgentKey(keyBlob, comment));
+                }
+                return keys;
             }
-            return keys;
+            catch (Exception ex) when (ex is ArgumentException or IndexOutOfRangeException)
+            {
+                throw new Exceptions.SshException("SSH agent identity response is malformed.", ex);
+            }
         }
 
         /// <summary>
@@ -167,19 +174,26 @@ namespace Surfus.Shell
             WriteUInt32(buf, ref pos, flags);
 
             var response = await ExchangeAsync(buf, cancellationToken).ConfigureAwait(false);
-            var reader = new SpanReader(response);
-
-            var type = reader.ReadByte();
-            if (type == SSH_AGENT_FAILURE)
+            try
             {
-                throw new Exceptions.SshException("SSH agent refused to sign.");
-            }
-            if (type != SSH_AGENT_SIGN_RESPONSE)
-            {
-                throw new Exceptions.SshException($"Unexpected agent response type: {type}");
-            }
+                var reader = new SpanReader(response);
 
-            return reader.ReadBinaryString().ToArray();
+                var type = reader.ReadByte();
+                if (type == SSH_AGENT_FAILURE)
+                {
+                    throw new Exceptions.SshException("SSH agent refused to sign.");
+                }
+                if (type != SSH_AGENT_SIGN_RESPONSE)
+                {
+                    throw new Exceptions.SshException($"Unexpected agent response type: {type}");
+                }
+
+                return reader.ReadBinaryString().ToArray();
+            }
+            catch (Exception ex) when (ex is ArgumentException or IndexOutOfRangeException)
+            {
+                throw new Exceptions.SshException("SSH agent sign response is malformed.", ex);
+            }
         }
 
         private async Task<byte[]> ExchangeAsync(byte[] payload, CancellationToken cancellationToken)
