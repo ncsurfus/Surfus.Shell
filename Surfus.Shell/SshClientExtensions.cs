@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -65,18 +66,28 @@ namespace Surfus.Shell
             localAddress ??= IPAddress.Loopback;
             var listener = new TcpListener(localAddress, localPort);
             listener.Start();
+            using var stopCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var connectionToken = stopCts.Token;
+            var connections = new List<Task>();
             try
             {
-                while (!cancellationToken.IsCancellationRequested)
+                while (!connectionToken.IsCancellationRequested)
                 {
-                    var tcpClient = await listener.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false);
-                    _ = ForwardConnectionAsync(client, tcpClient, remoteHost, remotePort, cancellationToken);
+                    var tcpClient = await listener.AcceptTcpClientAsync(connectionToken).ConfigureAwait(false);
+                    connections.RemoveAll(task => task.IsCompleted);
+                    connections.Add(ForwardConnectionAsync(client, tcpClient, remoteHost, remotePort, connectionToken));
                 }
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+            catch (OperationCanceledException) when (connectionToken.IsCancellationRequested) { }
             finally
             {
                 listener.Stop();
+                stopCts.Cancel();
+                try
+                {
+                    await Task.WhenAll(connections).ConfigureAwait(false);
+                }
+                catch { }
             }
         }
 
@@ -87,23 +98,85 @@ namespace Surfus.Shell
             uint remotePort,
             CancellationToken cancellationToken)
         {
+            SshChannel? channel = null;
             try
             {
-                await using var channel = await client.CreateDirectTcpIpChannelAsync(remoteHost, remotePort, cancellationToken).ConfigureAwait(false);
+                channel = await client.CreateDirectTcpIpChannelAsync(remoteHost, remotePort, cancellationToken).ConfigureAwait(false);
                 var networkStream = tcpClient.GetStream();
 
-                var localToRemote = networkStream.CopyToAsync(channel.StandardInput, cancellationToken);
-                var remoteToLocal = channel.StandardOutput.CopyToAsync(networkStream, cancellationToken);
+                using var connectionCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                // On cancellation, or when one direction fails, abort the other copy.
+                using var abort = connectionCts.Token.Register(static state =>
+                {
+                    var (ch, tcp) = ((SshChannel, TcpClient))state!;
+                    tcp.Dispose();
+                    _ = ch.DisposeAsync();
+                }, (channel, tcpClient));
 
-                var completed = await Task.WhenAny(localToRemote, remoteToLocal).ConfigureAwait(false);
-                await completed.ConfigureAwait(false);
+                var localToRemote = CopyLocalToRemoteAsync(networkStream, channel, connectionCts.Token);
+                var remoteToLocal = CopyRemoteToLocalAsync(channel, networkStream, tcpClient, connectionCts.Token);
+
+                var first = await Task.WhenAny(localToRemote, remoteToLocal).ConfigureAwait(false);
+                if (first.IsFaulted || first.IsCanceled)
+                {
+                    connectionCts.Cancel();
+                }
+
+                // Both directions complete before teardown; neither task is left unobserved.
+                await Task.WhenAll(localToRemote, remoteToLocal).ConfigureAwait(false);
             }
             catch (OperationCanceledException) { }
             catch (IOException) { }
             catch (SshException) { }
+            catch (SocketException) { }
+            catch (ObjectDisposedException) { }
             finally
             {
+                if (channel != null)
+                {
+                    await channel.DisposeAsync().ConfigureAwait(false);
+                }
                 tcpClient.Dispose();
+            }
+        }
+
+        private static async Task CopyLocalToRemoteAsync(
+            NetworkStream networkStream,
+            SshChannel channel,
+            CancellationToken cancellationToken)
+        {
+            try
+            {
+                await networkStream.CopyToAsync(channel.StandardInput, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                // Forward local write-side EOF to the remote as SSH_MSG_CHANNEL_EOF. The
+                // remote may still send a response, so the other direction keeps running.
+                await channel.StandardInput.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+
+        private static async Task CopyRemoteToLocalAsync(
+            SshChannel channel,
+            NetworkStream networkStream,
+            TcpClient tcpClient,
+            CancellationToken cancellationToken)
+        {
+            try
+            {
+                await channel.StandardOutput.CopyToAsync(networkStream, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                // The remote finished sending: half-close the local send side so the local
+                // client sees EOF without truncating data it has already sent.
+                try
+                {
+                    tcpClient.Client.Shutdown(SocketShutdown.Send);
+                }
+                catch (SocketException) { }
+                catch (ObjectDisposedException) { }
             }
         }
     }
