@@ -42,6 +42,8 @@ namespace Surfus.Shell
 
         private readonly Socket? _socket;
         private readonly Stream _stream;
+        private readonly SemaphoreSlim _requestGate = new SemaphoreSlim(1, 1);
+        private bool _poisoned;
 
         private SshAgentClient(Socket socket)
         {
@@ -50,7 +52,7 @@ namespace Surfus.Shell
         }
 
         /// <summary>
-        /// Creates an SSH agent client using the provided stream.
+        /// Creates an SSH agent client that owns the provided stream.
         /// </summary>
         public SshAgentClient(Stream stream)
         {
@@ -83,8 +85,7 @@ namespace Surfus.Shell
         /// </summary>
         public async Task<List<SshAgentKey>> ListKeysAsync(CancellationToken cancellationToken = default)
         {
-            await SendAsync([SSH_AGENTC_REQUEST_IDENTITIES], cancellationToken).ConfigureAwait(false);
-            var response = await ReceiveAsync(cancellationToken).ConfigureAwait(false);
+            var response = await ExchangeAsync([SSH_AGENTC_REQUEST_IDENTITIES], cancellationToken).ConfigureAwait(false);
             var reader = new SpanReader(response);
 
             var type = reader.ReadByte();
@@ -97,9 +98,14 @@ namespace Surfus.Shell
                 throw new Exceptions.SshException($"Unexpected agent response type: {type}");
             }
 
-            var count = (int)reader.ReadUInt32();
-            var keys = new List<SshAgentKey>(count);
-            for (var i = 0; i < count; i++)
+            var count = reader.ReadUInt32();
+            if (count > (uint)(reader.Remaining / 8))
+            {
+                throw new Exceptions.SshException("SSH agent identity response is malformed.");
+            }
+
+            var keys = new List<SshAgentKey>((int)count);
+            for (var i = 0; i < (int)count; i++)
             {
                 var keyBlob = reader.ReadBinaryString().ToArray();
                 var comment = reader.ReadUtf8String();
@@ -160,8 +166,7 @@ namespace Surfus.Shell
             pos += data.Length;
             WriteUInt32(buf, ref pos, flags);
 
-            await SendAsync(buf, cancellationToken).ConfigureAwait(false);
-            var response = await ReceiveAsync(cancellationToken).ConfigureAwait(false);
+            var response = await ExchangeAsync(buf, cancellationToken).ConfigureAwait(false);
             var reader = new SpanReader(response);
 
             var type = reader.ReadByte();
@@ -177,6 +182,40 @@ namespace Surfus.Shell
             return reader.ReadBinaryString().ToArray();
         }
 
+        private async Task<byte[]> ExchangeAsync(byte[] payload, CancellationToken cancellationToken)
+        {
+            await _requestGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                ThrowIfPoisoned();
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    await SendAsync(payload, cancellationToken).ConfigureAwait(false);
+                    return await ReceiveAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // A failed write or read leaves the stream offset unknown, so later requests would
+                    // parse leftover bytes as a new frame; refuse them instead.
+                    _poisoned = true;
+                    throw;
+                }
+            }
+            finally
+            {
+                _requestGate.Release();
+            }
+        }
+
+        private void ThrowIfPoisoned()
+        {
+            if (_poisoned)
+            {
+                throw new Exceptions.SshException("SSH agent client cannot be reused after a failed request.");
+            }
+        }
+
         private async Task SendAsync(byte[] payload, CancellationToken cancellationToken)
         {
             var lengthBuf = new byte[4];
@@ -190,12 +229,12 @@ namespace Surfus.Shell
         {
             var lengthBuf = new byte[4];
             await ReadExactAsync(lengthBuf, cancellationToken).ConfigureAwait(false);
-            var length = (int)BinaryPrimitives.ReadUInt32BigEndian(lengthBuf.AsSpan(0));
-            if (length > 256 * 1024)
+            var length = BinaryPrimitives.ReadUInt32BigEndian(lengthBuf.AsSpan(0));
+            if (length > 256u * 1024u)
             {
                 throw new Exceptions.SshException("Agent response too large.");
             }
-            var payload = new byte[length];
+            var payload = new byte[(int)length];
             await ReadExactAsync(payload, cancellationToken).ConfigureAwait(false);
             return payload;
         }
@@ -230,6 +269,9 @@ namespace Surfus.Shell
             buf[pos + 3] = (byte)value;
         }
 
+        /// <summary>
+        /// Disposes the underlying stream or socket.
+        /// </summary>
         public void Dispose()
         {
             _stream.Dispose();
