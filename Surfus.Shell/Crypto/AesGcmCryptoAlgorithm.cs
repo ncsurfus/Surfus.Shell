@@ -37,10 +37,10 @@ namespace Surfus.Shell.Crypto
 
         internal override void Initialize(byte[] initializationVector, byte[] key)
         {
-            var usableKey = key.AsSpan(0, KeySize).ToArray();
-            _nonce = initializationVector.AsSpan(0, NonceSize).ToArray();
-            _aesGcm = new AesGcm(usableKey, TagSize);
-            CryptographicOperations.ZeroMemory(usableKey);
+            var nonce = initializationVector.AsSpan(0, NonceSize).ToArray();
+            var aesGcm = new AesGcm(key.AsSpan(0, KeySize), TagSize);
+            _nonce = nonce;
+            _aesGcm = aesGcm;
         }
 
         internal override void Encrypt(byte[] buffer, int offset, int length)

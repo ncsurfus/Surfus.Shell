@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -67,5 +68,49 @@ public class CryptoFixTests
         // if input is NOT block-aligned — proving the mode is correctly set.
         var algo = new AesCryptoAlgorithm(128, CipherMode.CBC);
         Assert.Equal(16, algo.CipherBlockSize);
+    }
+
+    [Theory]
+    [InlineData(128, 32)]
+    [InlineData(256, 40)]
+    public async Task AesGcm_KeyLongerThanKeySize_TruncatesKeyAndRoundTrips(int keyBits, int keyLength)
+    {
+        // Key derivation can hand over more key bytes than the cipher uses; only the first KeySize bytes count.
+        var key = new byte[keyLength];
+        RandomNumberGenerator.Fill(key);
+        var iv = new byte[12];
+        RandomNumberGenerator.Fill(iv);
+
+        // Wire body: padding_length=4, 6 payload bytes, 4 padding bytes.
+        var body = new byte[] { 4, 0x14, 1, 2, 3, 4, 5, 0xAA, 0xBB, 0xCC, 0xDD };
+        var packetSize = body.Length;
+
+        var buffer = new byte[4 + packetSize + 16];
+        BinaryPrimitives.WriteUInt32BigEndian(buffer.AsSpan(0), (uint)packetSize);
+        body.CopyTo(buffer.AsSpan(4));
+
+        using var encryptor = new AesGcmCryptoAlgorithm(keyBits);
+        encryptor.Initialize(iv, key);
+        encryptor.Encrypt(buffer, 0, 4 + packetSize);
+
+        using var reference = new AesGcm(key.AsSpan(0, keyBits / 8), 16);
+        var expected = new byte[4 + packetSize + 16];
+        BinaryPrimitives.WriteUInt32BigEndian(expected.AsSpan(0), (uint)packetSize);
+        reference.Encrypt(iv, body, expected.AsSpan(4, packetSize), expected.AsSpan(4 + packetSize, 16), expected.AsSpan(0, 4));
+        Assert.Equal(expected, buffer);
+
+        using var decryptor = new AesGcmCryptoAlgorithm(keyBits);
+        decryptor.Initialize(iv, key);
+        using var stream = new MemoryStream(buffer);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var packet = await decryptor.ReadPacketAsync(stream, 7, 0, false, cts.Token);
+        try
+        {
+            Assert.Equal(body.AsSpan(1, 6).ToArray(), packet.Reader.Read(6));
+        }
+        finally
+        {
+            packet.Return();
+        }
     }
 }
