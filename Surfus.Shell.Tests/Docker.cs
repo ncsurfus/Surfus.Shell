@@ -8,14 +8,14 @@ namespace Surfus.Shell.Tests;
 public class UnitTest1
 {
 
-    [AssemblyInitialize]
-    public static void AssemblyInitialize(TestContext testContext)
+    [ClassInitialize]
+    public static void ClassInitialize(TestContext testContext)
     {
         var process = new Process
         {
             StartInfo = new ProcessStartInfo
             {
-                FileName = "/usr/bin/docker",
+                FileName = "docker",
                 ArgumentList = { "compose", "up", "-d", "--build" },
                 WorkingDirectory = Path.Join(Path.GetDirectoryName(Assembly.GetEntryAssembly()!.Location), "docker"),
             },
@@ -29,15 +29,15 @@ public class UnitTest1
         Thread.Sleep(3000);
     }
 
-    [AssemblyCleanup]
-    public static void AssemblyCleanup()
+    [ClassCleanup]
+    public static void ClassCleanup()
     {
         {
             var process = new Process
             {
                 StartInfo = new ProcessStartInfo
                 {
-                    FileName = "/usr/bin/docker",
+                    FileName = "docker",
                     ArgumentList = { "compose", "down", "--remove-orphans" },
                     WorkingDirectory = Path.Join(Path.GetDirectoryName(Assembly.GetEntryAssembly()!.Location), "docker"),
                 },
