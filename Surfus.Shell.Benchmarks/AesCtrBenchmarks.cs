@@ -59,6 +59,13 @@ public class AesCtrBenchmarks
     }
 
     [Benchmark]
+    public void Decrypt_32KB()
+    {
+        var data = (byte[])_32KB.Clone();
+        _crypto.Decrypt(data, 0, data.Length);
+    }
+
+    [Benchmark]
     public void TransformBlock_SingleBlock()
     {
         var data = (byte[])_16Bytes.Clone();

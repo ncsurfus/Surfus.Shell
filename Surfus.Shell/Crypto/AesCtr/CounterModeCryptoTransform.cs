@@ -14,6 +14,9 @@ namespace Surfus.Shell.Crypto.AesCtr
         private byte[] _xorMask;
         private int _xorMaskIndex;
 
+        // Valid keystream bytes in _xorMask; the array length is only reusable capacity.
+        private int _xorMaskLength;
+
         internal CounterModeCryptoTransform(SymmetricAlgorithm symmetricAlgorithm, byte[] key, byte[] counter)
         {
             if (symmetricAlgorithm == null)
@@ -43,6 +46,7 @@ namespace Surfus.Shell.Crypto.AesCtr
             _counter = counter;
             _xorMask = Array.Empty<byte>();
             _xorMaskIndex = 0;
+            _xorMaskLength = 0;
 
             var zeroIv = new byte[_symmetricAlgorithm.BlockSize / 8];
             _counterEncryptor = symmetricAlgorithm.CreateEncryptor(key, zeroIv);
@@ -78,21 +82,42 @@ namespace Surfus.Shell.Crypto.AesCtr
 
         private void EnsureXorMask(int needed)
         {
-            var available = _xorMask.Length - _xorMaskIndex;
+            var available = _xorMaskLength - _xorMaskIndex;
             if (available >= needed)
             {
                 return;
             }
 
-            var blocksNeeded = (needed + InputBlockSize - 1) / InputBlockSize;
-            var newMask = new byte[blocksNeeded * InputBlockSize];
+            var blockSize = InputBlockSize;
+            var retained = available > 0 ? available : 0;
+            var blocksNeeded = (needed - retained + blockSize - 1) / blockSize;
+            var generatedLength = blocksNeeded * blockSize;
+            var maskLength = retained + generatedLength;
+
+            // Invalidate before mutating the buffer so a failed refill cannot replay stale bytes.
+            var oldIndex = _xorMaskIndex;
+            var oldMask = _xorMask;
+            _xorMaskIndex = 0;
+            _xorMaskLength = 0;
+
+            var mask = oldMask.Length >= maskLength ? oldMask : new byte[maskLength];
+            if (retained > 0)
+            {
+                Array.Copy(oldMask, oldIndex, mask, 0, retained);
+            }
             for (var b = 0; b < blocksNeeded; b++)
             {
-                _counterEncryptor.TransformBlock(_counter, 0, _counter.Length, newMask, b * InputBlockSize);
+                Buffer.BlockCopy(_counter, 0, mask, retained + b * blockSize, blockSize);
                 IncrementCounter();
             }
-            _xorMask = newMask;
-            _xorMaskIndex = 0;
+            _counterEncryptor.TransformBlock(mask, retained, generatedLength, mask, retained);
+            if (!ReferenceEquals(mask, oldMask))
+            {
+                // Clear the old keystream before dropping its buffer.
+                CryptographicOperations.ZeroMemory(oldMask);
+                _xorMask = mask;
+            }
+            _xorMaskLength = maskLength;
         }
 
         private void IncrementCounter()
@@ -113,6 +138,10 @@ namespace Surfus.Shell.Crypto.AesCtr
 
         public void Dispose()
         {
+            CryptographicOperations.ZeroMemory(_xorMask);
+            _xorMask = Array.Empty<byte>();
+            _xorMaskIndex = 0;
+            _xorMaskLength = 0;
             _counterEncryptor?.Dispose();
         }
     }
