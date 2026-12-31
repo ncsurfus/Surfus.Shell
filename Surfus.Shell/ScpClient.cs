@@ -15,6 +15,9 @@ namespace Surfus.Shell
     public sealed class ScpClient
     {
         private const int MaxCapturedStderrBytes = 8 * 1024;
+        private const int MaxLineBytes = 64 * 1024;
+        private const int MaxDisplayedServerText = 256;
+        private const int ReadBufferSize = 4 * 1024;
 
         private readonly SshClient _client;
 
@@ -72,7 +75,8 @@ namespace Surfus.Shell
                     remotePath,
                     async (command, markAccepted) =>
                     {
-                        await ReadResponseAsync(command.StandardOutput, cancellationToken).ConfigureAwait(false);
+                        var stdout = new ScpStreamReader(command.StandardOutput);
+                        await ReadResponseAsync(stdout, cancellationToken).ConfigureAwait(false);
                         markAccepted();
 
                         // Send file header: C<permissions> <size> <filename>\n
@@ -80,7 +84,7 @@ namespace Surfus.Shell
                         await command.StandardInput.WriteAsync(header, cancellationToken).ConfigureAwait(false);
                         await command.StandardInput.FlushAsync(cancellationToken).ConfigureAwait(false);
 
-                        await ReadResponseAsync(command.StandardOutput, cancellationToken).ConfigureAwait(false);
+                        await ReadResponseAsync(stdout, cancellationToken).ConfigureAwait(false);
 
                         var buffer = new byte[32768];
                         var remaining = length;
@@ -99,7 +103,7 @@ namespace Surfus.Shell
                         await command.StandardInput.WriteAsync(new byte[] { 0 }, cancellationToken).ConfigureAwait(false);
                         await command.StandardInput.FlushAsync(cancellationToken).ConfigureAwait(false);
 
-                        await ReadResponseAsync(command.StandardOutput, cancellationToken).ConfigureAwait(false);
+                        await ReadResponseAsync(stdout, cancellationToken).ConfigureAwait(false);
                     },
                     cancellationToken
                 )
@@ -171,11 +175,12 @@ namespace Surfus.Shell
                         remotePath,
                         async (command, markAccepted) =>
                         {
+                            var stdout = new ScpStreamReader(command.StandardOutput);
                             await command.StandardInput.WriteAsync(new byte[] { 0 }, cancellationToken).ConfigureAwait(false);
                             await command.StandardInput.FlushAsync(cancellationToken).ConfigureAwait(false);
 
                             // Read file header: C<permissions> <size> <filename>\n
-                            var headerLine = await ReadLineAsync(command.StandardOutput, cancellationToken).ConfigureAwait(false);
+                            var headerLine = await stdout.ReadLineAsync(cancellationToken).ConfigureAwait(false);
                             if (headerLine.Length == 0)
                             {
                                 throw new SshException("SCP: unexpected end of stream.");
@@ -183,13 +188,13 @@ namespace Surfus.Shell
                             markAccepted();
                             if (headerLine[0] != 'C')
                             {
-                                throw new SshException($"Unexpected SCP response: {headerLine}");
+                                throw new SshException($"Unexpected SCP response: {SanitizeServerText(headerLine)}");
                             }
 
                             var parts = headerLine.Substring(1).Split(' ', 3);
                             if (parts.Length < 3 || !long.TryParse(parts[1], out var fileSize) || fileSize < 0)
                             {
-                                throw new SshException($"Invalid SCP file header: {headerLine}");
+                                throw new SshException($"Invalid SCP file header: {SanitizeServerText(headerLine)}");
                             }
 
                             await command.StandardInput.WriteAsync(new byte[] { 0 }, cancellationToken).ConfigureAwait(false);
@@ -200,9 +205,7 @@ namespace Surfus.Shell
                             while (remaining > 0)
                             {
                                 var toRead = (int)Math.Min(remaining, buffer.Length);
-                                var bytesRead = await command
-                                    .StandardOutput.ReadAsync(buffer.AsMemory(0, toRead), cancellationToken)
-                                    .ConfigureAwait(false);
+                                var bytesRead = await stdout.ReadAsync(buffer.AsMemory(0, toRead), cancellationToken).ConfigureAwait(false);
                                 if (bytesRead == 0)
                                 {
                                     throw new SshException("Connection closed before file transfer completed.");
@@ -212,16 +215,15 @@ namespace Surfus.Shell
                                 remaining -= bytesRead;
                             }
 
-                            var completionBuf = new byte[1];
-                            var n = await command.StandardOutput.ReadAsync(completionBuf, cancellationToken).ConfigureAwait(false);
-                            if (n == 0)
+                            var completion = await stdout.ReadByteAsync(cancellationToken).ConfigureAwait(false);
+                            if (completion < 0)
                             {
                                 throw new SshException("Connection closed before SCP transfer completed.");
                             }
-                            if (completionBuf[0] != 0)
+                            if (completion != 0)
                             {
-                                var msg = await ReadLineAsync(command.StandardOutput, cancellationToken).ConfigureAwait(false);
-                                throw new SshException($"SCP error: {msg}");
+                                var msg = await stdout.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+                                throw new SshException($"SCP error: {SanitizeServerText(msg)}");
                             }
 
                             await command.StandardInput.WriteAsync(new byte[] { 0 }, cancellationToken).ConfigureAwait(false);
@@ -355,42 +357,107 @@ namespace Surfus.Shell
             return $"{message} Remote stderr: {sanitized}";
         }
 
-        private static async Task ReadResponseAsync(Stream stdout, CancellationToken cancellationToken)
+        private static async Task ReadResponseAsync(ScpStreamReader stdout, CancellationToken cancellationToken)
         {
-            var buf = new byte[1];
-            var n = await stdout.ReadAsync(buf, cancellationToken).ConfigureAwait(false);
-            if (n == 0)
+            var response = await stdout.ReadByteAsync(cancellationToken).ConfigureAwait(false);
+            if (response < 0)
             {
                 throw new SshException("SCP: unexpected end of stream.");
             }
 
-            switch (buf[0])
+            switch (response)
             {
                 case 0: // OK
                     return;
                 case 1: // Warning
                 case 2: // Error
-                    var msg = await ReadLineAsync(stdout, cancellationToken).ConfigureAwait(false);
-                    throw new SshException($"SCP error: {msg}");
+                    var msg = await stdout.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+                    throw new SshException($"SCP error: {SanitizeServerText(msg)}");
                 default:
-                    throw new SshException($"SCP: unexpected response byte: {buf[0]}");
+                    throw new SshException($"SCP: unexpected response byte: {response}");
             }
         }
 
-        private static async Task<string> ReadLineAsync(Stream stream, CancellationToken cancellationToken)
+        private static string SanitizeServerText(string text)
         {
-            var sb = new StringBuilder();
-            var buf = new byte[1];
-            while (true)
+            // Keep server-controlled text from injecting terminal escapes, and cap what an error message carries.
+            var sanitized = new string(text.Select(ch => char.IsControl(ch) ? ' ' : ch).ToArray()).Trim();
+            return sanitized.Length <= MaxDisplayedServerText ? sanitized : sanitized.Substring(0, MaxDisplayedServerText) + "...";
+        }
+
+        /// <summary>
+        /// Buffers stdout in chunks so UTF-8 characters split across reads decode correctly,
+        /// and caps line length so a server that never sends a newline cannot grow memory without limit.
+        /// </summary>
+        private sealed class ScpStreamReader
+        {
+            private readonly Stream _stream;
+            private readonly byte[] _buffer = new byte[ReadBufferSize];
+            private int _offset;
+            private int _count;
+
+            public ScpStreamReader(Stream stream)
             {
-                var n = await stream.ReadAsync(buf, cancellationToken).ConfigureAwait(false);
-                if (n == 0 || buf[0] == '\n')
-                {
-                    break;
-                }
-                sb.Append((char)buf[0]);
+                _stream = stream;
             }
-            return sb.ToString();
+
+            public async Task<int> ReadByteAsync(CancellationToken cancellationToken)
+            {
+                if (_offset == _count && !await FillAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    return -1;
+                }
+                return _buffer[_offset++];
+            }
+
+            public async Task<int> ReadAsync(Memory<byte> destination, CancellationToken cancellationToken)
+            {
+                if (_offset == _count)
+                {
+                    _offset = 0;
+                    _count = 0;
+                    return await _stream.ReadAsync(destination, cancellationToken).ConfigureAwait(false);
+                }
+
+                var available = Math.Min(_count - _offset, destination.Length);
+                _buffer.AsSpan(_offset, available).CopyTo(destination.Span);
+                _offset += available;
+                return available;
+            }
+
+            public async Task<string> ReadLineAsync(CancellationToken cancellationToken)
+            {
+                using var line = new MemoryStream();
+                while (true)
+                {
+                    if (_offset == _count && !await FillAsync(cancellationToken).ConfigureAwait(false))
+                    {
+                        break;
+                    }
+
+                    while (_offset < _count)
+                    {
+                        var value = _buffer[_offset++];
+                        if (value == '\n')
+                        {
+                            return Encoding.UTF8.GetString(line.GetBuffer(), 0, (int)line.Length);
+                        }
+                        if (line.Length == MaxLineBytes)
+                        {
+                            throw new SshException($"SCP: line exceeds the maximum length of {MaxLineBytes} bytes.");
+                        }
+                        line.WriteByte(value);
+                    }
+                }
+                return Encoding.UTF8.GetString(line.GetBuffer(), 0, (int)line.Length);
+            }
+
+            private async Task<bool> FillAsync(CancellationToken cancellationToken)
+            {
+                _offset = 0;
+                _count = await _stream.ReadAsync(_buffer.AsMemory(), cancellationToken).ConfigureAwait(false);
+                return _count > 0;
+            }
         }
 
         /// <summary>
