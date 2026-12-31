@@ -215,11 +215,37 @@ namespace Surfus.Shell
             closed?.TrySetResult();
         }
 
+        private void FailWriteGate(Exception error)
+        {
+            TaskCompletionSource? closed;
+            lock (_writeGateLock)
+            {
+                closed = _writeGateClosed;
+                _writeGateClosed = null;
+            }
+            if (closed != null)
+            {
+                closed.TrySetException(error);
+                _ = closed.Task.Exception;
+            }
+        }
+
         private static bool IsKexGateExempt(IClientMessage message)
         {
             var type = (byte)message.Type;
             // KEX and transport messages must pass while the gate is closed, or key exchange deadlocks.
             return type <= 4 || (type >= 20 && type <= 49);
+        }
+
+        private void OnKeyExchangeFailed(Exception error)
+        {
+            FailWriteGate(error);
+            _closeCts.Cancel();
+            if (_sshClientState == State.Connected || _sshClientState == State.Authenticated)
+            {
+                _sshClientState = State.Error;
+            }
+            NotifyHandlersOfError(error);
         }
 
         /// <summary>
@@ -341,7 +367,11 @@ namespace Surfus.Shell
                 // Register key exchanger to receive kex-related messages
                 AddDisposable((IAsyncDisposable)RegisterMessageHandler(ConnectionInfo.KeyExchanger));
 
-                var keyExchangeTask = ConnectionInfo.KeyExchanger.HandleKeyExchangeAsync(cancellationToken, _closeCts.Token, OpenWriteGate);
+                var keyExchangeTask = ConnectionInfo.KeyExchanger.HandleKeyExchangeAsync(
+                    cancellationToken,
+                    _closeCts.Token,
+                    OnKeyExchangeFailed
+                );
                 await ConnectionInfo.KeyExchanger.Ready.ConfigureAwait(false);
 
                 // Start the read loop. When the loop exits for any reason, cancel and notify handlers.
@@ -362,7 +392,7 @@ namespace Surfus.Shell
                     finally
                     {
                         _closeCts.Cancel();
-                        OpenWriteGate();
+                        FailWriteGate(loopError ?? new SshException("Connection closed."));
                         NotifyHandlersOfError(loopError);
                     }
                 }
@@ -371,11 +401,11 @@ namespace Surfus.Shell
                 await ConnectionInfo.KeyExchanger.InitialKeyExchangeComplete.ConfigureAwait(false);
                 _sshClientState = State.Connected;
             }
-            catch
+            catch (Exception ex)
             {
                 _sshClientState = State.Error;
                 _closeCts.Cancel();
-                OpenWriteGate();
+                FailWriteGate(ex);
 
                 // Unblock the read loop before awaiting it: cancelling the token stops token-aware
                 // streams, and disposing the stream stops those that ignore cancellation.
@@ -385,15 +415,6 @@ namespace Surfus.Shell
                 }
                 catch { }
 
-                if (_readLoop != null)
-                {
-                    try
-                    {
-                        await _readLoop.ConfigureAwait(false);
-                    }
-                    catch { }
-                }
-
                 foreach (var disposable in SnapshotDisposables())
                 {
                     try
@@ -401,11 +422,21 @@ namespace Surfus.Shell
                         await disposable.DisposeAsync().ConfigureAwait(false);
                     }
                     catch { }
+                    RemoveDisposable(disposable);
                 }
 
                 if (_onCloseAsync != null && Interlocked.Exchange(ref _onCloseCalled, 1) == 0)
                 {
                     await _onCloseAsync().ConfigureAwait(false);
+                }
+
+                if (_readLoop != null)
+                {
+                    try
+                    {
+                        await _readLoop.ConfigureAwait(false);
+                    }
+                    catch { }
                 }
                 throw;
             }
@@ -594,27 +625,26 @@ namespace Surfus.Shell
             );
 
             var sshPacket = await sshPacketTask.ConfigureAwait(false);
-
-            if (ConnectionInfo.ReadMacAlgorithm.OutputSize != 0)
-            {
-                if (!ConnectionInfo.ReadMacAlgorithm.VerifyMac(ConnectionInfo.InboundPacketSequence, sshPacket))
-                {
-                    throw new SshException("The server sent a malformed message.");
-                }
-
-                if (ConnectionInfo.ReadMacAlgorithm.IsEtm)
-                {
-                    // ETM: MAC verified over ciphertext, now decrypt the body (skip the 4-byte packet length).
-                    ConnectionInfo.ReadCryptoAlgorithm.Decrypt(sshPacket.Buffer, sshPacket.Offset + 4, sshPacket.Length - 4);
-                }
-            }
-
-            ConnectionInfo.InboundPacketSequence =
-                ConnectionInfo.InboundPacketSequence != uint.MaxValue ? ConnectionInfo.InboundPacketSequence + 1 : 0;
-
             MessageEvent messageEvent;
             try
             {
+                if (ConnectionInfo.ReadMacAlgorithm.OutputSize != 0)
+                {
+                    if (!ConnectionInfo.ReadMacAlgorithm.VerifyMac(ConnectionInfo.InboundPacketSequence, sshPacket))
+                    {
+                        throw new SshException("The server sent a malformed message.");
+                    }
+
+                    if (ConnectionInfo.ReadMacAlgorithm.IsEtm)
+                    {
+                        // ETM: MAC verified over ciphertext, now decrypt the body (skip the 4-byte packet length).
+                        ConnectionInfo.ReadCryptoAlgorithm.Decrypt(sshPacket.Buffer, sshPacket.Offset + 4, sshPacket.Length - 4);
+                    }
+                }
+
+                ConnectionInfo.InboundPacketSequence =
+                    ConnectionInfo.InboundPacketSequence != uint.MaxValue ? ConnectionInfo.InboundPacketSequence + 1 : 0;
+
                 messageEvent = new MessageEvent(sshPacket, sshPacket.PooledBuffer);
             }
             catch
@@ -623,38 +653,46 @@ namespace Surfus.Shell
                 throw;
             }
 
-            // Key Exchange Messages
-            switch (messageEvent.Type)
+            try
             {
-                case MessageType.SSH_MSG_DISCONNECT:
-                    _disconnectReceived = true;
-                    break;
-            }
-
-            // Deliver to registered message handlers. Short-circuit if a handler claims the message.
-            var claimed = false;
-            var handlers = _messageHandlers;
-            foreach (var handler in handlers)
-            {
-                claimed = await handler.ProcessMessageAsync(messageEvent).ConfigureAwait(false);
-                if (claimed)
+                // Key Exchange Messages
+                switch (messageEvent.Type)
                 {
-                    break;
+                    case MessageType.SSH_MSG_DISCONNECT:
+                        _disconnectReceived = true;
+                        break;
+                }
+
+                // Deliver to registered message handlers. Short-circuit if a handler claims the message.
+                var claimed = false;
+                var handlers = _messageHandlers;
+                foreach (var handler in handlers)
+                {
+                    claimed = await handler.ProcessMessageAsync(messageEvent).ConfigureAwait(false);
+                    if (claimed)
+                    {
+                        break;
+                    }
+                }
+
+                // After delivering SSH_MSG_NEWKEYS, wait for the key exchanger
+                // to provide the new read-side crypto before reading the next packet.
+                if (messageEvent.Type == MessageType.SSH_MSG_NEWKEYS)
+                {
+                    var applyReadCrypto = await ConnectionInfo.KeyExchanger!.GetNewReadKeysAsync(cancellationToken).ConfigureAwait(false);
+                    applyReadCrypto();
+                }
+
+                // If nobody claimed the message, dispose it (returns buffer to pool).
+                if (!claimed)
+                {
+                    messageEvent.Dispose();
                 }
             }
-
-            // After delivering SSH_MSG_NEWKEYS, wait for the key exchanger
-            // to provide the new read-side crypto before reading the next packet.
-            if (messageEvent.Type == MessageType.SSH_MSG_NEWKEYS)
-            {
-                var applyReadCrypto = await ConnectionInfo.KeyExchanger!.GetNewReadKeysAsync(cancellationToken).ConfigureAwait(false);
-                applyReadCrypto();
-            }
-
-            // If nobody claimed the message, dispose it (returns buffer to pool).
-            if (!claimed)
+            catch
             {
                 messageEvent.Dispose();
+                throw;
             }
         }
 
@@ -769,7 +807,7 @@ namespace Surfus.Shell
             {
                 _sshClientState = State.Closed;
                 _closeCts.Cancel();
-                OpenWriteGate();
+                FailWriteGate(new SshException("The client has been closed."));
                 ConnectionInfo.Dispose();
                 _stream?.Dispose();
             }
@@ -830,7 +868,7 @@ namespace Surfus.Shell
             }
 
             _closeCts.Cancel();
-            OpenWriteGate();
+            FailWriteGate(new SshException("The client is closing."));
 
             foreach (var disposable in SnapshotDisposables())
             {

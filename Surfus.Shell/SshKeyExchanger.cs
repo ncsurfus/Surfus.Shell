@@ -45,7 +45,11 @@ namespace Surfus.Shell
             return await _newReadKeys.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        internal async Task HandleKeyExchangeAsync(CancellationToken connectToken, CancellationToken closeToken, Action onKeyExchangeFailed)
+        internal async Task HandleKeyExchangeAsync(
+            CancellationToken connectToken,
+            CancellationToken closeToken,
+            Action<Exception> onKeyExchangeFailed
+        )
         {
             var readyRegistration = connectToken.Register(() => _ready.TrySetCanceled(connectToken));
             var initialRegistration = connectToken.Register(() => _initialKexComplete.TrySetCanceled(connectToken));
@@ -63,7 +67,7 @@ namespace Surfus.Shell
             }
             catch (Exception ex)
             {
-                onKeyExchangeFailed();
+                onKeyExchangeFailed(ex);
                 _initialKexComplete.TrySetException(ex);
                 _ready.TrySetException(ex);
                 _inbox.OnError(ex);
@@ -127,7 +131,8 @@ namespace Surfus.Shell
                 {
                     // The server guessed the wrong first KEX packet; skip it and process the real one (RFC 4253 §7.1).
                     using var guessed = await _inbox.ReadAsync(cancellationToken).ConfigureAwait(false);
-                    if (guessed.Type < MessageType.SSH_MSG_KEX_Exchange_30 || guessed.Type > MessageType.SSH_MSG_KEX_Exchange_34)
+                    var guessedType = (byte)guessed.Type;
+                    if (guessedType < (byte)MessageType.SSH_MSG_KEX_Exchange_30 || guessedType > 49)
                     {
                         throw new Exceptions.SshException($"Expected a KEX packet to discard but received {guessed.Type}.");
                     }

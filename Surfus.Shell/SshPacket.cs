@@ -141,8 +141,13 @@ namespace Surfus.Shell
         private ByteReader CreateIncomingReader()
         {
             // Relative layout from Offset: 4 length bytes, 1 padding_length byte, payload, padding.
+            if (_fromPool && (Length < 5 || Offset + 4 >= Buffer.Length))
+            {
+                throw new SshException("Malformed packet: packet is too short.");
+            }
+
             var payloadStart = 5 + Offset;
-            var paddingLength = Buffer[Offset + 4];
+            var paddingLength = Offset + 4 < Buffer.Length ? Buffer[Offset + 4] : (byte)0;
             var payloadLength = Length - 5 - paddingLength;
 
             // Wire packets must carry RFC 4253 padding; tests build synthetic packets with padding 0.
