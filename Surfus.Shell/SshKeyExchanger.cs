@@ -45,30 +45,48 @@ namespace Surfus.Shell
             return await _newReadKeys.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        internal async Task HandleKeyExchangeAsync(CancellationToken cancellationToken)
+        internal async Task HandleKeyExchangeAsync(
+            CancellationToken connectToken,
+            CancellationToken closeToken,
+            Action<Exception> onKeyExchangeFailed
+        )
         {
-            using (cancellationToken.Register(() => _ready.TrySetCanceled()))
-            using (cancellationToken.Register(() => _initialKexComplete.TrySetCanceled()))
+            var readyRegistration = connectToken.Register(() => _ready.TrySetCanceled(connectToken));
+            var initialRegistration = connectToken.Register(() => _initialKexComplete.TrySetCanceled(connectToken));
+            try
             {
-                try
-                {
-                    await KeyExchangeAsync(cancellationToken);
-                }
-                catch (Exception ex)
-                {
-                    _initialKexComplete.TrySetException(ex);
-                    _ready.TrySetException(ex);
-                    _inbox.OnError(ex);
-                    _newReadKeys.Writer.TryComplete(ex);
-                }
+                await KeyExchangeAsync(
+                    connectToken,
+                    closeToken,
+                    () =>
+                    {
+                        readyRegistration.Dispose();
+                        initialRegistration.Dispose();
+                    }
+                );
+            }
+            catch (Exception ex)
+            {
+                onKeyExchangeFailed(ex);
+                _initialKexComplete.TrySetException(ex);
+                _ready.TrySetException(ex);
+                _inbox.OnError(ex);
+                _newReadKeys.Writer.TryComplete(ex);
+            }
+            finally
+            {
+                readyRegistration.Dispose();
+                initialRegistration.Dispose();
             }
         }
 
-        private async Task KeyExchangeAsync(CancellationToken cancellationToken)
+        private async Task KeyExchangeAsync(CancellationToken connectToken, CancellationToken closeToken, Action onInitialKexComplete)
         {
             Memory<byte> sessionIdentifier = Memory<byte>.Empty;
             _ready.TrySetResult();
 
+            // The connect token governs the initial handshake only; later rekeys follow the client lifetime.
+            var cancellationToken = connectToken;
             while (true)
             {
                 // Read server KexInit
@@ -98,8 +116,27 @@ namespace Surfus.Shell
                     compressionServerToClient: NegotiateAlgorithm(clientKexInit.CompressionServerToClient, serverView.CompressionServerToClient)
                 );
 
+                var discardGuessedKexPacket = IsKexGuessWrong(
+                    serverView.FirstKexPacketFollows,
+                    serverView.KexAlgorithms.Bytes,
+                    serverView.ServerHostKeyAlgorithms.Bytes,
+                    kexResult.KeyExchangeAlgorithm,
+                    kexResult.ServerHostKeyAlgorithm
+                );
+
                 // Now safe to await — view is no longer referenced
                 await _inbox.SendAsync(clientKexInit, cancellationToken).ConfigureAwait(false);
+
+                if (discardGuessedKexPacket)
+                {
+                    // The server guessed the wrong first KEX packet; skip it and process the real one (RFC 4253 §7.1).
+                    using var guessed = await _inbox.ReadAsync(cancellationToken).ConfigureAwait(false);
+                    var guessedType = (byte)guessed.Type;
+                    if (guessedType < (byte)MessageType.SSH_MSG_KEX_Exchange_30 || guessedType > 49)
+                    {
+                        throw new Exceptions.SshException($"Expected a KEX packet to discard but received {guessed.Type}.");
+                    }
+                }
 
                 var kexContext = new KexContext(
                     _inbox,
@@ -140,7 +177,35 @@ namespace Surfus.Shell
                 _newReadKeys.Writer.TryWrite(readCrypto);
 
                 _initialKexComplete.TrySetResult();
+                onInitialKexComplete();
+                cancellationToken = closeToken;
             }
+        }
+
+        /// <summary>
+        /// True when the server's first_kex_packet_follows guess does not match the negotiated algorithms (RFC 4253 §7.1).
+        /// </summary>
+        internal static bool IsKexGuessWrong(
+            bool firstKexPacketFollows,
+            ReadOnlySpan<byte> serverKexAlgorithms,
+            ReadOnlySpan<byte> serverHostKeyAlgorithms,
+            string negotiatedKex,
+            string negotiatedHostKey
+        )
+        {
+            if (!firstKexPacketFollows)
+            {
+                return false;
+            }
+            return !FirstAlgorithmEquals(serverKexAlgorithms, negotiatedKex)
+                || !FirstAlgorithmEquals(serverHostKeyAlgorithms, negotiatedHostKey);
+        }
+
+        private static bool FirstAlgorithmEquals(ReadOnlySpan<byte> nameList, string algorithm)
+        {
+            var comma = nameList.IndexOf((byte)',');
+            var first = comma >= 0 ? nameList.Slice(0, comma) : nameList;
+            return first.SequenceEqual(System.Text.Encoding.ASCII.GetBytes(algorithm));
         }
 
         private static string NegotiateAlgorithm(NameList client, SshNameList server)
