@@ -27,12 +27,14 @@ namespace Surfus.Shell
         private readonly SemaphoreSlim _readSemaphore = new(1, 1);
         private readonly SemaphoreSlim _sendSemaphore = new(1, 1);
 
-        private int _sendWindow = 0;
-        private int _receiveWindow = 0;
-        private int _queuedBytes = 0;
+        private long _sendWindow = 0;
+        private long _receiveWindow = 0;
+        private long _queuedBytes = 0;
+        private int _maximumPacketSize = 32768;
         private int _closing = 0;
 
         private readonly object _lock = new();
+        private readonly SemaphoreSlim _windowSignal = new(0);
         private readonly Channel<Memory<byte>> DataReceived = Channel.CreateUnbounded<Memory<byte>>(new UnboundedChannelOptions
         {
             SingleWriter = true,
@@ -42,7 +44,7 @@ namespace Surfus.Shell
             SingleWriter = true,
         });
 
-        private readonly Channel<int> WindowAdjust = Channel.CreateUnbounded<int>(new UnboundedChannelOptions
+        private readonly Channel<uint> WindowAdjust = Channel.CreateUnbounded<uint>(new UnboundedChannelOptions
         {
             SingleReader = true,
             SingleWriter = true,
@@ -121,17 +123,18 @@ namespace Surfus.Shell
             // Perhaps a 1 buffer channel?
             while (await WindowAdjust.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                await _sendSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
-                try
+                var added = false;
+                while (WindowAdjust.Reader.TryRead(out var windowSizeIncrease))
                 {
-                    while (WindowAdjust.Reader.TryRead(out var windowSizeIncrease))
+                    lock (_lock)
                     {
-                        _sendWindow += windowSizeIncrease;
+                        _sendWindow = Math.Min(uint.MaxValue, _sendWindow + windowSizeIncrease);
                     }
+                    added = true;
                 }
-                finally
+                if (added)
                 {
-                    _sendSemaphore.Release();
+                    _windowSignal.Release();
                 }
             }
         }
@@ -215,7 +218,7 @@ namespace Surfus.Shell
                             await DataReceived.Writer.WriteAsync(data.Data, cancellationToken).ConfigureAwait(false);
                             break;
                         case ChannelWindowAdjust windowAdjust:
-                            await WindowAdjust.Writer.WriteAsync((int)windowAdjust.BytesToAdd, cancellationToken);
+                            await WindowAdjust.Writer.WriteAsync(windowAdjust.BytesToAdd, cancellationToken);
                             break;
                     }
                 }
@@ -233,37 +236,7 @@ namespace Surfus.Shell
         /// <param name="cancellationToken">A cancellationToken used to cancel the asynchronous method.</param>
         public async Task WriteDataAsync(byte[] buffer, CancellationToken cancellationToken)
         {
-            await _sendSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
-                var totalBytesLeft = buffer.Length;
-                while (totalBytesLeft > 0)
-                {
-                    if (totalBytesLeft <= _sendWindow)
-                    {
-                        await _client.WriteMessageAsync(new ChannelData(ServerId, buffer), cancellationToken).ConfigureAwait(false);
-                        _sendWindow -= totalBytesLeft;
-                        totalBytesLeft = 0;
-                    }
-                    else
-                    {
-                        if (_sendWindow > 0)
-                        {
-                            // TODO: Simplify with Memory<byte>
-                            var smallBuffer = new byte[_sendWindow];
-                            Array.Copy(buffer, smallBuffer, smallBuffer.Length);
-                            await _client.WriteMessageAsync(new ChannelData(ServerId, smallBuffer), cancellationToken).ConfigureAwait(false);
-                            totalBytesLeft -= _sendWindow;
-                            _sendWindow = 0;
-                        }
-                        _sendWindow += await WindowAdjust.Reader.ReadAsync(cancellationToken);
-                    }
-                }
-            }
-            finally
-            {
-                _sendSemaphore.Release();
-            }
+            await WriteDataAsync(buffer, null, cancellationToken);
         }
 
         /// <summary>
@@ -271,31 +244,42 @@ namespace Surfus.Shell
         /// </summary>
         public async Task WriteExtendedDataAsync(byte[] buffer, uint stream, CancellationToken cancellationToken)
         {
-            await _sendSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+            await WriteDataAsync(buffer, stream, cancellationToken);
+        }
+
+        private async Task WriteDataAsync(byte[] buffer, uint? stream, CancellationToken cancellationToken)
+        {
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _cts.Token);
+            var token = linkedCts.Token;
+            await _sendSemaphore.WaitAsync(token).ConfigureAwait(false);
             try
             {
-                var totalBytesLeft = buffer.Length;
-                while (totalBytesLeft > 0)
+                var offset = 0;
+                while (offset < buffer.Length)
                 {
-                    if (totalBytesLeft <= _sendWindow)
+                    long window;
+                    lock (_lock)
                     {
-                        await _client.WriteMessageAsync(new ChannelExtendedData(ServerId, stream, buffer), cancellationToken).ConfigureAwait(false);
-                        _sendWindow -= totalBytesLeft;
-                        totalBytesLeft = 0;
+                        window = _sendWindow;
                     }
-                    else
+                    if (window <= 0)
                     {
-                        if (_sendWindow > 0)
-                        {
-                            // TODO: Simplify with Memory<byte>
-                            var smallBuffer = new byte[_sendWindow];
-                            Array.Copy(buffer, smallBuffer, smallBuffer.Length);
-                            await _client.WriteMessageAsync(new ChannelExtendedData(ServerId, stream, smallBuffer), cancellationToken).ConfigureAwait(false);
-                            totalBytesLeft -= _sendWindow;
-                            _sendWindow = 0;
-                        }
-                        _sendWindow += await WindowAdjust.Reader.ReadAsync(cancellationToken);
+                        await _windowSignal.WaitAsync(token).ConfigureAwait(false);
+                        continue;
                     }
+
+                    var bytesToSend = (int)Math.Min(Math.Min(buffer.Length - offset, window), _maximumPacketSize);
+                    var chunk = new byte[bytesToSend];
+                    Array.Copy(buffer, offset, chunk, 0, bytesToSend);
+                    IClientMessage message = stream == null
+                        ? new ChannelData(ServerId, chunk)
+                        : new ChannelExtendedData(ServerId, (uint)stream, chunk);
+                    await _client.WriteMessageAsync(message, token).ConfigureAwait(false);
+                    lock (_lock)
+                    {
+                        _sendWindow -= bytesToSend;
+                    }
+                    offset += bytesToSend;
                 }
             }
             finally
@@ -405,7 +389,7 @@ namespace Surfus.Shell
             try
             {
                 // TODO: We should just accept the channel type, and let the other variables be init properties on this class.
-                _receiveWindow = (int)openMessage.InitialWindowSize;
+                _receiveWindow = openMessage.InitialWindowSize;
                 await _client.WriteMessageAsync(openMessage, cancellationToken).ConfigureAwait(false);
 
                 // Check if this was allowed..
@@ -415,7 +399,8 @@ namespace Surfus.Shell
                     throw new Exception("Failed to open channel!");
                 }
                 ServerId = confirmation.SenderChannel;
-                _sendWindow = (int)confirmation.InitialWindowSize;
+                _maximumPacketSize = (int)Math.Clamp(confirmation.MaximumWindowSize, 1u, 35000u);
+                _sendWindow = confirmation.InitialWindowSize;
             }
             finally
             {
