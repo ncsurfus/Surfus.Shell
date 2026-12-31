@@ -42,6 +42,15 @@ public class SshIntegrationTests
     }
 
     [Fact]
+    public async Task InvalidKeyboardInteractiveAnswer_Throws()
+    {
+        await using var server = await SshTestServer.StartAsync();
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await client.ConnectAsync(Timeout());
+        await Assert.ThrowsAsync<Exceptions.SshInvalidCredentials>(() => client.AuthenticateAsync(User, (prompt, ct) => Task.FromResult("wrong"), Timeout()));
+    }
+
+    [Fact]
     public async Task InvalidPassword_Throws()
     {
         await using var server = await SshTestServer.StartAsync();
