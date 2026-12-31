@@ -38,6 +38,9 @@ namespace Surfus.Shell
         // Serializes enqueue-and-send so the queue order matches the order requests reach the wire.
         private readonly SemaphoreSlim _requestSemaphore = new(1, 1);
 
+        // Serializes data, EOF, window adjust and close so none of them reach the wire after CHANNEL_CLOSE.
+        private readonly SemaphoreSlim _sendGate = new(1, 1);
+
         private volatile bool _opened;
         private int _closed; // 0 = open, 1 = closed. Used with Interlocked for atomic close.
         private int _closeSent; // 0 = CHANNEL_CLOSE not sent, 1 = sent. Ensures at most one close is sent.
@@ -95,6 +98,10 @@ namespace Surfus.Shell
         {
             if (!requestMessage.WantReply)
             {
+                if (!IsOpen)
+                {
+                    throw new SshException("Channel closed.");
+                }
                 await Inbox.SendAsync(requestMessage, cancellationToken).ConfigureAwait(false);
                 return;
             }
@@ -144,7 +151,25 @@ namespace Surfus.Shell
         /// </summary>
         public async Task SendMessageAsync(IClientMessage message, CancellationToken cancellationToken)
         {
-            await Inbox.SendAsync(message, cancellationToken).ConfigureAwait(false);
+            await SendWhileOpenAsync(message, cancellationToken).ConfigureAwait(false);
+        }
+
+        private async Task SendWhileOpenAsync(IClientMessage message, CancellationToken cancellationToken)
+        {
+            await _sendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (Volatile.Read(ref _closed) != 0)
+                {
+                    throw new SshException("Channel closed.");
+                }
+
+                await Inbox.SendAsync(message, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                _sendGate.Release();
+            }
         }
 
         /// <summary>
@@ -178,13 +203,27 @@ namespace Surfus.Shell
             Inbox.Dispose();
         }
 
-        private Task SendCloseOnceAsync(CancellationToken cancellationToken)
+        private async Task SendCloseOnceAsync(CancellationToken cancellationToken)
         {
-            if (!_opened || Interlocked.CompareExchange(ref _closeSent, 1, 0) != 0)
+            if (!_opened)
             {
-                return Task.CompletedTask;
+                return;
             }
-            return Inbox.SendAsync(new ChannelClose(ServerId), cancellationToken);
+
+            await _sendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (Interlocked.Exchange(ref _closeSent, 1) != 0)
+                {
+                    return;
+                }
+
+                await Inbox.SendAsync(new ChannelClose(ServerId), cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                _sendGate.Release();
+            }
         }
 
         internal async Task OpenAsync(ChannelOpen openMessage, CancellationToken cancellationToken)
@@ -254,7 +293,7 @@ namespace Surfus.Shell
                 try
                 {
                     var data = new ChannelData(ServerId, buffer.Slice(offset, claimed));
-                    await Inbox.SendAsync(data, cancellationToken).ConfigureAwait(false);
+                    await SendWhileOpenAsync(data, cancellationToken).ConfigureAwait(false);
                 }
                 catch
                 {
@@ -269,7 +308,7 @@ namespace Surfus.Shell
         /// <summary>Sends EOF to the server, signaling no more data will be written.</summary>
         internal async Task SendEofAsync(CancellationToken cancellationToken)
         {
-            await Inbox.SendAsync(new ChannelEof(ServerId), cancellationToken).ConfigureAwait(false);
+            await SendWhileOpenAsync(new ChannelEof(ServerId), cancellationToken).ConfigureAwait(false);
         }
 
         // IMessageHandler methods below are always called from the single-threaded SshClient read loop.
@@ -443,11 +482,11 @@ namespace Surfus.Shell
 
             try
             {
-                await Inbox.SendAsync(new ChannelWindowAdjust(ServerId, (uint)toRefill), CancellationToken.None).ConfigureAwait(false);
+                await SendWhileOpenAsync(new ChannelWindowAdjust(ServerId, (uint)toRefill), CancellationToken.None).ConfigureAwait(false);
             }
             catch
             {
-                // Restore so the next flush retries sending the adjust.
+                // Restore so a later flush retries sending the adjust.
                 Interlocked.Add(ref _consumedBytes, toRefill);
             }
         }
