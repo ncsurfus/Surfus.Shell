@@ -6,3 +6,8 @@ go = "1.26.5"
 
 [env]
 MISE_CONDA_CHANNEL = "conda-forge"
+_.path = ["./.tools/openssh/bin"]
+
+[tasks.install-openssh]
+description = "Build OpenSSH with the macOS sandbox disabled (no-op on Linux)"
+run = "bash scripts/install-openssh-sandboxless.sh"

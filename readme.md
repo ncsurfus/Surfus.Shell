@@ -213,9 +213,10 @@ Install [mise](https://mise.jdx.dev/), then run from the repository root:
 ```sh
 mise trust
 mise install
+mise run install-openssh
 GOTOOLCHAIN=local mise exec -- dotnet test --verbosity normal
 ```
 
 The suite uses both a Go SSH fixture and a real OpenSSH server. Unix commands are required. Linux, Intel macOS and WSL require separate validation.
 
-The suite uses OpenSSH, including sshd, ssh-agent and ssh-add, from mise. It starts a local SSH server and requires loopback networking, local authentication and PTY support. The conda package pin does not lock its dependencies. Native Windows support has not been verified.
+The suite uses OpenSSH, including sshd, ssh-agent and ssh-add, from mise. On macOS, `mise run install-openssh` builds the pinned OpenSSH version with `--with-sandbox=no` into `.tools/openssh` and puts it first on `PATH`, because the macOS seatbelt sandbox used by some agents denies sshd's nested `sandbox_init()` call. On Linux the task is a no-op and the mise-managed or system OpenSSH is used. The task is also what installs the macOS binaries, so run it after a clean `mise install`. It starts a local SSH server and requires loopback networking, local authentication and PTY support. The conda package pin does not lock its dependencies. Native Windows support has not been verified.
