@@ -82,6 +82,67 @@ public class PortForwardingTests
         await forwardTask;
     }
 
+    [Fact]
+    public async Task ForwardLocalPort_ReportsRealOriginatorAddressAndPort()
+    {
+        using var echoServer = StartEchoServer(out var echoPort);
+        var logPath = Path.Combine(Path.GetTempPath(), $"surfus-originator-{Guid.NewGuid():N}.log");
+        try
+        {
+            await using var server = await SshTestServer.StartAsync(originatorLogPath: logPath);
+            await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+            await client.ConnectAsync(Timeout());
+            await client.AuthenticateAsync(User, Pass, Timeout());
+
+            var forwardPort = GetFreePort();
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var forwardTask = client.ForwardLocalPortAsync(
+                forwardPort, "127.0.0.1", (uint)echoPort, cts.Token);
+            await Task.Delay(100);
+
+            using var tcp = new TcpClient();
+            await tcp.ConnectAsync(IPAddress.Loopback, forwardPort, cts.Token);
+            var localPort = ((IPEndPoint)tcp.Client.LocalEndPoint!).Port;
+            var stream = tcp.GetStream();
+
+            var message = "originator test\n"u8.ToArray();
+            await stream.WriteAsync(message, cts.Token);
+            await stream.FlushAsync(cts.Token);
+
+            var buf = new byte[1024];
+            var n = await stream.ReadAsync(buf, cts.Token);
+            Assert.Equal("originator test\n", Encoding.UTF8.GetString(buf, 0, n));
+
+            cts.Cancel();
+            await forwardTask;
+
+            Assert.Equal($"ORIGINATOR:127.0.0.1:{localPort}\n", await File.ReadAllTextAsync(logPath));
+        }
+        finally
+        {
+            File.Delete(logPath);
+        }
+    }
+
+    [Theory]
+    [InlineData("127.0.0.1", "127.0.0.1")]
+    [InlineData("::1", "::1")]
+    [InlineData("::ffff:10.0.0.5", "10.0.0.5")]
+    [InlineData("fe80::1%1", "fe80::1")]
+    public void FormatOriginatorAddress_HandlesIPv4IPv6AndMapped(string input, string expected)
+    {
+        Assert.Equal(expected, SshClientExtensions.FormatOriginatorAddress(IPAddress.Parse(input)));
+    }
+
+    [Fact]
+    public void GetOriginatorEndpoint_DisposedClient_ReturnsDefault()
+    {
+        var tcp = new TcpClient();
+        tcp.Dispose();
+
+        Assert.Equal(("127.0.0.1", 0u), SshClientExtensions.GetOriginatorEndpoint(tcp));
+    }
+
     private static TcpListener StartEchoServer(out int port)
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);

@@ -19,6 +19,9 @@ namespace Surfus.Shell
     {
         private const int MaxPacketData = 32768;
 
+        // Peer's max CHANNEL_DATA payload, capped at MaxPacketData.
+        private int _maxPacketData = MaxPacketData;
+
         internal readonly SshMessageInbox Inbox = new();
         internal IDisposable? Registration { get; set; }
 
@@ -242,6 +245,8 @@ namespace Surfus.Shell
                         var confirm = new ChannelOpenConfirmationView(msg.Payload);
                         ServerId = confirm.SenderChannel;
                         Interlocked.Exchange(ref _sendWindow, confirm.InitialWindowSize);
+                        // A zero maximum is malformed; one byte keeps claims positive without looping on an empty packet.
+                        _maxPacketData = (int)Math.Clamp(confirm.MaximumPacketSize, 1u, (uint)MaxPacketData);
                         _opened = true;
                         return;
                     case MessageType.SSH_MSG_CHANNEL_OPEN_FAILURE:
@@ -277,9 +282,14 @@ namespace Surfus.Shell
                         continue;
                     }
 
-                    claimed = (int)Math.Min(Math.Min(buffer.Length - offset, current), MaxPacketData);
+                    claimed = (int)Math.Min(Math.Min(buffer.Length - offset, current), _maxPacketData);
                     if (Interlocked.CompareExchange(ref _sendWindow, current - claimed, current) == current)
                     {
+                        // One signal wakes one waiter; keep signaling while window remains.
+                        if (current - claimed > 0)
+                        {
+                            _sendWindowSignal.Writer.TryWrite(true);
+                        }
                         break;
                     }
                 }
@@ -320,8 +330,20 @@ namespace Surfus.Shell
 
         async ValueTask<bool> IMessageHandler.ProcessMessageAsync(MessageEvent messageEvent)
         {
-            // All channel messages have recipient channel as the first 4 bytes of payload
-            var recipientChannel = new SpanReader(messageEvent.Payload).ReadUInt32();
+            // Messages 91-100 start with a recipient channel id; CHANNEL_OPEN (90) starts with a channel type string.
+            var typeId = messageEvent.TypeId;
+            if (typeId < (byte)MessageType.SSH_MSG_CHANNEL_OPEN_CONFIRMATION || typeId > (byte)MessageType.SSH_MSG_CHANNEL_FAILURE)
+            {
+                return false;
+            }
+
+            var payload = messageEvent.Payload;
+            if (payload.Length < 4)
+            {
+                throw new SshException($"Malformed channel message {typeId}: missing recipient channel.");
+            }
+
+            var recipientChannel = new SpanReader(payload).ReadUInt32();
             if (recipientChannel != ClientId) return false;
 
             if (!_opened)

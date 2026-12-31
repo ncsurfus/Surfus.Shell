@@ -13,6 +13,9 @@ namespace Surfus.Shell
 {
     public static class SshClientExtensions
     {
+        private const string DefaultOriginatorAddress = "127.0.0.1";
+        private const uint DefaultOriginatorPort = 0;
+
         /// <summary>
         /// Opens a terminal session on the SSH server.
         /// </summary>
@@ -39,7 +42,6 @@ namespace Surfus.Shell
         public static async Task<SshCommand> CreateCommandAsync(this SshClient client, CancellationToken cancellationToken, bool combineStderr = false)
         {
             var channel = await client.OpenChannelAsync(new ChannelOpenSession(0, 50000), cancellationToken).ConfigureAwait(false);
-            channel.CombineStderr = combineStderr;
             return new SshCommand(channel) { CombineStderr = combineStderr };
         }
 
@@ -51,8 +53,8 @@ namespace Surfus.Shell
             string remoteHost,
             uint remotePort,
             CancellationToken cancellationToken,
-            string originatorAddress = "127.0.0.1",
-            uint originatorPort = 0)
+            string originatorAddress = DefaultOriginatorAddress,
+            uint originatorPort = DefaultOriginatorPort)
         {
             return client.OpenChannelAsync(
                 new ChannelOpenDirectTcpIp(remoteHost, remotePort, originatorAddress, originatorPort, 0),
@@ -110,7 +112,10 @@ namespace Surfus.Shell
             SshChannel? channel = null;
             try
             {
-                channel = await client.CreateDirectTcpIpChannelAsync(remoteHost, remotePort, cancellationToken).ConfigureAwait(false);
+                var (originatorAddress, originatorPort) = GetOriginatorEndpoint(tcpClient);
+                channel = await client
+                    .CreateDirectTcpIpChannelAsync(remoteHost, remotePort, cancellationToken, originatorAddress, originatorPort)
+                    .ConfigureAwait(false);
                 var networkStream = tcpClient.GetStream();
 
                 using var connectionCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -147,6 +152,31 @@ namespace Surfus.Shell
                 }
                 tcpClient.Dispose();
             }
+        }
+
+        internal static (string Address, uint Port) GetOriginatorEndpoint(TcpClient tcpClient)
+        {
+            try
+            {
+                if (tcpClient.Client is { RemoteEndPoint: IPEndPoint remote })
+                {
+                    return (FormatOriginatorAddress(remote.Address), (uint)remote.Port);
+                }
+            }
+            catch (ObjectDisposedException) { }
+            catch (SocketException) { }
+            return (DefaultOriginatorAddress, DefaultOriginatorPort);
+        }
+
+        internal static string FormatOriginatorAddress(IPAddress address)
+        {
+            if (address.IsIPv4MappedToIPv6)
+            {
+                address = address.MapToIPv4();
+            }
+
+            // Rebuild without a zone index so link-local IPv6 addresses go on the wire as a bare address.
+            return new IPAddress(address.GetAddressBytes()).ToString();
         }
 
         private static async Task CopyLocalToRemoteAsync(
