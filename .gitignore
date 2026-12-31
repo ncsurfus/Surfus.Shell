@@ -12,6 +12,7 @@ publish/
 *.psess
 *.vsp
 .vscode/
+.tools/
 Surfus.Shell.Tests/testserver/testserver
 Surfus.Shell.Tests/testserver/testserver.exe
 Surfus.Shell.Tests/testserver/server_*.txt
