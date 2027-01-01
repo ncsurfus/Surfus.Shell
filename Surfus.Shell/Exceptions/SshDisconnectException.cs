@@ -35,7 +35,7 @@ namespace Surfus.Shell.Exceptions
                     language.Length == 0 ? null : language
                 );
             }
-            catch (Exception ex) when (ex is ArgumentException or IndexOutOfRangeException)
+            catch (Exception ex) when (ex is SshException or ArgumentException or IndexOutOfRangeException)
             {
                 return new SshDisconnectException(
                     Disconnect.DisconnectReason.SSH_DISCONNECT_PROTOCOL_ERROR,

@@ -24,7 +24,7 @@ namespace Surfus.Shell.Signing
                 Y = reader.ReadBigInteger();
                 KeySize = ((int)Y.GetByteCount(true)) * 8;
             }
-            catch (Exception ex) when (ex is ArgumentException or IndexOutOfRangeException)
+            catch (Exception ex) when (ex is SshException or ArgumentException or IndexOutOfRangeException)
             {
                 throw new SshException("Malformed ssh-dss public key.", ex);
             }
@@ -74,7 +74,8 @@ namespace Surfus.Shell.Signing
 
                 return v == r;
             }
-            catch (Exception ex) when (ex is ArgumentException or IndexOutOfRangeException or ArithmeticException or CryptographicException)
+            catch (Exception ex)
+                when (ex is SshException or ArgumentException or IndexOutOfRangeException or ArithmeticException or CryptographicException)
             {
                 return false;
             }

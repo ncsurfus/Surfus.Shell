@@ -31,7 +31,7 @@ namespace Surfus.Shell
 
         private void EnsureAvailable(int bytes)
         {
-            if (Position + bytes > Bytes.Length)
+            if (bytes < 0 || bytes > Bytes.Length - Position)
             {
                 throw new SshException("Malformed packet: unexpected end of data");
             }
@@ -130,14 +130,10 @@ namespace Surfus.Shell
 
         internal byte[] ReadRsaParameter()
         {
-            var span = Span;
             var length = (int)ReadUInt32();
             EnsureAvailable(length);
-            var offset = 0;
-            if (span[Position] == 0)
-            {
-                offset = 1;
-            }
+            var span = Span;
+            var offset = length > 0 && span[Position] == 0 ? 1 : 0;
             var binaryString = span.Slice(Position + offset, length - offset).ToArray();
             Position += length;
             return binaryString;
