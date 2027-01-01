@@ -116,6 +116,15 @@ namespace Surfus.Shell
             await _channel.DisposeAsync().ConfigureAwait(false);
         }
 
+        /// <summary>
+        /// Closes the channel while keeping already buffered output readable for draining.
+        /// </summary>
+        internal async Task CloseGracefullyAsync(CancellationToken cancellationToken)
+        {
+            _commandState = State.Closed;
+            await _channel.CloseAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         internal enum State
         {
             Initial,

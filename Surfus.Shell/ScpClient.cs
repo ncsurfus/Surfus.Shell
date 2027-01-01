@@ -18,6 +18,7 @@ namespace Surfus.Shell
         private const int MaxLineBytes = 64 * 1024;
         private const int MaxDisplayedServerText = 256;
         private const int ReadBufferSize = 4 * 1024;
+        private static readonly TimeSpan StderrDrainTimeout = TimeSpan.FromSeconds(2);
 
         private readonly SshClient _client;
 
@@ -69,6 +70,7 @@ namespace Surfus.Shell
             fileName ??= Path.GetFileName(remotePath);
             ValidateFileName(fileName);
             ValidatePermissions(permissions);
+            var headerPermissions = permissions.PadLeft(4, '0');
 
             await ExecuteScpAsync(
                     "-t",
@@ -80,7 +82,7 @@ namespace Surfus.Shell
                         markAccepted();
 
                         // Send file header: C<permissions> <size> <filename>\n
-                        var header = Encoding.UTF8.GetBytes($"C{permissions} {length} {fileName}\n");
+                        var header = Encoding.UTF8.GetBytes($"C{headerPermissions} {length} {fileName}\n");
                         await command.StandardInput.WriteAsync(header, cancellationToken).ConfigureAwait(false);
                         await command.StandardInput.FlushAsync(cancellationToken).ConfigureAwait(false);
 
@@ -316,9 +318,8 @@ namespace Surfus.Shell
             }
             catch (SshException ex)
             {
-                // Close the channel first so the remote process exits and stderr can finish draining.
+                var stderrText = await CloseAndReadStderrAsync(command, stderr).ConfigureAwait(false);
                 await DisposeCommandAsync().ConfigureAwait(false);
-                var stderrText = await stderr.ConfigureAwait(false);
                 if (useLegacyFlag && !accepted && IsLegacyFlagRejection(stderrText))
                 {
                     throw new LegacyFlagRejectedException();
@@ -328,6 +329,29 @@ namespace Surfus.Shell
             finally
             {
                 await DisposeCommandAsync().ConfigureAwait(false);
+            }
+        }
+
+        internal static async Task<string> CloseAndReadStderrAsync(SshCommand command, Task<string> stderr)
+        {
+            try
+            {
+                using var closeCts = new CancellationTokenSource(SshChannel.CloseSendTimeout);
+                // Graceful close sends CHANNEL_CLOSE but keeps buffered stderr readable for the drain.
+                await command.CloseGracefullyAsync(closeCts.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best-effort close; still bound the stderr wait below.
+            }
+
+            try
+            {
+                return await stderr.WaitAsync(StderrDrainTimeout).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                return string.Empty;
             }
         }
 
@@ -475,7 +499,7 @@ namespace Surfus.Shell
         /// <summary>
         /// Drains stderr in the background and keeps its tail for error messages.
         /// </summary>
-        private static async Task<string> DrainStderrAsync(Stream stderr)
+        internal static async Task<string> DrainStderrAsync(Stream stderr)
         {
             var buffer = new byte[1024];
             var captured = new byte[MaxCapturedStderrBytes];
