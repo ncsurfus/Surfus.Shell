@@ -61,7 +61,8 @@ public sealed class SshTestServer : IAsyncDisposable
         string pass = "testpass",
         string? authorizedKeyPath = null,
         string? originatorLogPath = null,
-        string keepAliveMode = "reply"
+        string keepAliveMode = "reply",
+        bool requireCode = false
     )
     {
         var serverPath = FindServerBinary();
@@ -86,6 +87,10 @@ public sealed class SshTestServer : IAsyncDisposable
         psi.ArgumentList.Add("--keepalive-mode");
         psi.ArgumentList.Add(keepAliveMode);
 
+        if (requireCode)
+        {
+            psi.ArgumentList.Add("--require-code");
+        }
         if (kex != null)
         {
             psi.ArgumentList.Add("--kex");

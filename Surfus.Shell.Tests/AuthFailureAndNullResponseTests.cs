@@ -24,6 +24,24 @@ public class AuthFailureAndNullResponseTests
     }
 
     [Fact]
+    public async Task CancelledPrompt_DoesNotSendResponseOrTryNextMethod()
+    {
+        using var auth = CreateAuth();
+        using var cts = new CancellationTokenSource();
+        var interactive = new KeyboardInteractiveAuth((KeyboardInteractivePrompt prompt, CancellationToken _) =>
+        {
+            cts.Cancel();
+            return Task.FromResult("123456");
+        });
+        var task = auth.LoginAsync("user", [interactive, new PasswordAuth("skip")], cts.Token);
+        await auth.ProcessMessageAsync(FakeMessage(MessageType.SSH_MSG_SERVICE_ACCEPT));
+        await auth.ProcessMessageAsync(FakeInfoRequest("Code: "));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => task);
+        Assert.Equal(2, _sent.Count);
+    }
+
+    [Fact]
     public async Task NullResponse_FailsMethodAndTriesNext()
     {
         var auth = CreateAuth();

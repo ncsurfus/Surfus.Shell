@@ -6,11 +6,17 @@ using Surfus.Shell.Messages.UserAuth;
 
 namespace Surfus.Shell.Authentication
 {
-    internal class PasswordAuth : IAuthMethod
+    /// <summary>
+    /// Authenticates with a password.
+    /// </summary>
+    public sealed class PasswordAuth : IAuthMethod
     {
         private readonly string _password;
 
-        internal PasswordAuth(string password) => _password = password;
+        /// <summary>
+        /// Creates a password authentication method.
+        /// </summary>
+        public PasswordAuth(string password) => _password = password ?? throw new ArgumentNullException(nameof(password));
 
         public Task<IClientMessage> CreateRequestAsync(string username, CancellationToken cancellationToken) =>
             Task.FromResult<IClientMessage>(new UaRequest(username, "ssh-connection", "password", _password));

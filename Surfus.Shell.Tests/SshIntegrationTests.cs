@@ -2,6 +2,7 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using Surfus.Shell.Authentication;
 
 namespace Surfus.Shell.Tests;
 
@@ -85,6 +86,30 @@ public class SshIntegrationTests
 
         await client.AuthenticateAsync(User, Pass, Timeout());
         Assert.True(client.IsConnected);
+    }
+
+    [Fact]
+    public async Task ListAuthenticate_InvalidLists_FailWithoutCredentialsAndAllowRetry()
+    {
+        await using var server = await SshTestServer.StartAsync();
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await client.ConnectAsync(Timeout());
+
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            client.AuthenticateAsync(User, (IReadOnlyList<IAuthMethod>)null!, Timeout())
+        );
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            client.AuthenticateAsync(User, Array.Empty<IAuthMethod>(), Timeout())
+        );
+
+        IAuthMethod[] withNull = [new PasswordAuth("wrong"), null!];
+        await Assert.ThrowsAsync<ArgumentException>(() => client.AuthenticateAsync(User, withNull, Timeout()));
+
+        await client.AuthenticateAsync(User, Pass, Timeout());
+        Assert.True(client.IsConnected);
+
+        IAuthMethod[] afterSuccess = [new PasswordAuth(Pass)];
+        await Assert.ThrowsAsync<Exceptions.SshException>(() => client.AuthenticateAsync(User, afterSuccess, Timeout()));
     }
 
     // --- Channels ---
