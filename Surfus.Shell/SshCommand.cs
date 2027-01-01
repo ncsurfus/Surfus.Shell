@@ -108,18 +108,10 @@ namespace Surfus.Shell
         }
 
         /// <summary>
-        /// Closes the channel if open and disposes underlying resources.
+        /// Disposes the channel, attempting a bounded best-effort close if open.
         /// </summary>
         public async ValueTask DisposeAsync()
         {
-            if (_commandState == State.Opened || _commandState == State.Started)
-            {
-                try
-                {
-                    await _channel.CloseAsync(CancellationToken.None).ConfigureAwait(false);
-                }
-                catch { }
-            }
             _commandState = State.Closed;
             await _channel.DisposeAsync().ConfigureAwait(false);
         }

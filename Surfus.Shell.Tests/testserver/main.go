@@ -577,9 +577,11 @@ func handleExec(ch ssh.Channel, payload []byte) {
 	stdin.Close()
 
 	exitCode := uint32(255)
+	signalName := ""
 	if cmd.ProcessState != nil {
 		if ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
 			exitCode = uint32(128 + int(ws.Signal()))
+			signalName = posixSignalName(ws.Signal())
 		} else if code := cmd.ProcessState.ExitCode(); code >= 0 {
 			exitCode = uint32(code)
 		}
@@ -589,7 +591,16 @@ func handleExec(ch ssh.Channel, payload []byte) {
 			log.Printf("command wait error: %v", waitErr)
 		}
 	}
-	ch.SendRequest("exit-status", false, ssh.Marshal(struct{ S uint32 }{exitCode}))
+	if signalName != "" {
+		ch.SendRequest("exit-signal", false, ssh.Marshal(struct {
+			Signal     string
+			CoreDumped bool
+			Error      string
+			Lang       string
+		}{signalName, false, "", ""}))
+	} else {
+		ch.SendRequest("exit-status", false, ssh.Marshal(struct{ S uint32 }{exitCode}))
+	}
 }
 
 // --- Key generation ---
