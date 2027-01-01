@@ -10,18 +10,79 @@ namespace Surfus.Shell
     internal class SshMessageInbox : IDisposable
     {
         private readonly Channel<MessageEvent> _channel;
+        private readonly object _gate = new();
+        private bool _disposed;
 
         internal SshMessageInbox(int capacity = 64)
         {
             _channel = Channel.CreateBounded<MessageEvent>(
-                new BoundedChannelOptions(capacity) { FullMode = BoundedChannelFullMode.Wait, SingleReader = true }
+                new BoundedChannelOptions(capacity)
+                {
+                    FullMode = BoundedChannelFullMode.Wait,
+                    SingleReader = false,
+                    SingleWriter = false,
+                }
             );
         }
 
         internal Func<IClientMessage, CancellationToken, Task>? OnSend { get; set; }
 
-        internal ValueTask DeliverAsync(MessageEvent message, CancellationToken cancellationToken = default) =>
-            _channel.Writer.WriteAsync(message, cancellationToken);
+        internal async ValueTask<bool> DeliverAsync(MessageEvent message, CancellationToken cancellationToken = default)
+        {
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    return false;
+                }
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    throw new OperationCanceledException(cancellationToken);
+                }
+                if (_channel.Writer.TryWrite(message))
+                {
+                    return true;
+                }
+            }
+
+            while (true)
+            {
+                bool canWrite;
+                try
+                {
+                    canWrite = await _channel.Writer.WaitToWriteAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception)
+                {
+                    // Channel completion faults and disposal both mean the message was not delivered.
+                    return false;
+                }
+                if (!canWrite)
+                {
+                    return false;
+                }
+
+                lock (_gate)
+                {
+                    if (_disposed)
+                    {
+                        return false;
+                    }
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        throw new OperationCanceledException(cancellationToken);
+                    }
+                    if (_channel.Writer.TryWrite(message))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
 
         internal void Complete(Exception? error = null) => _channel.Writer.TryComplete(error);
 
@@ -59,13 +120,29 @@ namespace Surfus.Shell
             return OnSend(message, cancellationToken);
         }
 
+        internal void Drain()
+        {
+            lock (_gate)
+            {
+                while (_channel.Reader.TryRead(out var message))
+                {
+                    message.Dispose();
+                }
+            }
+        }
+
         public void Dispose()
         {
-            Complete();
-            while (_channel.Reader.TryRead(out var message))
+            lock (_gate)
             {
-                message.Dispose();
+                if (_disposed)
+                {
+                    return;
+                }
+                _disposed = true;
             }
+            _channel.Writer.TryComplete();
+            Drain();
         }
     }
 }

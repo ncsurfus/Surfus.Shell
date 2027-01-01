@@ -14,6 +14,10 @@ namespace Surfus.Shell
         private const int MaxInfoRequestRounds = 20;
         private readonly Func<ReadOnlyMemory<byte>> _getSessionIdentifier;
         private readonly SshMessageInbox _inbox = new();
+        private readonly object _attemptLock = new();
+        private CancellationTokenSource? _attemptCts;
+        private bool _disposed;
+        private Exception? _connectionError;
         private bool _serviceAccepted;
 
         /// <summary>
@@ -28,8 +32,21 @@ namespace Surfus.Shell
 
         internal async Task LoginAsync(string username, IAuthMethod method, CancellationToken cancellationToken)
         {
-            await EnsureServiceAcceptedAsync(cancellationToken).ConfigureAwait(false);
-            await AuthenticateWithMethodAsync(username, method, isLastMethod: true, cancellationToken).ConfigureAwait(false);
+            var attempt = BeginAttempt(cancellationToken);
+            try
+            {
+                var token = attempt.Token;
+                await EnsureServiceAcceptedAsync(token).ConfigureAwait(false);
+                await AuthenticateWithMethodAsync(username, method, isLastMethod: true, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (_connectionError is { } error && !cancellationToken.IsCancellationRequested)
+            {
+                throw error;
+            }
+            finally
+            {
+                EndAttempt(attempt);
+            }
         }
 
         internal async Task LoginAsync(string username, IReadOnlyList<IAuthMethod> methods, CancellationToken cancellationToken)
@@ -39,15 +56,72 @@ namespace Surfus.Shell
                 throw new ArgumentException("At least one authentication method must be provided.", nameof(methods));
             }
 
-            await EnsureServiceAcceptedAsync(cancellationToken).ConfigureAwait(false);
-
-            for (var i = 0; i < methods.Count; i++)
+            var attempt = BeginAttempt(cancellationToken);
+            try
             {
-                var isLast = i == methods.Count - 1;
-                if (await AuthenticateWithMethodAsync(username, methods[i], isLast, cancellationToken).ConfigureAwait(false))
+                var token = attempt.Token;
+                await EnsureServiceAcceptedAsync(token).ConfigureAwait(false);
+
+                for (var i = 0; i < methods.Count; i++)
                 {
-                    return;
+                    var isLast = i == methods.Count - 1;
+                    if (await AuthenticateWithMethodAsync(username, methods[i], isLast, token).ConfigureAwait(false))
+                    {
+                        return;
+                    }
                 }
+            }
+            catch (OperationCanceledException) when (_connectionError is { } error && !cancellationToken.IsCancellationRequested)
+            {
+                throw error;
+            }
+            finally
+            {
+                EndAttempt(attempt);
+            }
+        }
+
+        private CancellationTokenSource BeginAttempt(CancellationToken cancellationToken)
+        {
+            lock (_attemptLock)
+            {
+                if (_disposed)
+                {
+                    throw new SshException("Authentication has been disposed.");
+                }
+                if (_attemptCts != null)
+                {
+                    throw new SshException("Authentication is already in progress.");
+                }
+                _connectionError = null;
+                var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                _attemptCts = cts;
+                return cts;
+            }
+        }
+
+        private void EndAttempt(CancellationTokenSource attempt)
+        {
+            try
+            {
+                try
+                {
+                    attempt.Cancel();
+                }
+                catch (Exception) { }
+                // Any messages queued for this attempt must not leak into the next one.
+                _inbox.Drain();
+            }
+            finally
+            {
+                lock (_attemptLock)
+                {
+                    if (ReferenceEquals(_attemptCts, attempt))
+                    {
+                        _attemptCts = null;
+                    }
+                }
+                attempt.Dispose();
             }
         }
 
@@ -216,14 +290,68 @@ namespace Surfus.Shell
             // Only deliver service accept (6), disconnect (1), and auth-range messages (50-79)
             if (id == 6 || id == 1 || (id >= 50 && id <= 79))
             {
-                await _inbox.DeliverAsync(messageEvent).ConfigureAwait(false);
-                return true; // claimed — inbox consumer will dispose
+                CancellationToken token;
+                lock (_attemptLock)
+                {
+                    if (_disposed || _attemptCts == null)
+                    {
+                        messageEvent.Dispose();
+                        return true;
+                    }
+                    token = _attemptCts.Token;
+                }
+
+                try
+                {
+                    if (!await _inbox.DeliverAsync(messageEvent, token).ConfigureAwait(false))
+                    {
+                        messageEvent.Dispose();
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    messageEvent.Dispose();
+                }
+                return true;
             }
             return false;
         }
 
-        public void OnError(Exception error) => _inbox.OnError(error);
+        public void OnError(Exception error)
+        {
+            var connectionError = error ?? new SshException("Connection closed.");
+            CancellationTokenSource? attempt;
+            lock (_attemptLock)
+            {
+                _connectionError = connectionError;
+                attempt = _attemptCts;
+            }
+            _inbox.OnError(connectionError);
+            try
+            {
+                attempt?.Cancel();
+            }
+            catch (Exception) { }
+        }
 
-        public void Dispose() => _inbox.Dispose();
+        public void Dispose()
+        {
+            CancellationTokenSource? attempt;
+            lock (_attemptLock)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+                _disposed = true;
+                attempt = _attemptCts;
+            }
+            try
+            {
+                attempt?.Cancel();
+            }
+            catch (ObjectDisposedException) { }
+            _inbox.Dispose();
+        }
     }
 }

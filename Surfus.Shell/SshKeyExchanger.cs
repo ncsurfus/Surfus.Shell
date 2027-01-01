@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
+using Surfus.Shell.Crypto;
 using Surfus.Shell.KeyExchange;
 using Surfus.Shell.MessageAuthentication;
 using Surfus.Shell.Messages;
@@ -12,15 +13,16 @@ using Surfus.Shell.MessageViews.KeyExchange;
 
 namespace Surfus.Shell
 {
-    internal class SshKeyExchanger : IMessageHandler
+    internal class SshKeyExchanger : IMessageHandler, IDisposable
     {
         private readonly SshConnectionInfo _connectionInfo;
         private readonly Func<ReadOnlyMemory<byte>, CancellationToken, Task<bool>>? _hostKeyCallback;
         private readonly SshAlgorithms _algorithms;
         private readonly SshMessageInbox _inbox = new();
-        private readonly TaskCompletionSource _ready = new();
-        private readonly TaskCompletionSource _initialKexComplete = new();
+        private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _initialKexComplete = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly Channel<Action> _newReadKeys = Channel.CreateUnbounded<Action>();
+        private int _failing;
 
         internal SshKeyExchanger(
             SshConnectionInfo connectionInfo,
@@ -35,6 +37,7 @@ namespace Surfus.Shell
 
         internal Task Ready => _ready.Task;
         internal Task InitialKeyExchangeComplete => _initialKexComplete.Task;
+        internal CancellationToken CloseToken { get; set; }
 
         /// <summary>
         /// Called by the read loop after delivering SSH_MSG_NEWKEYS.
@@ -51,8 +54,16 @@ namespace Surfus.Shell
             Action<Exception> onKeyExchangeFailed
         )
         {
-            var readyRegistration = connectToken.Register(() => _ready.TrySetCanceled(connectToken));
-            var initialRegistration = connectToken.Register(() => _initialKexComplete.TrySetCanceled(connectToken));
+            var readyRegistration = connectToken.Register(() =>
+            {
+                if (Volatile.Read(ref _failing) == 0)
+                    _ready.TrySetCanceled(connectToken);
+            });
+            var initialRegistration = connectToken.Register(() =>
+            {
+                if (Volatile.Read(ref _failing) == 0)
+                    _initialKexComplete.TrySetCanceled(connectToken);
+            });
             try
             {
                 await KeyExchangeAsync(
@@ -67,11 +78,13 @@ namespace Surfus.Shell
             }
             catch (Exception ex)
             {
+                Interlocked.Exchange(ref _failing, 1);
                 onKeyExchangeFailed(ex);
+                _inbox.OnError(ex);
+                _inbox.Dispose();
+                _newReadKeys.Writer.TryComplete(ex);
                 _initialKexComplete.TrySetException(ex);
                 _ready.TrySetException(ex);
-                _inbox.OnError(ex);
-                _newReadKeys.Writer.TryComplete(ex);
             }
             finally
             {
@@ -167,7 +180,11 @@ namespace Surfus.Shell
                 }
                 catch
                 {
-                    await _inbox.SendAsync(new NewKeysComplete(), cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        await _inbox.SendAsync(new NewKeysComplete { Failed = true }, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch { }
                     throw;
                 }
                 await _inbox.SendAsync(new NewKeysComplete(), cancellationToken).ConfigureAwait(false);
@@ -244,33 +261,38 @@ namespace Surfus.Shell
             KexInitExchangeResult result
         )
         {
-            var oldCompression = _connectionInfo.WriteCompressionAlgorithm;
-            var oldCrypto = _connectionInfo.WriteCryptoAlgorithm;
-
-            _connectionInfo.WriteCompressionAlgorithm = _algorithms.CreateCompression(result.CompressionClientToServer);
-            _connectionInfo.WriteCryptoAlgorithm = _algorithms.CreateEncryption(result.EncryptionClientToServer);
-
-            if (_connectionInfo.WriteCryptoAlgorithm.IsAead)
+            var newCompression = _algorithms.CreateCompression(result.CompressionClientToServer);
+            CryptoAlgorithm? newCrypto = null;
+            try
             {
-                _connectionInfo.WriteMacAlgorithm = new NoMessageAuthentication();
+                newCrypto = _algorithms.CreateEncryption(result.EncryptionClientToServer);
+                var newMac = newCrypto.IsAead
+                    ? new NoMessageAuthentication()
+                    : _algorithms.CreateMac(result.MessageAuthenticationClientToServer);
+
+                var iv = kex.GenerateKey(h, k, 'A', sessionId, newCrypto.InitializationVectorSize);
+                var key = kex.GenerateKey(h, k, 'C', sessionId, newCrypto.KeySize);
+                newCrypto.Initialize(iv, key);
+
+                if (!newCrypto.IsAead)
+                {
+                    var intKey = kex.GenerateKey(h, k, 'E', sessionId, newMac.KeySize);
+                    newMac.Initialize(intKey);
+                }
+
+                var oldCompression = _connectionInfo.WriteCompressionAlgorithm;
+                var oldCrypto = _connectionInfo.WriteCryptoAlgorithm;
+                _connectionInfo.WriteCompressionAlgorithm = newCompression;
+                _connectionInfo.WriteCryptoAlgorithm = newCrypto;
+                _connectionInfo.WriteMacAlgorithm = newMac;
+                oldCompression?.Dispose();
+                oldCrypto?.Dispose();
             }
-            else
+            catch
             {
-                _connectionInfo.WriteMacAlgorithm = _algorithms.CreateMac(result.MessageAuthenticationClientToServer);
-            }
-
-            oldCompression?.Dispose();
-            oldCrypto?.Dispose();
-
-            var iv = kex.GenerateKey(h, k, 'A', sessionId, _connectionInfo.WriteCryptoAlgorithm.InitializationVectorSize);
-            var key = kex.GenerateKey(h, k, 'C', sessionId, _connectionInfo.WriteCryptoAlgorithm.KeySize);
-
-            _connectionInfo.WriteCryptoAlgorithm.Initialize(iv, key);
-
-            if (!_connectionInfo.WriteCryptoAlgorithm.IsAead)
-            {
-                var intKey = kex.GenerateKey(h, k, 'E', sessionId, _connectionInfo.WriteMacAlgorithm.KeySize);
-                _connectionInfo.WriteMacAlgorithm.Initialize(intKey);
+                newCompression.Dispose();
+                newCrypto?.Dispose();
+                throw;
             }
         }
 
@@ -330,12 +352,24 @@ namespace Surfus.Shell
             var id = (int)messageEvent.Type;
             if (id >= 20 && id <= 49)
             {
-                await _inbox.DeliverAsync(messageEvent).ConfigureAwait(false);
-                return true; // claimed — inbox consumer will dispose
+                try
+                {
+                    if (!await _inbox.DeliverAsync(messageEvent, CloseToken).ConfigureAwait(false))
+                    {
+                        messageEvent.Dispose();
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    messageEvent.Dispose();
+                }
+                return true;
             }
             return false;
         }
 
         public void OnError(Exception error) => _inbox.OnError(error);
+
+        public void Dispose() => _inbox.Dispose();
     }
 }

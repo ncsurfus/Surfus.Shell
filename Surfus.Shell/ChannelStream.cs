@@ -87,8 +87,19 @@ namespace Surfus.Shell
 
         internal void Complete(Exception? error = null)
         {
-            _error = error;
-            _channel.Writer.TryComplete(error);
+            lock (_sync)
+            {
+                if (error != null)
+                {
+                    _error = error;
+                }
+                else if (_error is OperationCanceledException)
+                {
+                    // Cancellation during request teardown is superseded by graceful disposal.
+                    _error = null;
+                }
+            }
+            _channel.Writer.TryComplete();
         }
 
         private volatile Exception? _error;
