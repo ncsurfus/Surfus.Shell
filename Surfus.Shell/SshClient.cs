@@ -439,6 +439,12 @@ namespace Surfus.Shell
             && Volatile.Read(ref _isDisposed) == 0
             && (_sshClientState == State.Connected || _sshClientState == State.Authenticated);
 
+        private bool IsReadyToAuthenticate =>
+            !_disconnectReceived && Volatile.Read(ref _isDisposed) == 0 && _sshClientState == State.Connected;
+
+        private bool IsAuthenticated =>
+            !_disconnectReceived && Volatile.Read(ref _isDisposed) == 0 && _sshClientState == State.Authenticated;
+
         /// <summary>
         /// Details of the server's disconnect, once received.
         /// </summary>
@@ -837,7 +843,7 @@ namespace Surfus.Shell
             CancellationToken cancellationToken
         )
         {
-            if (!IsConnected)
+            if (!IsReadyToAuthenticate)
             {
                 ThrowOnInvalidState();
             }
@@ -847,7 +853,7 @@ namespace Surfus.Shell
             }
             try
             {
-                if (!IsConnected)
+                if (!IsReadyToAuthenticate)
                 {
                     ThrowOnInvalidState();
                 }
@@ -877,7 +883,7 @@ namespace Surfus.Shell
         /// <returns>An opened SSH channel.</returns>
         public async Task<SshChannel> OpenChannelAsync(ChannelOpen openMessage, CancellationToken cancellationToken)
         {
-            if (!IsConnected)
+            if (!IsAuthenticated)
             {
                 ThrowOnInvalidState();
             }

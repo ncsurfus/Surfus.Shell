@@ -178,6 +178,73 @@ public class AuthenticationInboxLifecycleTests
     }
 
     [Fact]
+    public async Task CancellationAwaitingAuthResponse_PreventsRetryFromConsumingDelayedReply()
+    {
+        var auth = CreateAuth(out var sent);
+        using var cts = new CancellationTokenSource();
+        var first = auth.LoginAsync("user", new PasswordAuth("first"), cts.Token);
+        await auth.ProcessMessageAsync(FakeMessage(MessageType.SSH_MSG_SERVICE_ACCEPT));
+        await WaitUntilAsync(() => CountSent(sent) >= 2, TimeSpan.FromSeconds(2));
+
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first.WaitAsync(Timeout()));
+        var sentAfterCancel = CountSent(sent);
+
+        var retry = auth.LoginAsync("user", new PasswordAuth("second"), CancellationToken.None);
+        await Assert.ThrowsAsync<Exceptions.SshException>(() => retry.WaitAsync(Timeout()));
+        Assert.Equal(sentAfterCancel, CountSent(sent));
+
+        // The delayed reply for the cancelled attempt must not be attributed to a new request.
+        await auth.ProcessMessageAsync(FakeFailure(new[] { "password" })).AsTask().WaitAsync(Timeout());
+        Assert.Equal(sentAfterCancel, CountSent(sent));
+
+        var retryAgain = auth.LoginAsync("user", new PasswordAuth("third"), CancellationToken.None);
+        await Assert.ThrowsAsync<Exceptions.SshException>(() => retryAgain.WaitAsync(Timeout()));
+        Assert.Equal(sentAfterCancel, CountSent(sent));
+    }
+
+    [Fact]
+    public async Task CancellationAwaitingServiceAccept_PreventsRetry()
+    {
+        var auth = CreateAuth(out var sent);
+        using var cts = new CancellationTokenSource();
+        var first = auth.LoginAsync("user", new PasswordAuth("first"), cts.Token);
+        await WaitUntilAsync(() => CountSent(sent) >= 1, TimeSpan.FromSeconds(2));
+
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first.WaitAsync(Timeout()));
+        Assert.Equal(1, CountSent(sent));
+
+        var retry = auth.LoginAsync("user", new PasswordAuth("second"), CancellationToken.None);
+        await Assert.ThrowsAsync<Exceptions.SshException>(() => retry.WaitAsync(Timeout()));
+        Assert.Equal(1, CountSent(sent));
+
+        await auth.ProcessMessageAsync(FakeMessage(MessageType.SSH_MSG_SERVICE_ACCEPT)).AsTask().WaitAsync(Timeout());
+        var retryAgain = auth.LoginAsync("user", new PasswordAuth("third"), CancellationToken.None);
+        await Assert.ThrowsAsync<Exceptions.SshException>(() => retryAgain.WaitAsync(Timeout()));
+        Assert.Equal(1, CountSent(sent));
+    }
+
+    private static int CountSent(List<IClientMessage> sent)
+    {
+        lock (sent)
+        {
+            return sent.Count;
+        }
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (!condition())
+        {
+            if (DateTime.UtcNow >= deadline)
+                throw new TimeoutException("Condition was not met within the timeout.");
+            await Task.Delay(10);
+        }
+    }
+
+    [Fact]
     public async Task OnError_CancelsInteractivePromptAndPropagatesConnectionError()
     {
         var auth = CreateAuth(out _);

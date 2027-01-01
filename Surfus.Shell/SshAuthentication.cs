@@ -19,6 +19,8 @@ namespace Surfus.Shell
         private bool _disposed;
         private Exception? _connectionError;
         private bool _serviceAccepted;
+        private bool _awaitingResponse;
+        private bool _stateAmbiguous;
 
         /// <summary>
         /// Called when the server sends a banner during authentication.
@@ -93,6 +95,12 @@ namespace Surfus.Shell
                 {
                     throw new SshException("Authentication is already in progress.");
                 }
+                if (_stateAmbiguous)
+                {
+                    throw new SshException(
+                        "Authentication cannot continue because a cancelled attempt left a response pending; reconnect before authenticating."
+                    );
+                }
                 _connectionError = null;
                 var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 _attemptCts = cts;
@@ -109,6 +117,16 @@ namespace Surfus.Shell
                     attempt.Cancel();
                 }
                 catch (Exception) { }
+                lock (_attemptLock)
+                {
+                    if (_awaitingResponse)
+                    {
+                        // A reply to the cancelled attempt may still arrive after a new attempt
+                        // sends its own request, and SSH has no request id to tell them apart.
+                        _stateAmbiguous = true;
+                        _awaitingResponse = false;
+                    }
+                }
                 // Any messages queued for this attempt must not leak into the next one.
                 _inbox.Drain();
             }
@@ -133,6 +151,7 @@ namespace Surfus.Shell
             }
 
             await _inbox.SendAsync(new Messages.ServiceRequest("ssh-userauth"), cancellationToken).ConfigureAwait(false);
+            MarkAwaitingResponse();
             using var msg = await ReadAuthMessageAsync(cancellationToken).ConfigureAwait(false);
 
             if (msg.Type != MessageType.SSH_MSG_SERVICE_ACCEPT)
@@ -165,6 +184,7 @@ namespace Surfus.Shell
             }
 
             await _inbox.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            MarkAwaitingResponse();
 
             var infoRequestRounds = 0;
             while (true)
@@ -227,6 +247,7 @@ namespace Surfus.Shell
                         }
 
                         await _inbox.SendAsync(response, cancellationToken).ConfigureAwait(false);
+                        MarkAwaitingResponse();
                         continue;
 
                     default:
@@ -275,7 +296,19 @@ namespace Surfus.Shell
                     throw exception;
                 }
 
+                lock (_attemptLock)
+                {
+                    _awaitingResponse = false;
+                }
                 return msg;
+            }
+        }
+
+        private void MarkAwaitingResponse()
+        {
+            lock (_attemptLock)
+            {
+                _awaitingResponse = true;
             }
         }
 
