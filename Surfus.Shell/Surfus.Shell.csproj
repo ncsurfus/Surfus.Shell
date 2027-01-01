@@ -12,7 +12,7 @@
     <PackageTags>C# SSH .NET</PackageTags>
     <Title>Surfus.Shell</Title>
     <PackOnBuild>true</PackOnBuild>
-    <PackageReadmeFile>readme.md</PackageReadmeFile>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageLicenseFile>LICENSE</PackageLicenseFile>
     <PackageProjectUrl>https://github.com/ncsurfus/Surfus.Shell</PackageProjectUrl>
     <RepositoryUrl>https://github.com/ncsurfus/Surfus.Shell</RepositoryUrl>
@@ -24,7 +24,7 @@
     <Version Condition=" '$(Configuration)' == 'Debug' ">$(Version)-Debug</Version>
   </PropertyGroup>
   <ItemGroup>
-    <None Include="..\readme.md" Pack="true" PackagePath="/" />
+    <None Include="..\README.md" Pack="true" PackagePath="/" />
     <None Include="..\LICENSE" Pack="true" PackagePath="/" />
   </ItemGroup>
   <ItemGroup>
