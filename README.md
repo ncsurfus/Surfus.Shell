@@ -1,0 +1,193 @@
+# Surfus.Shell
+
+Surfus.Shell is an asynchronous SSH client library for .NET. Use it to connect to remote servers, run commands, open interactive terminals, transfer files, and forward local ports.
+
+## Features
+
+- Interactive terminal sessions with configurable terminal modes and window size
+- Command execution with stdout, stderr, and exit codes
+- SCP file transfers (upload and download, files or streams)
+- Local port forwarding and direct TCP/IP channels
+- Password, private-key, SSH-agent, and keyboard-interactive authentication
+- Host-key verification with OpenSSH `known_hosts` support
+- Low-level channel API for custom SSH extensions
+
+## Requirements and Installation
+
+Surfus.Shell targets .NET 10 (`net10.0`).
+
+Install the package from NuGet:
+
+```sh
+dotnet add package Surfus.Shell
+```
+
+## Secure Quick Start
+
+The examples assume a .NET console project with implicit usings enabled and these namespaces:
+
+```csharp
+using System.Net.Sockets;
+using System.Text;
+using Surfus.Shell;
+using Surfus.Shell.Authentication;
+```
+
+Connect with host-key verification, authenticate, and run a command:
+
+```csharp
+const string host = "example.com";
+const ushort port = 22;
+
+await using var client = new SshClient(host, port)
+{
+    // Verify the server against ~/.ssh/known_hosts before authenticating.
+    HostKeyCallback = KnownHosts.CreateCallback(host, port),
+};
+
+// Use a short timeout for connecting and authenticating.
+// Load credentials from your secret store or environment, not source control.
+using (var connectTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
+{
+    await client.ConnectAsync(connectTimeout.Token);
+    await client.AuthenticateAsync("user", "password", connectTimeout.Token);
+}
+
+var ct = CancellationToken.None;
+await using var command = await client.CreateCommandAsync(ct);
+await command.StartAsync("echo hello", ct);
+
+var output = new MemoryStream();
+await command.StandardOutput.CopyToAsync(output, ct);
+
+// ExitCode is populated when the server sends exit-status, which can arrive after stdout ends.
+while (command.ExitCode is null)
+{
+    await Task.Delay(10, ct);
+}
+
+Console.WriteLine(Encoding.UTF8.GetString(output.ToArray()).Trim());
+Console.WriteLine($"Exit code: {command.ExitCode}");
+```
+
+The remaining examples assume the connected and authenticated `client` from above and a `ct` token for ongoing application work.
+
+## Common Tasks
+
+### Interactive Terminal
+
+```csharp
+await using var terminal = await client.CreateTerminalAsync(ct);
+
+await terminal.StandardInput.WriteAsync("ls -la\n"u8.ToArray(), ct);
+
+var buffer = new byte[4096];
+var read = await terminal.StandardOutput.ReadAsync(buffer, ct);
+var text = Encoding.UTF8.GetString(buffer, 0, read);
+```
+
+`TerminalOptions` can configure the terminal type, window size, echo and newline translation, or set `RawTerminalModes` with explicit `TerminalMode` entries such as `TerminalMode.Echo(false)`.
+
+### SCP File Transfer
+
+```csharp
+var scp = new ScpClient(client);
+
+await scp.UploadAsync("/local/file.txt", "/remote/file.txt", cancellationToken: ct);
+await scp.DownloadAsync("/remote/file.txt", "/local/file.txt", ct);
+```
+
+`UploadAsync` also accepts a `Stream` and length, and `DownloadAsync` can write to a `Stream`.
+
+### Local Port Forwarding
+
+```csharp
+// Listen on 127.0.0.1:8080 and forward each connection to remote-db:5432
+// through the SSH server. Returns when ct is cancelled.
+await client.ForwardLocalPortAsync(8080, "remote-db", 5432, ct);
+```
+
+The listener binds to `127.0.0.1` by default. Passing a different `localAddress` exposes the forwarded service to other hosts, so use it only deliberately with appropriate access controls. Use `CreateDirectTcpIpChannelAsync` for a single forwarded connection.
+
+### Authentication Options
+
+Choose one authentication method for a freshly connected, unauthenticated client. Load passwords and passphrases from your secret store or environment, not source control.
+
+```csharp
+// SSH agent (uses SSH_AUTH_SOCK by default).
+using var agent = await SshAgentClient.ConnectAsync(cancellationToken: ct);
+await client.AuthenticateAsync("user", agent, ct);
+```
+
+```csharp
+// PEM-encoded RSA or ECDSA private key (P-256/P-384/P-521). OpenSSH's default
+// "OPENSSH PRIVATE KEY" format is not supported.
+var pem = await File.ReadAllTextAsync("/path/to/key.pem", ct);
+var key = new PrivateKeyAuth(pem); // Pass a passphrase as a second argument if encrypted.
+await client.AuthenticateAsync("user", key, ct);
+```
+
+```csharp
+// Keyboard-interactive prompts.
+await client.AuthenticateAsync(
+    "user",
+    (prompt, token) => Task.FromResult("password"),
+    ct
+);
+```
+
+## Host Key Verification
+
+Host-key verification protects against man-in-the-middle attacks. Configure `HostKeyCallback` in the `SshClient` initializer; it runs during connection setup, before authentication.
+
+`KnownHosts.CreateCallback(host, port)` checks the presented host key against an OpenSSH `known_hosts` file. It accepts `addNewHosts` (default `false`) and `knownHostsPath` (default `KnownHosts.DefaultFilePath`, which is `~/.ssh/known_hosts`). With `addNewHosts: true`, an unknown host's key is appended on first connection (trust on first use, which cannot detect an attacker on that first connection).
+
+- Matching uses exact host/alias or hashed `|1|` entries, including `[host]:port` for non-22 ports, and `@revoked` entries always reject a matching key. Wildcards and `@cert-authority` entries are not matched; with `addNewHosts: true`, hosts covered only by those entry types are treated as unknown and fall back to first-use trust.
+- The host-key algorithm list supports RSA and ECDSA keys, not `ssh-ed25519`.
+
+For custom verification, call `KnownHosts.VerifyAsync` inside your own callback:
+
+```csharp
+await using var customClient = new SshClient(host, port)
+{
+    HostKeyCallback = (keyBlob, token) =>
+        KnownHosts.VerifyAsync(host, port, keyBlob, addNewHosts: false, cancellationToken: token),
+};
+```
+
+**Compatibility note:** `HostKeyCallback` defaults to `null`, which accepts any host key. This is retained for backward compatibility but is unsafe in production; always configure verification.
+
+The default `Algorithms` list includes legacy options for older devices, including CBC ciphers, SHA-1 MACs and key exchange, and `ssh-rsa` host signatures. Set `Algorithms` in the `SshClient` initializer to restrict these defaults in production. OpenSSH strict key exchange is negotiated automatically when the server supports it.
+
+## Advanced and Extending
+
+Use a custom stream transport when connecting through a proxy. Host-key verification must still target the SSH server, and `SshClient(Stream)` takes ownership of the stream.
+
+```csharp
+// myStream is an already-connected transport Stream for the target SSH server.
+await using var streamClient = new SshClient(myStream)
+{
+    HostKeyCallback = KnownHosts.CreateCallback(host, port),
+};
+
+// Or supply a stream factory with an optional close callback.
+await using var proxiedClient = new SshClient(async token =>
+{
+    var tcp = new TcpClient();
+    await tcp.ConnectAsync("proxy.example.com", 22, token);
+    return (tcp.GetStream(), () => { tcp.Dispose(); return ValueTask.CompletedTask; });
+})
+{
+    HostKeyCallback = KnownHosts.CreateCallback(host, port),
+};
+```
+
+A client connects once; create a new `SshClient` to reconnect after it closes. For custom SSH extensions, `OpenChannelAsync` accepts channel open messages such as `ChannelOpenSession` or `ChannelOpenDirectTcpIp`, and channels expose streams plus request helpers.
+
+## Development
+
+Contributor setup, build and test commands, test fixture details, and benchmarks are documented in [DEVELOPMENT.md](https://github.com/ncsurfus/Surfus.Shell/blob/master/DEVELOPMENT.md).
+
+## License
+
+MIT
