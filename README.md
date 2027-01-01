@@ -128,7 +128,7 @@ Global replies are accounted for keepalives before message handlers run, so a ha
 
 ### Authentication Options
 
-Choose one authentication method for a freshly connected, unauthenticated client. Load passwords and passphrases from your secret store or environment, not source control.
+Choose an authentication method or an ordered list of methods for a freshly connected, unauthenticated client. Load passwords and passphrases from your secret store or environment, not source control.
 
 ```csharp
 // SSH agent (uses SSH_AUTH_SOCK by default).
@@ -152,6 +152,24 @@ await client.AuthenticateAsync(
     ct
 );
 ```
+
+For a server that requires a key followed by a one-time code, supply both methods in one call. Here `readCodeAsync` is your application's secure prompt for a single code.
+
+```csharp
+var pem = await File.ReadAllTextAsync("/path/to/id_ecdsa", ct);
+await client.AuthenticateAsync("user", [
+    new PrivateKeyAuth(pem),
+    new KeyboardInteractiveAuth((prompt, token) => readCodeAsync(prompt.Prompt, token))
+], ct);
+```
+
+The client tries methods in the order you pass them and stops at the first success. After a rejection or partial success it advances to the next method in your list, regardless of the order in the server's `AllowedMethods` list. Order the list to match what the server expects, such as a private key before a one-time code.
+
+`PrivateKeyAuth`, `PasswordAuth`, `KeyboardInteractiveAuth`, `AgentAuth(agent, key)` (using a `key` from `await agent.ListKeysAsync(ct)`), and custom `IAuthMethod` implementations can all appear in the list. Include only credentials you are willing to offer as fallbacks. If a method cannot answer a challenge or throws a non-disconnect `SshException` while preparing a request or response, the client tries the next method. Cancel the operation to stop all remaining attempts.
+
+If no method succeeds, the last method's failure is thrown directly: `SshPartialSuccessException` when another factor is still required, or `SshInvalidCredentials` when credentials are rejected. Both expose the server's `AllowedMethods` list. A single-method call (or a single-method list) that receives partial success therefore throws `SshPartialSuccessException`, and you can continue on the same connected client with a follow-up `AuthenticateAsync` call for the remaining factor.
+
+You can also call the single-method overloads directly, or `AuthenticateAsync("user", agent, ct)` to try the agent's keys in the order returned by `ListKeysAsync` until one succeeds.
 
 ## Host Key Verification
 

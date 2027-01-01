@@ -809,6 +809,14 @@ namespace Surfus.Shell
             AuthenticateCoreAsync((auth, token) => auth.LoginAsync(username, authMethod, token), cancellationToken);
 
         /// <summary>
+        /// AuthenticateAsync authenticates to the SSH server by trying the specified methods in order
+        /// until one succeeds. After rejection or partial success the next method in the list is tried;
+        /// if none succeeds, the last method's failure is thrown.
+        /// </summary>
+        public Task AuthenticateAsync(string username, IReadOnlyList<IAuthMethod> methods, CancellationToken cancellationToken) =>
+            AuthenticateCoreAsync((auth, token) => auth.LoginAsync(username, methods, token), cancellationToken);
+
+        /// <summary>
         /// AuthenticateAsync authenticates to the SSH server with the specific username and interactive login callback.
         /// </summary>
         /// <param name="username">The username to login as</param>

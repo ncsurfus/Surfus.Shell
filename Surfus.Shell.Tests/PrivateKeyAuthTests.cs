@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text;
 using Surfus.Shell.Authentication;
 
 namespace Surfus.Shell.Tests;
@@ -32,6 +33,69 @@ public class PrivateKeyAuthTests
         var blob = BuildSshEcdsaBlob(pubParams, "nistp256");
         File.WriteAllText(pubKeyPath, $"ecdsa-sha2-nistp256 {Convert.ToBase64String(blob)} test@test");
         return (pem, pubKeyPath);
+    }
+
+    [Fact]
+    public async Task KeyThenInteractiveCode_AuthenticatesInOneCall()
+    {
+        var (pem, pubKeyPath) = GenerateEcdsaTestKey();
+        try
+        {
+            await using var server = await SshTestServer.StartAsync(pass: "123456", authorizedKeyPath: pubKeyPath, requireCode: true);
+            await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+            await client.ConnectAsync(Timeout());
+            var prompts = new List<string>();
+            var interactive = new KeyboardInteractiveAuth((KeyboardInteractivePrompt prompt, CancellationToken token) =>
+            {
+                Assert.False(prompt.Echo);
+                prompts.Add(prompt.Prompt);
+                return Task.FromResult("123456");
+            });
+
+            await client.AuthenticateAsync(User, [new PrivateKeyAuth(pem), interactive], Timeout());
+
+            Assert.Equal(["Code: "], prompts);
+            await using var command = await client.CreateCommandAsync(Timeout());
+            await command.StartAsync("echo key-otp-ok", Timeout());
+            Assert.Contains("key-otp-ok", await ReadAllAsync(command.StandardOutput, Timeout()));
+        }
+        finally
+        {
+            File.Delete(pubKeyPath);
+        }
+    }
+
+    [Fact]
+    public async Task KeyOnlyList_PartialSuccess_ThenKeyboardInteractiveSucceedsOnSameClient()
+    {
+        var (pem, pubKeyPath) = GenerateEcdsaTestKey();
+        try
+        {
+            await using var server = await SshTestServer.StartAsync(pass: "123456", authorizedKeyPath: pubKeyPath, requireCode: true);
+            await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+            await client.ConnectAsync(Timeout());
+
+            IAuthMethod[] keyOnly = [new PrivateKeyAuth(pem)];
+            var partial = await Assert.ThrowsAsync<Exceptions.SshPartialSuccessException>(
+                () => client.AuthenticateAsync(User, keyOnly, Timeout())
+            );
+            Assert.Contains("keyboard-interactive", partial.AllowedMethods);
+
+            var interactive = new KeyboardInteractiveAuth((prompt, _) =>
+            {
+                Assert.Equal("Code: ", prompt.Prompt);
+                return Task.FromResult("123456");
+            });
+            await client.AuthenticateAsync(User, interactive, Timeout());
+
+            await using var command = await client.CreateCommandAsync(Timeout());
+            await command.StartAsync("echo second-call-ok", Timeout());
+            Assert.Contains("second-call-ok", await ReadAllAsync(command.StandardOutput, Timeout()));
+        }
+        finally
+        {
+            File.Delete(pubKeyPath);
+        }
     }
 
     [Fact]
@@ -118,6 +182,13 @@ public class PrivateKeyAuthTests
     public void LoadKey_InvalidPem_Throws()
     {
         Assert.Throws<NotSupportedException>(() => new PrivateKeyAuth("not a valid pem"));
+    }
+
+    private static async Task<string> ReadAllAsync(Stream stream, CancellationToken ct)
+    {
+        using var ms = new MemoryStream();
+        await stream.CopyToAsync(ms, ct);
+        return Encoding.UTF8.GetString(ms.ToArray());
     }
 
     // --- Helpers to build SSH public key blobs ---

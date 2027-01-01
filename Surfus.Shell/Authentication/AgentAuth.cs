@@ -6,16 +6,22 @@ using Surfus.Shell.Messages.UserAuth;
 
 namespace Surfus.Shell.Authentication
 {
-    internal class AgentAuth : IAuthMethod
+    /// <summary>
+    /// Authenticates with a specific key held by an SSH agent.
+    /// </summary>
+    public sealed class AgentAuth : IAuthMethod
     {
         private readonly SshAgentClient _agent;
         private readonly SshAgentKey _key;
         private readonly string _publicKeyAlgorithm;
 
-        internal AgentAuth(SshAgentClient agent, SshAgentKey key)
+        /// <summary>
+        /// Creates an agent authentication method for one agent key.
+        /// </summary>
+        public AgentAuth(SshAgentClient agent, SshAgentKey key)
         {
-            _agent = agent;
-            _key = key;
+            _agent = agent ?? throw new ArgumentNullException(nameof(agent));
+            _key = key ?? throw new ArgumentNullException(nameof(key));
             // RFC 8332: RSA keys authenticate with rsa-sha2-512 while the key blob keeps
             // the "ssh-rsa" key type; the agent must sign with the same algorithm.
             _publicKeyAlgorithm = key.KeyType == "ssh-rsa" ? "rsa-sha2-512" : key.KeyType;

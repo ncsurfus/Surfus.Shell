@@ -39,6 +39,7 @@ func main() {
 	ciphers := flag.String("ciphers", "", "comma-separated ciphers (empty = all supported)")
 	macs := flag.String("macs", "", "comma-separated MACs (empty = all supported)")
 	authorizedKey := flag.String("authorized-key", "", "path to authorized public key file for publickey auth")
+	requireCode := flag.Bool("require-code", false, "require a keyboard-interactive code after public key authentication")
 	originatorLog := flag.String("originator-log", "", "path to append direct-tcpip originator address and port")
 	keepAliveMode := flag.String("keepalive-mode", "reply", "global keepalive handling: reply or ignore")
 	flag.Parse()
@@ -56,7 +57,11 @@ func main() {
 			if c.User() != *user {
 				return nil, fmt.Errorf("invalid user")
 			}
-			answers, err := client("", "", []string{"Password: "}, []bool{false})
+			prompt := "Password: "
+			if *requireCode {
+				prompt = "Code: "
+			}
+			answers, err := client("", "", []string{prompt}, []bool{false})
 			if err != nil {
 				return nil, err
 			}
@@ -76,8 +81,18 @@ func main() {
 		if err != nil {
 			log.Fatalf("failed to parse authorized key: %v", err)
 		}
+		interactive := config.KeyboardInteractiveCallback
+		if *requireCode {
+			config.PasswordCallback = nil
+			config.KeyboardInteractiveCallback = nil
+		}
 		config.PublicKeyCallback = func(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
 			if c.User() == *user && bytes.Equal(key.Marshal(), pubKey.Marshal()) {
+				if *requireCode {
+					return nil, &ssh.PartialSuccessError{
+						Next: ssh.ServerAuthCallbacks{KeyboardInteractiveCallback: interactive},
+					}
+				}
 				return nil, nil
 			}
 			return nil, fmt.Errorf("unknown public key for %s", c.User())

@@ -53,9 +53,21 @@ namespace Surfus.Shell
 
         internal async Task LoginAsync(string username, IReadOnlyList<IAuthMethod> methods, CancellationToken cancellationToken)
         {
-            if (methods == null || methods.Count == 0)
+            var count = methods?.Count ?? 0;
+            if (count == 0)
             {
                 throw new ArgumentException("At least one authentication method must be provided.", nameof(methods));
+            }
+
+            var snapshot = new IAuthMethod[count];
+            for (var i = 0; i < snapshot.Length; i++)
+            {
+                var method = methods![i];
+                if (method == null)
+                {
+                    throw new ArgumentException("Authentication methods must not contain null entries.", nameof(methods));
+                }
+                snapshot[i] = method;
             }
 
             var attempt = BeginAttempt(cancellationToken);
@@ -64,10 +76,11 @@ namespace Surfus.Shell
                 var token = attempt.Token;
                 await EnsureServiceAcceptedAsync(token).ConfigureAwait(false);
 
-                for (var i = 0; i < methods.Count; i++)
+                for (var i = 0; i < snapshot.Length; i++)
                 {
-                    var isLast = i == methods.Count - 1;
-                    if (await AuthenticateWithMethodAsync(username, methods[i], isLast, token).ConfigureAwait(false))
+                    token.ThrowIfCancellationRequested();
+                    var isLast = i == snapshot.Length - 1;
+                    if (await AuthenticateWithMethodAsync(username, snapshot[i], isLast, token).ConfigureAwait(false))
                     {
                         return;
                     }
@@ -183,6 +196,7 @@ namespace Surfus.Shell
                 return false;
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             await _inbox.SendAsync(request, cancellationToken).ConfigureAwait(false);
             MarkAwaitingResponse();
 
@@ -246,6 +260,7 @@ namespace Surfus.Shell
                             throw new SshInvalidCredentials();
                         }
 
+                        cancellationToken.ThrowIfCancellationRequested();
                         await _inbox.SendAsync(response, cancellationToken).ConfigureAwait(false);
                         MarkAwaitingResponse();
                         continue;

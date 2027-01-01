@@ -16,15 +16,21 @@ namespace Surfus.Shell.Authentication
     /// </summary>
     public delegate Task<string> KeyboardInteractiveResponseHandler(KeyboardInteractivePrompt prompt, CancellationToken cancellationToken);
 
-    internal class KeyboardInteractiveAuth : IAuthMethod
+    /// <summary>
+    /// Authenticates with keyboard-interactive prompts answered by a callback.
+    /// </summary>
+    public sealed class KeyboardInteractiveAuth : IAuthMethod
     {
         private readonly KeyboardInteractiveResponseHandler _responseCallback;
 
         internal KeyboardInteractiveAuth(Func<string, CancellationToken, Task<string>> responseCallback)
             : this((prompt, cancellationToken) => responseCallback(prompt.Prompt, cancellationToken)) { }
 
-        internal KeyboardInteractiveAuth(KeyboardInteractiveResponseHandler responseCallback) =>
-            _responseCallback = responseCallback;
+        /// <summary>
+        /// Creates a keyboard-interactive authentication method.
+        /// </summary>
+        public KeyboardInteractiveAuth(KeyboardInteractiveResponseHandler responseCallback) =>
+            _responseCallback = responseCallback ?? throw new ArgumentNullException(nameof(responseCallback));
 
         public Task<IClientMessage> CreateRequestAsync(string username, CancellationToken cancellationToken) =>
             Task.FromResult<IClientMessage>(new UaRequest(username, "ssh-connection", "keyboard-interactive", (string?)null, (string?)null));
@@ -49,6 +55,7 @@ namespace Surfus.Shell.Authentication
             var responses = new string[count];
             for (var i = 0; i < count; i++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var prompt = new KeyboardInteractivePrompt(prompts[i], echo[i], name, instruction, language);
                 responses[i] = await _responseCallback(prompt, cancellationToken).ConfigureAwait(false);
             }
