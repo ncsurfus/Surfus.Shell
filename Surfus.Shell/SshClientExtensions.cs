@@ -5,7 +5,6 @@ using System.Net;
 using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
-using Surfus.Shell.Exceptions;
 using Surfus.Shell.Messages.Channel.Open;
 using Surfus.Shell.Messages.Channel.Requests;
 
@@ -85,7 +84,7 @@ namespace Surfus.Shell
                 while (!connectionToken.IsCancellationRequested)
                 {
                     var tcpClient = await listener.AcceptTcpClientAsync(connectionToken).ConfigureAwait(false);
-                    connections.RemoveAll(task => task.IsCompleted);
+                    PruneCompletedConnections(connections);
                     connections.Add(ForwardConnectionAsync(client, tcpClient, remoteHost, remotePort, connectionToken));
                 }
             }
@@ -100,6 +99,33 @@ namespace Surfus.Shell
                 }
                 catch { }
             }
+        }
+
+        private static void PruneCompletedConnections(List<Task> connections)
+        {
+            for (var i = connections.Count - 1; i >= 0; i--)
+            {
+                var task = connections[i];
+                if (!task.IsCompleted)
+                {
+                    continue;
+                }
+                // Faulted tasks must be observed before removal or they surface as unobserved task exceptions.
+                if (task.IsFaulted)
+                {
+                    _ = task.Exception;
+                }
+                connections.RemoveAt(i);
+            }
+        }
+
+        private static async Task DisposeChannelBestEffortAsync(SshChannel channel)
+        {
+            try
+            {
+                await channel.DisposeAsync().ConfigureAwait(false);
+            }
+            catch { }
         }
 
         private static async Task ForwardConnectionAsync(
@@ -124,7 +150,7 @@ namespace Surfus.Shell
                 {
                     var (ch, tcp) = ((SshChannel, TcpClient))state!;
                     tcp.Dispose();
-                    _ = ch.DisposeAsync();
+                    _ = DisposeChannelBestEffortAsync(ch);
                 }, (channel, tcpClient));
 
                 var localToRemote = CopyLocalToRemoteAsync(networkStream, channel, connectionCts.Token);
@@ -139,16 +165,15 @@ namespace Surfus.Shell
                 // Both directions complete before teardown; neither task is left unobserved.
                 await Task.WhenAll(localToRemote, remoteToLocal).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) { }
-            catch (IOException) { }
-            catch (SshException) { }
-            catch (SocketException) { }
-            catch (ObjectDisposedException) { }
+            catch (Exception)
+            {
+                // Contain per-connection failures so a forwarded connection cannot fault the listener task.
+            }
             finally
             {
                 if (channel != null)
                 {
-                    await channel.DisposeAsync().ConfigureAwait(false);
+                    await DisposeChannelBestEffortAsync(channel).ConfigureAwait(false);
                 }
                 tcpClient.Dispose();
             }
@@ -192,7 +217,10 @@ namespace Surfus.Shell
             {
                 // Forward local write-side EOF to the remote as SSH_MSG_CHANNEL_EOF. The
                 // remote may still send a response, so the other direction keeps running.
-                await channel.StandardInput.DisposeAsync().ConfigureAwait(false);
+                if (!cancellationToken.IsCancellationRequested)
+                {
+                    await channel.StandardInput.DisposeAsync().ConfigureAwait(false);
+                }
             }
         }
 

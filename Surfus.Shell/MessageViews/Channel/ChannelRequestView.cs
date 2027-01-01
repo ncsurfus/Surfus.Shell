@@ -38,4 +38,21 @@ internal readonly ref struct ChannelRequestView
             return reader.ReadUInt32();
         }
     }
+
+    /// <summary>
+    /// Parses the signal name and validates the full exit-signal payload.
+    /// Only valid when RequestType is "exit-signal".
+    /// </summary>
+    public string ExitSignalName
+    {
+        get
+        {
+            var reader = new SpanReader(RequestData);
+            var signalName = reader.ReadAsciiString();
+            reader.ReadByte(); // core dumped
+            reader.ReadBinaryString(); // error message
+            reader.ReadBinaryString(); // language tag
+            return signalName;
+        }
+    }
 }

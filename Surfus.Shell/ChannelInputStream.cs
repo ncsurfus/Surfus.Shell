@@ -72,16 +72,24 @@ namespace Surfus.Shell
 
         public override async ValueTask DisposeAsync()
         {
-            if (!_closed)
+            if (_closed)
+            {
+                return;
+            }
+
+            using var cts = new CancellationTokenSource(SshChannel.CloseSendTimeout);
+            var completed = false;
+            try
+            {
+                completed = await _channel.SendEofAsync(cts.Token).ConfigureAwait(false);
+            }
+            catch { }
+
+            if (completed)
             {
                 _closed = true;
-                try
-                {
-                    await _channel.SendEofAsync(CancellationToken.None).ConfigureAwait(false);
-                }
-                catch { }
+                GC.SuppressFinalize(this);
             }
-            GC.SuppressFinalize(this);
         }
 
         protected override void Dispose(bool disposing)

@@ -52,8 +52,13 @@ namespace Surfus.Shell
 
         // Completed by the read loop on CHANNEL_OPEN_CONFIRMATION (or failure/close) before OpenAsync resumes.
         private readonly TaskCompletionSource _openTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly object _openLock = new();
+
+        internal static readonly TimeSpan CloseSendTimeout = TimeSpan.FromSeconds(2);
+        private static readonly TimeSpan PendingOpenCleanupTimeout = TimeSpan.FromSeconds(10);
 
         private volatile bool _opened;
+        private int _pendingOpenCanceled; // 1 while an abandoned open stays registered for a late confirmation.
         private int _closed; // 0 = open, 1 = closed. Used with Interlocked for atomic close.
         private int _closeSent; // 0 = CHANNEL_CLOSE not sent, 1 = sent. Ensures at most one close is sent.
 
@@ -110,11 +115,7 @@ namespace Surfus.Shell
         {
             if (!requestMessage.WantReply)
             {
-                if (!IsOpen)
-                {
-                    throw new SshException("Channel closed.");
-                }
-                await Inbox.SendAsync(requestMessage, cancellationToken).ConfigureAwait(false);
+                await SendWhileOpenAsync(requestMessage, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
@@ -127,16 +128,9 @@ namespace Surfus.Shell
                     _pendingRequests.Enqueue(tcs);
                 }
 
-                if (!IsOpen)
-                {
-                    // The channel closed while this request waited to send, so no reply will arrive.
-                    RemovePendingRequest(tcs);
-                    throw new SshException("Channel closed.");
-                }
-
                 try
                 {
-                    await Inbox.SendAsync(requestMessage, cancellationToken).ConfigureAwait(false);
+                    await SendWhileOpenAsync(requestMessage, cancellationToken).ConfigureAwait(false);
                 }
                 catch
                 {
@@ -168,6 +162,11 @@ namespace Surfus.Shell
 
         private async Task SendWhileOpenAsync(IClientMessage message, CancellationToken cancellationToken)
         {
+            if (Volatile.Read(ref _closed) != 0)
+            {
+                throw new SshException("Channel closed.");
+            }
+
             await _sendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
@@ -197,9 +196,10 @@ namespace Surfus.Shell
         public async ValueTask DisposeAsync()
         {
             CloseState(error: null, releaseBuffered: true);
+            using var cts = new CancellationTokenSource(CloseSendTimeout);
             try
             {
-                await SendCloseOnceAsync(CancellationToken.None).ConfigureAwait(false);
+                await SendCloseOnceAsync(cts.Token).ConfigureAwait(false);
             }
             catch
             {
@@ -207,11 +207,16 @@ namespace Surfus.Shell
             }
         }
 
+        internal bool PendingOpenCanceled => Volatile.Read(ref _pendingOpenCanceled) != 0;
+
         // Graceful close keeps buffered output readable for draining; failure/dispose releases pooled events immediately.
-        private void CloseState(Exception? error, bool releaseBuffered)
+        private void CloseState(Exception? error, bool releaseBuffered, bool unregister = true)
         {
             var closeError = error ?? new SshException("Channel closed.");
-            Interlocked.Exchange(ref _closed, 1);
+            lock (_openLock)
+            {
+                Interlocked.Exchange(ref _closed, 1);
+            }
             Stdout.Complete(error);
             Stderr.Complete(error);
             if (releaseBuffered)
@@ -223,8 +228,12 @@ namespace Surfus.Shell
             _sendWindowSignal.Writer.TryComplete();
             FailPendingRequests(closeError);
             _openTcs.TrySetException(closeError);
-            Registration?.Dispose();
-            Inbox.Dispose();
+            if (unregister)
+            {
+                Interlocked.Exchange(ref _pendingOpenCanceled, 0);
+                Registration?.Dispose();
+                Inbox.Dispose();
+            }
         }
 
         // Containment for per-channel failures (buffer overflow, malformed channel request) so the connection survives.
@@ -236,7 +245,7 @@ namespace Surfus.Shell
 
         private async Task SendCloseInBackgroundAsync()
         {
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            using var cts = new CancellationTokenSource(CloseSendTimeout);
             try
             {
                 await SendCloseOnceAsync(cts.Token).ConfigureAwait(false);
@@ -249,7 +258,7 @@ namespace Surfus.Shell
 
         private async Task CloseLateConfirmedChannelAsync(uint serverChannelId)
         {
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            using var cts = new CancellationTokenSource(CloseSendTimeout);
             try
             {
                 await Inbox.SendAsync(new ChannelClose(serverChannelId), cts.Token).ConfigureAwait(false);
@@ -258,6 +267,31 @@ namespace Surfus.Shell
             {
                 // Best-effort: the connection may already be gone.
             }
+            finally
+            {
+                ReleasePendingOpen();
+            }
+        }
+
+        private void ReleasePendingOpen()
+        {
+            if (Interlocked.Exchange(ref _pendingOpenCanceled, 0) == 0)
+            {
+                return;
+            }
+
+            Registration?.Dispose();
+            Inbox.Dispose();
+        }
+
+        private async Task ReleasePendingOpenAfterTimeoutAsync()
+        {
+            try
+            {
+                await Task.Delay(PendingOpenCleanupTimeout).ConfigureAwait(false);
+            }
+            catch { }
+            ReleasePendingOpen();
         }
 
         private async Task SendCloseOnceAsync(CancellationToken cancellationToken)
@@ -270,12 +304,13 @@ namespace Surfus.Shell
             await _sendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                if (Interlocked.Exchange(ref _closeSent, 1) != 0)
+                if (Volatile.Read(ref _closeSent) != 0)
                 {
                     return;
                 }
 
                 await Inbox.SendAsync(new ChannelClose(ServerId), cancellationToken).ConfigureAwait(false);
+                Interlocked.Exchange(ref _closeSent, 1);
             }
             finally
             {
@@ -289,7 +324,27 @@ namespace Surfus.Shell
             // WINDOW_ADJUST goes out before the peer's send window runs out, whatever size was chosen.
             WindowRefill = (int)Math.Clamp((long)openMessage.InitialWindowSize / 2, 1L, int.MaxValue);
             await Inbox.SendAsync(openMessage, cancellationToken).ConfigureAwait(false);
-            await _openTcs.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await _openTcs.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                lock (_openLock)
+                {
+                    if (!_opened && Volatile.Read(ref _closed) == 0)
+                    {
+                        // Keep the handler registered so a late OPEN_CONFIRMATION can close the server's channel.
+                        Interlocked.Exchange(ref _pendingOpenCanceled, 1);
+                        CloseState(new SshException("Channel open canceled."), releaseBuffered: true, unregister: false);
+                    }
+                }
+                if (PendingOpenCanceled)
+                {
+                    _ = ReleasePendingOpenAfterTimeoutAsync();
+                }
+                throw;
+            }
 
             // The server can close the channel immediately after confirming; never return a dead open channel.
             if (!IsOpen)
@@ -372,18 +427,28 @@ namespace Surfus.Shell
         }
 
         /// <summary>Sends EOF to the server, signaling no more data will be written.</summary>
-        internal async Task SendEofAsync(CancellationToken cancellationToken)
+        internal async Task<bool> SendEofAsync(CancellationToken cancellationToken)
         {
+            if (_eofSent || !IsOpen)
+            {
+                return true;
+            }
+
             await _stdinWriteLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                if (_eofSent)
+                if (_eofSent || !IsOpen)
                 {
-                    return;
+                    return true;
                 }
-                _eofSent = true;
 
                 await SendWhileOpenAsync(new ChannelEof(ServerId), cancellationToken).ConfigureAwait(false);
+                _eofSent = true;
+                return true;
+            }
+            catch (SshException) when (!IsOpen)
+            {
+                return true;
             }
             finally
             {
@@ -424,19 +489,29 @@ namespace Surfus.Shell
                         try
                         {
                             var confirm = new ChannelOpenConfirmationView(payload);
-                            if (Volatile.Read(ref _closed) != 0)
+                            var closeLate = false;
+                            lock (_openLock)
                             {
-                                // Confirmation arrived after local close/cancel; close the server's channel without opening ours.
-                                _ = CloseLateConfirmedChannelAsync(confirm.SenderChannel);
-                                return ValueTask.FromResult(false);
+                                if (Volatile.Read(ref _closed) != 0)
+                                {
+                                    // Confirmation arrived after local close/cancel; close the server's channel without opening ours.
+                                    closeLate = true;
+                                }
+                                else
+                                {
+                                    ServerId = confirm.SenderChannel;
+                                    Interlocked.Exchange(ref _sendWindow, confirm.InitialWindowSize);
+                                    // A zero maximum is malformed; one byte keeps claims positive without looping on an empty packet.
+                                    _maxPacketData = (int)Math.Clamp(confirm.MaximumPacketSize, 1u, (uint)MaxPacketData);
+                                    _opened = true;
+                                    _openTcs.TrySetResult();
+                                }
                             }
 
-                            ServerId = confirm.SenderChannel;
-                            Interlocked.Exchange(ref _sendWindow, confirm.InitialWindowSize);
-                            // A zero maximum is malformed; one byte keeps claims positive without looping on an empty packet.
-                            _maxPacketData = (int)Math.Clamp(confirm.MaximumPacketSize, 1u, (uint)MaxPacketData);
-                            _opened = true;
-                            _openTcs.TrySetResult();
+                            if (closeLate)
+                            {
+                                _ = CloseLateConfirmedChannelAsync(confirm.SenderChannel);
+                            }
                         }
                         catch (Exception ex) when (ex is SshException or ArgumentException or IndexOutOfRangeException)
                         {
@@ -499,6 +574,10 @@ namespace Surfus.Shell
                             if (req.RequestData.Length < 4)
                                 throw new SshException("Malformed exit-status request data.");
                             ExitCode = (int)req.ExitStatus;
+                        }
+                        else if (req.RequestType.Is("exit-signal"u8))
+                        {
+                            ExitCode = TryMapSignalToExitCode(req.ExitSignalName, out var exitCode) ? exitCode : 255;
                         }
                     }
                     catch (Exception ex) when (ex is SshException or ArgumentException or IndexOutOfRangeException)
@@ -647,6 +726,87 @@ namespace Surfus.Shell
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             await FlushWindowAdjustAsync(cts.Token, retryAfterCancellation: false).ConfigureAwait(false);
+        }
+
+        // RFC 4254 §6.10 names signals without the SIG prefix; accept both forms for interoperability.
+        private static bool TryMapSignalToExitCode(string signalName, out int exitCode)
+        {
+            var name = signalName.StartsWith("SIG", StringComparison.OrdinalIgnoreCase) ? signalName[3..] : signalName;
+            var number = PosixSignalNumber(name.ToUpperInvariant());
+            exitCode = number == 0 ? 0 : 128 + number;
+            return number != 0;
+        }
+
+        // Names use POSIX signal numbering; macOS/BSD diverge from Linux for several signals.
+        private static int PosixSignalNumber(string name)
+        {
+            var common = name switch
+            {
+                "HUP" => 1,
+                "INT" => 2,
+                "QUIT" => 3,
+                "ILL" => 4,
+                "TRAP" => 5,
+                "ABRT" or "IOT" => 6,
+                "FPE" => 8,
+                "KILL" => 9,
+                "SEGV" => 11,
+                "PIPE" => 13,
+                "ALRM" => 14,
+                "TERM" => 15,
+                "XCPU" => 24,
+                "XFSZ" => 25,
+                "VTALRM" => 26,
+                "PROF" => 27,
+                "WINCH" => 28,
+                _ => 0,
+            };
+            if (common != 0)
+            {
+                return common;
+            }
+
+            var isBsd =
+                OperatingSystem.IsMacOS()
+                || OperatingSystem.IsFreeBSD()
+                || OperatingSystem.IsIOS()
+                || OperatingSystem.IsTvOS()
+                || OperatingSystem.IsMacCatalyst();
+            return isBsd
+                ? name switch
+                {
+                    "BUS" => 10,
+                    "USR1" => 30,
+                    "USR2" => 31,
+                    "CHLD" or "CLD" => 20,
+                    "CONT" => 19,
+                    "STOP" => 17,
+                    "TSTP" => 18,
+                    "TTIN" => 21,
+                    "TTOU" => 22,
+                    "URG" => 16,
+                    "SYS" => 12,
+                    "IO" or "POLL" => 23,
+                    _ => 0,
+                }
+                : name switch
+                {
+                    "BUS" => 7,
+                    "USR1" => 10,
+                    "USR2" => 12,
+                    "STKFLT" => 16,
+                    "CHLD" or "CLD" => 17,
+                    "CONT" => 18,
+                    "STOP" => 19,
+                    "TSTP" => 20,
+                    "TTIN" => 21,
+                    "TTOU" => 22,
+                    "URG" => 23,
+                    "IO" or "POLL" => 29,
+                    "PWR" => 30,
+                    "SYS" => 31,
+                    _ => 0,
+                };
         }
     }
 }
