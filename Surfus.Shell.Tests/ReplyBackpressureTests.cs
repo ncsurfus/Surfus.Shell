@@ -3,6 +3,7 @@ using System.IO;
 using System.Reflection;
 using System.Text;
 using System.Threading.Channels;
+using System.Threading.Tasks.Sources;
 using Surfus.Shell.Exceptions;
 using Surfus.Shell.Messages;
 using Surfus.Shell.Messages.Channel.Open;
@@ -97,14 +98,20 @@ public class ReplyBackpressureTests
     public async Task GlobalReplies_WhenWriteStalls_OverflowFailsClosed()
     {
         var requestCount = RequestReplyDispatcher.DefaultCapacity + 2;
-        var input = new List<byte>();
-        for (var i = 0; i < requestCount; i++)
+        var firstRequest = BuildWirePacket(
+            MessageType.SSH_MSG_GLOBAL_REQUEST,
+            BuildGlobalRequestPayload(true)
+        );
+        var remaining = new List<byte>();
+        for (var i = 1; i < requestCount; i++)
         {
-            input.AddRange(BuildWirePacket(MessageType.SSH_MSG_GLOBAL_REQUEST, BuildGlobalRequestPayload(true)));
+            remaining.AddRange(
+                BuildWirePacket(MessageType.SSH_MSG_GLOBAL_REQUEST, BuildGlobalRequestPayload(true))
+            );
         }
-        input.AddRange(BuildWirePacket(MessageType.SSH_MSG_IGNORE, Array.Empty<byte>()));
+        remaining.AddRange(BuildWirePacket(MessageType.SSH_MSG_IGNORE, Array.Empty<byte>()));
 
-        var stream = new StallingTransportStream(input.ToArray());
+        var stream = new StallingTransportStream(firstRequest);
         var client = new SshClient(stream);
         SetField(client, "_stream", stream);
         SetField(client, "_sshClientState", SshClient.State.Connected);
@@ -114,6 +121,8 @@ public class ReplyBackpressureTests
         var readLoop = StartReadLoop(client);
         try
         {
+            await stream.WriteStarted.WaitAsync(Timeout());
+            stream.Feed(remaining.ToArray());
             var error = await handler.Error.Task.WaitAsync(Timeout());
             var ex = Assert.IsType<SshException>(error);
             Assert.Contains("pending request replies", ex.Message);
@@ -202,19 +211,23 @@ public class ReplyBackpressureTests
     public async Task ChannelReplies_WhenWriteStalls_OverflowFailsClosed()
     {
         var requestCount = RequestReplyDispatcher.DefaultCapacity + 2;
-        var input = new List<byte>();
-        for (var i = 0; i < requestCount; i++)
+        var firstRequest = BuildWirePacket(
+            MessageType.SSH_MSG_CHANNEL_REQUEST,
+            BuildChannelRequestPayload(1, "keepalive@openssh.com", true, Array.Empty<byte>())
+        );
+        var remaining = new List<byte>();
+        for (var i = 1; i < requestCount; i++)
         {
-            input.AddRange(
+            remaining.AddRange(
                 BuildWirePacket(
                     MessageType.SSH_MSG_CHANNEL_REQUEST,
                     BuildChannelRequestPayload(1, "keepalive@openssh.com", true, Array.Empty<byte>())
                 )
             );
         }
-        input.AddRange(BuildWirePacket(MessageType.SSH_MSG_IGNORE, Array.Empty<byte>()));
+        remaining.AddRange(BuildWirePacket(MessageType.SSH_MSG_IGNORE, Array.Empty<byte>()));
 
-        var stream = new StallingTransportStream(input.ToArray());
+        var stream = new StallingTransportStream(firstRequest);
         var client = new SshClient(stream);
         SetField(client, "_stream", stream);
         SetField(client, "_sshClientState", SshClient.State.Authenticated);
@@ -226,6 +239,8 @@ public class ReplyBackpressureTests
         var readLoop = StartReadLoop(client);
         try
         {
+            await stream.WriteStarted.WaitAsync(Timeout());
+            stream.Feed(remaining.ToArray());
             var error = await handler.Error.Task.WaitAsync(Timeout());
             var ex = Assert.IsType<SshException>(error);
             Assert.Contains("pending request replies", ex.Message);
@@ -236,6 +251,154 @@ public class ReplyBackpressureTests
             Assert.False(client.IsConnected);
             Assert.False(channel.IsOpen);
             Assert.False(handler.SawMarker.Task.IsCompleted);
+        }
+        finally
+        {
+            await channel.DisposeAsync().AsTask().WaitAsync(Timeout());
+            await client.DisposeAsync().AsTask().WaitAsync(Timeout());
+        }
+    }
+
+    [Fact]
+    public async Task ReadLoopOverflow_CancelsInFlightWriteBeforeNotifyingHandlers()
+    {
+        var requestCount = RequestReplyDispatcher.DefaultCapacity + 2;
+        var firstRequest = BuildWirePacket(
+            MessageType.SSH_MSG_GLOBAL_REQUEST,
+            BuildGlobalRequestPayload(true)
+        );
+        var remaining = new List<byte>();
+        for (var i = 1; i < requestCount; i++)
+        {
+            remaining.AddRange(
+                BuildWirePacket(MessageType.SSH_MSG_GLOBAL_REQUEST, BuildGlobalRequestPayload(true))
+            );
+        }
+
+        var stream = new StallingTransportStream(firstRequest);
+        var client = new SshClient(stream);
+        SetField(client, "_stream", stream);
+        SetField(client, "_sshClientState", SshClient.State.Connected);
+        var handler = new StalledWriteHandler(stream);
+        client.RegisterMessageHandler(handler);
+        stream.BlockWrites();
+        var readLoop = StartReadLoop(client);
+        try
+        {
+            await stream.WriteStarted.WaitAsync(Timeout());
+            stream.Feed(remaining.ToArray());
+            var error = await handler.Error.Task.WaitAsync(Timeout());
+            Assert.IsType<SshException>(error);
+            Assert.True(handler.WriteCancellationObservedAtError);
+            Assert.True(handler.SendAttemptCompleted);
+            await readLoop.WaitAsync(Timeout());
+        }
+        finally
+        {
+            await client.DisposeAsync().AsTask().WaitAsync(Timeout());
+        }
+    }
+
+    [Fact]
+    public async Task ReadLoopOverflow_CloseCallbackWaitingOnChannelDoesNotBlockHandlerError()
+    {
+        var requestCount = RequestReplyDispatcher.DefaultCapacity + 2;
+        var firstRequest = BuildWirePacket(
+            MessageType.SSH_MSG_GLOBAL_REQUEST,
+            BuildGlobalRequestPayload(true)
+        );
+        var remaining = new List<byte>();
+        for (var i = 1; i < requestCount; i++)
+        {
+            remaining.AddRange(
+                BuildWirePacket(MessageType.SSH_MSG_GLOBAL_REQUEST, BuildGlobalRequestPayload(true))
+            );
+        }
+
+        var stream = new StallingTransportStream(firstRequest);
+        var client = new SshClient(stream);
+        SetField(client, "_stream", stream);
+        SetField(client, "_sshClientState", SshClient.State.Authenticated);
+        var handler = new MarkerHandler();
+        client.RegisterMessageHandler(handler);
+        var channel = await OpenChannelWithClientAsync(client);
+        var readTask = channel.StandardOutput.ReadAsync(new byte[16], CancellationToken.None).AsTask();
+        var closeCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        SetField(
+            client,
+            "_onCloseAsync",
+            (Func<ValueTask>)(() =>
+            {
+                try
+                {
+                    readTask.GetAwaiter().GetResult();
+                }
+                catch { }
+                closeCompleted.TrySetResult();
+                return ValueTask.CompletedTask;
+            })
+        );
+        stream.ClearWrites();
+        stream.BlockWrites();
+        var readLoop = StartReadLoop(client);
+        try
+        {
+            await stream.WriteStarted.WaitAsync(Timeout());
+            stream.Feed(remaining.ToArray());
+            var error = await handler.Error.Task.WaitAsync(Timeout());
+            var ex = Assert.IsType<SshException>(error);
+            Assert.Contains("pending request replies", ex.Message);
+            await readLoop.WaitAsync(Timeout());
+            await closeCompleted.Task.WaitAsync(Timeout());
+            Assert.False(channel.IsOpen);
+            Assert.True(stream.IsDisposed);
+        }
+        finally
+        {
+            await channel.DisposeAsync().AsTask().WaitAsync(Timeout());
+            await client.DisposeAsync().AsTask().WaitAsync(Timeout());
+        }
+    }
+
+    [Fact]
+    public async Task WriteFailure_CloseCallbackWaitingOnChannelDoesNotBlockHandlerError()
+    {
+        var stream = new StallingTransportStream(Array.Empty<byte>());
+        var client = new SshClient(stream);
+        SetField(client, "_stream", stream);
+        SetField(client, "_sshClientState", SshClient.State.Authenticated);
+        var handler = new MarkerHandler();
+        client.RegisterMessageHandler(handler);
+        var channel = await OpenChannelWithClientAsync(client);
+        var readTask = channel.StandardOutput.ReadAsync(new byte[16], CancellationToken.None).AsTask();
+        var closeCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        SetField(
+            client,
+            "_onCloseAsync",
+            (Func<ValueTask>)(() =>
+            {
+                try
+                {
+                    readTask.GetAwaiter().GetResult();
+                }
+                catch { }
+                closeCompleted.TrySetResult();
+                return ValueTask.CompletedTask;
+            })
+        );
+        stream.ClearWrites();
+        stream.BlockWrites();
+        var writeTask = channel.StandardInput.WriteAsync(new byte[1], CancellationToken.None).AsTask();
+        try
+        {
+            await stream.WriteStarted.WaitAsync(Timeout());
+            stream.FailWrite(new IOException("write failed"));
+            var error = await handler.Error.Task.WaitAsync(Timeout());
+            Assert.IsType<IOException>(error);
+            await Assert.ThrowsAsync<IOException>(() => writeTask.WaitAsync(Timeout()));
+            await closeCompleted.Task.WaitAsync(Timeout());
+            Assert.False(client.IsConnected);
+            Assert.False(channel.IsOpen);
         }
         finally
         {
@@ -354,13 +517,50 @@ public class ReplyBackpressureTests
         public void OnError(Exception error) => Error.TrySetResult(error);
     }
 
+    private sealed class StalledWriteHandler : IMessageHandler
+    {
+        private readonly StallingTransportStream _stream;
+        private Func<IClientMessage, CancellationToken, Task>? _onSend;
+
+        public StalledWriteHandler(StallingTransportStream stream) => _stream = stream;
+
+        public TaskCompletionSource<Exception> Error { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool WriteCancellationObservedAtError { get; private set; }
+        public bool SendAttemptCompleted { get; private set; }
+
+        public Func<IClientMessage, CancellationToken, Task> OnSend
+        {
+            set => _onSend = value;
+        }
+
+        public ValueTask<bool> ProcessMessageAsync(MessageEvent messageEvent) => ValueTask.FromResult(false);
+
+        public void OnError(Exception error)
+        {
+            WriteCancellationObservedAtError = _stream.IsWriteCancellationRequested;
+            try
+            {
+                SendAttemptCompleted = _onSend!(new Ignore("probe"), CancellationToken.None).Wait(TimeSpan.FromSeconds(1));
+            }
+            catch
+            {
+                SendAttemptCompleted = true;
+            }
+            Error.TrySetResult(error);
+        }
+    }
+
     private sealed class StallingTransportStream : Stream
     {
-        private readonly byte[] _incoming;
+        private readonly object _incomingLock = new();
         private readonly object _writesLock = new();
         private readonly List<byte[]> _writes = new();
+        private byte[] _incoming;
         private int _position;
+        private TaskCompletionSource? _dataAvailable;
         private TaskCompletionSource? _writeGate;
+        private CancellationToken _writeCancellationToken;
         private int _disposed;
 
         public StallingTransportStream(byte[] incoming) => _incoming = incoming;
@@ -371,9 +571,43 @@ public class ReplyBackpressureTests
 
         public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
+        public bool IsWriteCancellationRequested
+        {
+            get
+            {
+                lock (_writesLock)
+                {
+                    return _writeCancellationToken.IsCancellationRequested;
+                }
+            }
+        }
+
+        public void Feed(byte[] bytes)
+        {
+            if (bytes.Length == 0)
+            {
+                return;
+            }
+            TaskCompletionSource? waiter;
+            lock (_incomingLock)
+            {
+                var unread = _incoming.Length - _position;
+                var next = new byte[unread + bytes.Length];
+                _incoming.AsSpan(_position).CopyTo(next);
+                bytes.AsSpan().CopyTo(next.AsSpan(unread));
+                _incoming = next;
+                _position = 0;
+                waiter = _dataAvailable;
+                _dataAvailable = null;
+            }
+            waiter?.TrySetResult();
+        }
+
         public void BlockWrites() => _writeGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public void ReleaseWrite() => _writeGate?.TrySetResult();
+
+        public void FailWrite(Exception error) => _writeGate?.TrySetException(error);
 
         public void ClearWrites()
         {
@@ -403,28 +637,167 @@ public class ReplyBackpressureTests
 
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            if (_position < _incoming.Length)
+            while (true)
             {
-                var count = Math.Min(buffer.Length, _incoming.Length - _position);
-                _incoming.AsSpan(_position, count).CopyTo(buffer.Span);
-                _position += count;
-                return count;
+                Task wait;
+                lock (_incomingLock)
+                {
+                    if (_position < _incoming.Length)
+                    {
+                        var count = Math.Min(buffer.Length, _incoming.Length - _position);
+                        _incoming.AsSpan(_position, count).CopyTo(buffer.Span);
+                        _position += count;
+                        return count;
+                    }
+                    _dataAvailable ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    wait = _dataAvailable.Task;
+                }
+                await wait.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
-            await Task.Delay(System.Threading.Timeout.Infinite, cancellationToken).ConfigureAwait(false);
-            return 0;
         }
 
-        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            var gate = _writeGate;
-            if (gate != null)
+            lock (_writesLock)
             {
-                _writeStarted.TrySetResult();
-                await gate.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+                _writeCancellationToken = cancellationToken;
             }
+            var gate = _writeGate;
+            if (gate == null)
+            {
+                RecordWrite(buffer);
+                return ValueTask.CompletedTask;
+            }
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return ValueTask.FromCanceled(cancellationToken);
+            }
+            return new ValueTask(new GateWriteSource(this, gate.Task, buffer, cancellationToken), 0);
+        }
+
+        private void RecordWrite(ReadOnlyMemory<byte> buffer)
+        {
             lock (_writesLock)
             {
                 _writes.Add(buffer.ToArray());
+            }
+        }
+
+        // Signal once the caller has attached its continuation so cancellation resumes it inline.
+        private sealed class GateWriteSource : IValueTaskSource
+        {
+            private readonly StallingTransportStream _owner;
+            private readonly Task _gate;
+            private readonly ReadOnlyMemory<byte> _buffer;
+            private readonly CancellationToken _cancellationToken;
+            private Action<object?>? _continuation;
+            private object? _continuationState;
+            private CancellationTokenRegistration _registration;
+            private int _completed;
+            private bool _canceled;
+            private Exception? _error;
+
+            public GateWriteSource(
+                StallingTransportStream owner,
+                Task gate,
+                ReadOnlyMemory<byte> buffer,
+                CancellationToken cancellationToken
+            )
+            {
+                _owner = owner;
+                _gate = gate;
+                _buffer = buffer;
+                _cancellationToken = cancellationToken;
+            }
+
+            public ValueTaskSourceStatus GetStatus(short token)
+            {
+                if (Volatile.Read(ref _completed) == 0)
+                {
+                    return ValueTaskSourceStatus.Pending;
+                }
+                if (_canceled)
+                {
+                    return ValueTaskSourceStatus.Canceled;
+                }
+                return _error != null ? ValueTaskSourceStatus.Faulted : ValueTaskSourceStatus.Succeeded;
+            }
+
+            public void OnCompleted(
+                Action<object?> continuation,
+                object? state,
+                short token,
+                ValueTaskSourceOnCompletedFlags flags
+            )
+            {
+                _continuation = continuation;
+                _continuationState = state;
+                _registration = _cancellationToken.Register(
+                    static value => ((GateWriteSource)value!).OnCanceled(),
+                    this
+                );
+                _ = _gate.ContinueWith(
+                    static (task, value) => ((GateWriteSource)value!).OnGate(task),
+                    this,
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default
+                );
+                _owner._writeStarted.TrySetResult();
+            }
+
+            private void OnCanceled()
+            {
+                if (Interlocked.Exchange(ref _completed, 1) != 0)
+                {
+                    return;
+                }
+                _canceled = true;
+                CompleteContinuation();
+            }
+
+            private void OnGate(Task task)
+            {
+                if (Interlocked.Exchange(ref _completed, 1) != 0)
+                {
+                    return;
+                }
+                if (task.IsFaulted)
+                {
+                    _error = task.Exception!.InnerException ?? task.Exception;
+                }
+                else if (task.IsCanceled)
+                {
+                    _canceled = true;
+                }
+                CompleteContinuation();
+            }
+
+            private void CompleteContinuation()
+            {
+                _registration.Unregister();
+                var continuation = _continuation;
+                var state = _continuationState;
+                _continuation = null;
+                _continuationState = null;
+                continuation?.Invoke(state);
+            }
+
+            public void GetResult(short token)
+            {
+                if (_canceled)
+                {
+                    throw new OperationCanceledException(_cancellationToken);
+                }
+                if (_error != null)
+                {
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(_error).Throw();
+                }
+                if (Volatile.Read(ref _completed) == 0)
+                {
+                    throw new InvalidOperationException("Write gate is not complete.");
+                }
+                _owner.RecordWrite(_buffer);
             }
         }
 
