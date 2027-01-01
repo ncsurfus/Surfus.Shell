@@ -681,6 +681,10 @@ namespace Surfus.Shell
         /// <summary>Accumulates consumed bytes and triggers a window adjust when the threshold is reached.</summary>
         private ValueTask OnBytesConsumedAsync(int count, CancellationToken cancellationToken)
         {
+            if (Volatile.Read(ref _closed) != 0)
+            {
+                return ValueTask.CompletedTask;
+            }
             if (Interlocked.Add(ref _consumedBytes, count) >= WindowRefill)
             {
                 return FlushWindowAdjustAsync(cancellationToken, retryAfterCancellation: true);

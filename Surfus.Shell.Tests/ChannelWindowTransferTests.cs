@@ -98,6 +98,31 @@ public class ChannelWindowTransferTests
         Assert.Equal(40000, output.Length);
     }
 
+    [Fact]
+    public async Task DisposedStderr_DiscardsAndCreditsWindowSoStdoutAndExitStatusArrive()
+    {
+        await using var server = await SshTestServer.StartAsync();
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await client.ConnectAsync(Timeout());
+        await client.AuthenticateAsync(User, Pass, Timeout());
+
+        await using var command = await client.CreateCommandAsync(Timeout());
+        await command.StartAsync("head -c 200000 /dev/zero >&2; printf 'stdout-marker'; exit 7", Timeout());
+        command.StandardError.Dispose();
+
+        var output = new MemoryStream();
+        await command.StandardOutput.CopyToAsync(output, Timeout(20));
+        var deadline = DateTime.UtcNow.AddSeconds(20);
+        while (command.ExitCode == null)
+        {
+            Assert.True(DateTime.UtcNow < deadline, "Timed out waiting for the command to finish.");
+            await Task.Delay(10);
+        }
+
+        Assert.Equal("stdout-marker", System.Text.Encoding.UTF8.GetString(output.ToArray()));
+        Assert.Equal(7, command.ExitCode);
+    }
+
     private static TcpListener StartEchoServer(out int port)
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
