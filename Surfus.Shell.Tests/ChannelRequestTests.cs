@@ -116,6 +116,70 @@ public class ChannelRequestTests
         await nextRequest;
     }
 
+    [Theory]
+    [InlineData("keepalive@openssh.com", true, typeof(Surfus.Shell.Messages.Channel.ChannelFailure))]
+    [InlineData("keepalive@openssh.com", false, null)]
+    [InlineData("unknown@example.com", true, typeof(Surfus.Shell.Messages.Channel.ChannelFailure))]
+    [InlineData("exit-status", true, typeof(Surfus.Shell.Messages.Channel.ChannelSuccess))]
+    [InlineData("exit-status", false, null)]
+    public async Task ChannelRequest_RepliesOnceOnlyWhenRequested(string requestType, bool wantReply, Type? expectedReply)
+    {
+        var channel = await TestChannelFactory.OpenChannelAsync();
+        var sent = new List<IClientMessage>();
+        channel.Inbox.OnSend = (message, _) =>
+        {
+            lock (sent)
+            {
+                sent.Add(message);
+            }
+            return Task.CompletedTask;
+        };
+
+        var data = requestType == "exit-status" ? new byte[] { 0, 0, 0, 0 } : Array.Empty<byte>();
+        using var request = TestChannelFactory.CreateMessage(
+            MessageType.SSH_MSG_CHANNEL_REQUEST,
+            BuildRequestPayload(channel.ClientId, requestType, wantReply, data)
+        );
+        await ((IMessageHandler)channel).ProcessMessageAsync(request);
+
+        if (expectedReply == null)
+        {
+            await Task.Delay(100);
+            Assert.Empty(sent);
+        }
+        else
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(2);
+            while (sent.Count == 0 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+            var reply = Assert.Single(sent);
+            Assert.Equal(expectedReply, reply.GetType());
+            Assert.Equal(
+                channel.ServerId,
+                ((Surfus.Shell.Messages.Channel.IChannelRecipient)reply).RecipientChannel
+            );
+        }
+
+        await channel.DisposeAsync();
+    }
+
+    private static byte[] BuildRequestPayload(uint recipient, string requestType, bool wantReply, byte[] data)
+    {
+        using var ms = new MemoryStream();
+        Span<byte> tmp = stackalloc byte[4];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(tmp, recipient);
+        ms.Write(tmp);
+        var typeBytes = System.Text.Encoding.ASCII.GetBytes(requestType);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(tmp, (uint)typeBytes.Length);
+        ms.Write(tmp);
+        ms.Write(typeBytes);
+        ms.WriteByte(wantReply ? (byte)1 : (byte)0);
+        ms.Write(data);
+        return ms.ToArray();
+    }
+
     [Fact]
     public async Task ConcurrentRequests_MatchRepliesInWireOrder()
     {

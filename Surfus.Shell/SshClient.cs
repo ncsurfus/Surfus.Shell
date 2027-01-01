@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Surfus.Shell.Authentication;
 using Surfus.Shell.Exceptions;
+using Surfus.Shell.MessageViews;
 using Surfus.Shell.Messages;
 using Surfus.Shell.Messages.Channel;
 
@@ -73,6 +74,8 @@ namespace Surfus.Shell
         /// </summary>
         private readonly CancellationTokenSource _closeCts = new();
 
+        private readonly RequestReplyDispatcher _requestReplies;
+
         /// <summary>
         /// _stream holds the transport stream for the SSH connection, wrapped for read buffering.
         /// </summary>
@@ -109,6 +112,10 @@ namespace Surfus.Shell
         private HandlerRegistration RegisterMessageHandler(IMessageHandler handler, IAsyncDisposable? disposable)
         {
             handler.OnSend = WriteMessageAsync;
+            if (handler is SshChannel channel)
+            {
+                channel.ReplyDispatcher = _requestReplies;
+            }
             bool alreadyNotified;
             Exception? notifiedError;
             lock (_handlersLock)
@@ -506,6 +513,7 @@ namespace Surfus.Shell
                 }
                 return (tcp.GetStream(), () => { tcp.Dispose(); return ValueTask.CompletedTask; });
             };
+            _requestReplies = new RequestReplyDispatcher(_closeCts.Token, PoisonConnection);
             ConnectionInfo = new SshConnectionInfo();
         }
 
@@ -517,6 +525,7 @@ namespace Surfus.Shell
         {
             ArgumentNullException.ThrowIfNull(streamFactory);
             _streamFactory = streamFactory;
+            _requestReplies = new RequestReplyDispatcher(_closeCts.Token, PoisonConnection);
             ConnectionInfo = new SshConnectionInfo();
         }
 
@@ -528,6 +537,7 @@ namespace Surfus.Shell
         {
             ArgumentNullException.ThrowIfNull(stream);
             _streamFactory = _ => Task.FromResult<(Stream, Func<ValueTask>?)>((stream, null));
+            _requestReplies = new RequestReplyDispatcher(_closeCts.Token, PoisonConnection);
             ConnectionInfo = new SshConnectionInfo();
         }
 
@@ -1033,9 +1043,23 @@ namespace Surfus.Shell
                     _strictKexWindowOpen = false;
                 }
 
-                // If nobody claimed the message, dispose it (returns buffer to pool).
+                // If nobody claimed the message, handle connection-level defaults and dispose it.
                 if (!claimed)
                 {
+                    if (messageEvent.Type == MessageType.SSH_MSG_GLOBAL_REQUEST)
+                    {
+                        var request = new GlobalRequestView(messageEvent.Payload);
+                        if (request.WantReply)
+                        {
+                            // Unsupported global requests (including keepalive@openssh.com) still
+                            // require an answer or the server may drop an idle connection.
+                            var reply = new RequestFailure();
+                            if (!_requestReplies.TryEnqueue(ct => WriteMessageAsync(reply, ct)))
+                            {
+                                throw new SshException("Too many pending request replies.");
+                            }
+                        }
+                    }
                     messageEvent.Dispose();
                 }
             }

@@ -59,7 +59,9 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         string? kexAlgorithms = null,
         string? ciphers = null,
         string? macs = null,
-        string? rekeyLimit = null) =>
+        string? rekeyLimit = null,
+        string? clientAliveInterval = null,
+        string? clientAliveCountMax = null) =>
         StartCoreAsync(
             ResolveTools(),
             kexAlgorithms,
@@ -67,7 +69,9 @@ public sealed class OpenSshTestServer : IAsyncDisposable
             macs,
             rekeyLimit,
             tempParent: null,
-            startupTimeout: TimeSpan.FromSeconds(10));
+            startupTimeout: TimeSpan.FromSeconds(10),
+            clientAliveInterval: clientAliveInterval,
+            clientAliveCountMax: clientAliveCountMax);
 
     internal static async Task<OpenSshTestServer> StartCoreAsync(
         OpenSshTools tools,
@@ -76,7 +80,9 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         string? macs,
         string? rekeyLimit,
         string? tempParent,
-        TimeSpan startupTimeout)
+        TimeSpan startupTimeout,
+        string? clientAliveInterval = null,
+        string? clientAliveCountMax = null)
     {
         var tempDir = Path.Combine(tempParent ?? Path.GetTempPath(), $"surfus-sshd-{Guid.NewGuid():N}");
         CreatePrivateDirectory(tempDir);
@@ -118,6 +124,8 @@ public sealed class OpenSshTestServer : IAsyncDisposable
                     {(ciphers != null ? $"Ciphers {ciphers}" : "")}
                     {(macs != null ? $"MACs {macs}" : "")}
                     {(rekeyLimit != null ? $"RekeyLimit {rekeyLimit}" : "")}
+                    {(clientAliveInterval != null ? $"ClientAliveInterval {clientAliveInterval}" : "")}
+                    {(clientAliveCountMax != null ? $"ClientAliveCountMax {clientAliveCountMax}" : "")}
                     """);
 
                 var psi = new ProcessStartInfo(tools.Sshd)

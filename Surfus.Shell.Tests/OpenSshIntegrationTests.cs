@@ -196,6 +196,28 @@ public class OpenSshIntegrationTests
     }
 
     [Fact]
+    public async Task ClientAliveKeepalive_StaysConnectedWhileIdle()
+    {
+        await using var server = await OpenSshTestServer.StartAsync(
+            clientAliveInterval: "1",
+            clientAliveCountMax: "1"
+        );
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await client.ConnectAsync(Timeout());
+        var key = new PrivateKeyAuth(File.ReadAllText(server.PrivateKeyPath));
+        await client.AuthenticateAsync(Environment.UserName, key, Timeout());
+
+        await Task.Delay(TimeSpan.FromSeconds(3));
+        Assert.True(client.IsConnected);
+
+        var command = await client.CreateCommandAsync(Timeout());
+        await command.StartAsync("echo after_keepalive", Timeout());
+        var output = new MemoryStream();
+        await command.StandardOutput.CopyToAsync(output, Timeout());
+        Assert.Contains("after_keepalive", Encoding.UTF8.GetString(output.ToArray()));
+    }
+
+    [Fact]
     public async Task ExecCommand()
     {
         await using var server = await OpenSshTestServer.StartAsync();
