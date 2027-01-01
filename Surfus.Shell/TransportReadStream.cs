@@ -64,14 +64,35 @@ namespace Surfus.Shell
 
         public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 
-        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
-            _inner.WriteAsync(buffer, cancellationToken);
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return _inner.WriteAsync(buffer, cancellationToken);
+        }
 
-        public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _inner.Write(buffer, offset, count);
+        }
 
-        public override Task FlushAsync(CancellationToken cancellationToken) => _inner.FlushAsync(cancellationToken);
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _inner.Write(buffer);
+        }
 
-        public override void Flush() => _inner.Flush();
+        public override Task FlushAsync(CancellationToken cancellationToken)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return _inner.FlushAsync(cancellationToken);
+        }
+
+        public override void Flush()
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _inner.Flush();
+        }
 
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
 

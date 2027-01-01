@@ -201,4 +201,51 @@ public class CounterModeCryptoTransformTests
         decryptor.Decrypt(ciphertext, 0, ciphertext.Length);
         Assert.Equal(plaintext, ciphertext);
     }
+
+    [Fact]
+    public void SingleAlgorithmInstance_InterleavedEncryptDecrypt_KeepsKeystreamsIndependent()
+    {
+        var key = CreatePattern(32, 21);
+        var iv = CreatePattern(16, 22);
+        var plaintext = CreatePattern(37, 23);
+        var expected = ReferenceCtr(key, iv, plaintext);
+
+        using var algorithm = new AesCtrCryptoAlgorithm(256);
+        algorithm.Initialize(iv, key);
+        var encrypted = (byte[])plaintext.Clone();
+        var decrypted = (byte[])expected.Clone();
+
+        algorithm.Encrypt(encrypted, 0, 17);
+        algorithm.Decrypt(decrypted, 0, 17);
+        algorithm.Encrypt(encrypted, 17, 20);
+        algorithm.Decrypt(decrypted, 17, 20);
+
+        Assert.Equal(expected, encrypted);
+        Assert.Equal(plaintext, decrypted);
+    }
+
+    [Fact]
+    public void AesCtrMode_SharedCounterArray_DoesNotMutateOrInterfere()
+    {
+        var key = CreatePattern(32, 24);
+        var counter = CreatePattern(16, 25);
+        var originalCounter = (byte[])counter.Clone();
+        var plaintext = CreatePattern(37, 26);
+        var expected = ReferenceCtr(key, originalCounter, plaintext);
+
+        using var mode = new AesCtrMode(256);
+        using var encryptor = mode.CreateEncryptor(key, counter);
+        using var decryptor = mode.CreateDecryptor(key, counter);
+        var encrypted = (byte[])plaintext.Clone();
+        var decrypted = (byte[])expected.Clone();
+
+        encryptor.TransformBlock(encrypted, 0, 17, encrypted, 0);
+        decryptor.TransformBlock(decrypted, 0, 17, decrypted, 0);
+        encryptor.TransformBlock(encrypted, 17, 20, encrypted, 17);
+        decryptor.TransformBlock(decrypted, 17, 20, decrypted, 17);
+
+        Assert.Equal(expected, encrypted);
+        Assert.Equal(plaintext, decrypted);
+        Assert.Equal(originalCounter, counter);
+    }
 }

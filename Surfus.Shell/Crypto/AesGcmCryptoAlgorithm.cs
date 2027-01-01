@@ -19,6 +19,7 @@ namespace Surfus.Shell.Crypto
         private const int TagSize = 16;
         private const int NonceSize = 12;
         private const int MaxPacketSize = 35000;
+        private const int MinPacketSize = 6;
 
         private readonly int _keyBits;
         private readonly byte[] _lengthBuffer = new byte[4];
@@ -72,6 +73,10 @@ namespace Surfus.Shell.Crypto
             if (rawSize > MaxPacketSize)
             {
                 throw new SshException("Invalid message sent, packet was too large!");
+            }
+            if (rawSize < MinPacketSize)
+            {
+                throw new SshException("Invalid message sent, packet length is malformed!");
             }
             var packetSize = (int)rawSize;
 

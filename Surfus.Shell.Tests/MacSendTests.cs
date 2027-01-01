@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.IO;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using Surfus.Shell.Crypto;
@@ -68,6 +69,7 @@ public class MacSendTests
         var stream = new FakeTransportStream(Encoding.ASCII.GetBytes("SSH-2.0-TestServer\r\n"), captureWrites: true);
         await using var client = new SshClient(stream);
         await Assert.ThrowsAnyAsync<Exception>(() => client.ConnectAsync(Timeout()));
+        var transport = AttachFreshTransport(client);
 
         var mac = (MacAlgorithm)Activator.CreateInstance(macType)!;
         var key = new byte[mac.KeySize];
@@ -76,11 +78,11 @@ public class MacSendTests
         client.ConnectionInfo.WriteMacAlgorithm = mac;
 
         var sequence = client.ConnectionInfo.OutboundPacketSequence;
-        var writesBefore = stream.Writes!.Count;
+        var writesBefore = transport.Writes!.Count;
         await client.WriteMessageAsync(new ServiceRequest(new string('x', 300)), CancellationToken.None);
 
-        Assert.Equal(writesBefore + 1, stream.Writes!.Count);
-        var written = stream.Writes![^1];
+        Assert.Equal(writesBefore + 1, transport.Writes!.Count);
+        var written = transport.Writes![^1];
         var packetLength = (int)BinaryPrimitives.ReadUInt32BigEndian(written.AsSpan(0));
         Assert.Equal(packetLength + 4 + mac.OutputSize, written.Length);
 
@@ -96,6 +98,7 @@ public class MacSendTests
         var stream = new FakeTransportStream(Encoding.ASCII.GetBytes("SSH-2.0-TestServer\r\n"), captureWrites: true);
         await using var client = new SshClient(stream);
         await Assert.ThrowsAnyAsync<Exception>(() => client.ConnectAsync(Timeout()));
+        var transport = AttachFreshTransport(client);
 
         var key = new byte[32];
         Array.Fill(key, (byte)0x11);
@@ -112,11 +115,11 @@ public class MacSendTests
         client.ConnectionInfo.WriteMacAlgorithm = mac;
 
         var sequence = client.ConnectionInfo.OutboundPacketSequence;
-        var writesBefore = stream.Writes!.Count;
+        var writesBefore = transport.Writes!.Count;
         await client.WriteMessageAsync(new ServiceRequest(new string('x', 200)), CancellationToken.None);
 
-        Assert.Equal(writesBefore + 1, stream.Writes!.Count);
-        var written = stream.Writes![^1];
+        Assert.Equal(writesBefore + 1, transport.Writes!.Count);
+        var written = transport.Writes![^1];
         var packetLength = written.Length - mac.OutputSize;
         var ciphertext = written.AsSpan(0, packetLength).ToArray();
 
@@ -139,6 +142,7 @@ public class MacSendTests
         var stream = new FakeTransportStream(Encoding.ASCII.GetBytes("SSH-2.0-TestServer\r\n"), captureWrites: true);
         await using var client = new SshClient(stream);
         await Assert.ThrowsAnyAsync<Exception>(() => client.ConnectAsync(Timeout()));
+        var transport = AttachFreshTransport(client);
 
         var key = new byte[32];
         Array.Fill(key, (byte)0x11);
@@ -155,11 +159,11 @@ public class MacSendTests
         client.ConnectionInfo.WriteMacAlgorithm = mac;
 
         var sequence = client.ConnectionInfo.OutboundPacketSequence;
-        var writesBefore = stream.Writes!.Count;
+        var writesBefore = transport.Writes!.Count;
         await client.WriteMessageAsync(new ServiceRequest(new string('x', 200)), CancellationToken.None);
 
-        Assert.Equal(writesBefore + 1, stream.Writes!.Count);
-        var written = stream.Writes![^1];
+        Assert.Equal(writesBefore + 1, transport.Writes!.Count);
+        var written = transport.Writes![^1];
         var bodyLength = written.Length - mac.OutputSize - 4;
         var ciphertext = written.AsSpan(4, bodyLength).ToArray();
 
@@ -174,5 +178,15 @@ public class MacSendTests
         Assert.Contains(new string('x', 200), Encoding.ASCII.GetString(ciphertext));
         Assert.DoesNotContain(new string('x', 200), Encoding.ASCII.GetString(written.AsSpan(4, bodyLength)));
         Assert.Equal(HMACSHA256.HashData(macKey, macInput), written.AsSpan(4 + bodyLength).ToArray());
+    }
+
+    // Failed connects dispose the transport; these white-box tests still exercise writes over a fresh fake stream.
+    private static FakeTransportStream AttachFreshTransport(SshClient client)
+    {
+        var transport = new FakeTransportStream(Array.Empty<byte>(), captureWrites: true);
+        typeof(SshClient)
+            .GetField("_stream", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .SetValue(client, new TransportReadStream(transport));
+        return transport;
     }
 }

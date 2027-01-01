@@ -79,17 +79,25 @@ namespace Surfus.Shell.Crypto
         {
             var usableEncryptionKey = key.AsSpan(0, KeySize).ToArray();
             var usableInitialIv = initializationVector.AsSpan(0, InitializationVectorSize).ToArray();
-            _encryptor = _cryptoProvider.CreateEncryptor(usableEncryptionKey, usableInitialIv);
-            _decryptor = _cryptoProvider.CreateDecryptor(usableEncryptionKey, usableInitialIv);
-
-            if (!_encryptor.CanTransformMultipleBlocks)
+            try
             {
-                throw new Exception("Encryptor: CanTransformMultipleBlocks is not true!");
+                _encryptor = _cryptoProvider.CreateEncryptor(usableEncryptionKey, usableInitialIv);
+                _decryptor = _cryptoProvider.CreateDecryptor(usableEncryptionKey, usableInitialIv);
+
+                if (!_encryptor.CanTransformMultipleBlocks)
+                {
+                    throw new Exception("Encryptor: CanTransformMultipleBlocks is not true!");
+                }
+
+                if (!_decryptor.CanTransformMultipleBlocks)
+                {
+                    throw new Exception("Decryptor: CanTransformMultipleBlocks is not true!");
+                }
             }
-
-            if (!_decryptor.CanTransformMultipleBlocks)
+            finally
             {
-                throw new Exception("Decryptor: CanTransformMultipleBlocks is not true!");
+                CryptographicOperations.ZeroMemory(usableEncryptionKey);
+                CryptographicOperations.ZeroMemory(usableInitialIv);
             }
         }
 

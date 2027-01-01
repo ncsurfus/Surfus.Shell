@@ -139,6 +139,24 @@ public class TransportReadStreamTests
     }
 
     [Fact]
+    public async Task Dispose_RejectsWritesAndFlushes()
+    {
+        var inner = new FakeTransportStream(new byte[10]);
+        var stream = new TransportReadStream(inner);
+
+        stream.Dispose();
+
+        Assert.True(inner.IsDisposed);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => stream.WriteAsync(new byte[] { 1, 2, 3 }, Timeout()).AsTask());
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => stream.WriteAsync(ReadOnlyMemory<byte>.Empty, Timeout()).AsTask());
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => stream.FlushAsync(Timeout()));
+        Assert.Throws<ObjectDisposedException>(() => stream.Write(new byte[] { 1, 2, 3 }, 0, 3));
+        Assert.Throws<ObjectDisposedException>(() => stream.Write(ReadOnlySpan<byte>.Empty));
+        Assert.Throws<ObjectDisposedException>(() => stream.Flush());
+        Assert.Equal(0, inner.WriteCount);
+    }
+
+    [Fact]
     public async Task CancelledToken_ThrowsEvenWithBufferedData()
     {
         var inner = new FakeTransportStream(new byte[10]);
