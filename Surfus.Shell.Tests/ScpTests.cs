@@ -51,6 +51,48 @@ public class ScpTests
         }
     }
 
+    [Theory]
+    [InlineData("644")]
+    [InlineData("0644")]
+    [InlineData("755")]
+    [InlineData("0755")]
+    public async Task Upload_AcceptsThreeAndFourDigitOctalPermissions(string permissions)
+    {
+        await using var server = await SshTestServer.StartAsync();
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await client.ConnectAsync(Timeout());
+        await client.AuthenticateAsync(User, Pass, Timeout());
+
+        var scp = new ScpClient(client);
+        var content = $"permissions {permissions}\n";
+        var remotePath = $"/tmp/scp_mode_{Guid.NewGuid():N}.txt";
+        try
+        {
+            using (var stream = new MemoryStream(Encoding.UTF8.GetBytes(content)))
+            {
+                await scp.UploadAsync(stream, stream.Length, remotePath, permissions: permissions, cancellationToken: Timeout());
+            }
+
+            var cmd = await client.CreateCommandAsync(Timeout());
+            await using (cmd)
+            {
+                await cmd.StartAsync($"cat '{remotePath}'", Timeout());
+                var ms = new MemoryStream();
+                await cmd.StandardOutput.CopyToAsync(ms, Timeout());
+                Assert.Equal(content, Encoding.UTF8.GetString(ms.ToArray()));
+            }
+        }
+        finally
+        {
+            var cleanup = await client.CreateCommandAsync(Timeout());
+            await using (cleanup)
+            {
+                await cleanup.StartAsync($"rm -f '{remotePath}'", Timeout());
+                await cleanup.StandardOutput.CopyToAsync(Stream.Null, Timeout());
+            }
+        }
+    }
+
     [Fact]
     public async Task Upload_Stream_WithCustomFileName()
     {
