@@ -54,20 +54,18 @@ using (var connectTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(30)
 }
 
 var ct = CancellationToken.None;
-await using var command = await client.CreateCommandAsync(ct);
-await command.StartAsync("echo hello", ct);
+using var commandTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+await using var command = await client.CreateCommandAsync(ct, combineStderr: true);
+await command.StartAsync("echo hello", commandTimeout.Token);
 
 var output = new MemoryStream();
-await command.StandardOutput.CopyToAsync(output, ct);
+await command.StandardOutput.CopyToAsync(output, commandTimeout.Token);
 
-// ExitCode is populated when the server sends exit-status, which can arrive after stdout ends.
-while (command.ExitCode is null)
-{
-    await Task.Delay(10, ct);
-}
+// Wait for the channel to close instead of polling ExitCode, which may never arrive.
+await command.Completion.WaitAsync(commandTimeout.Token);
 
 Console.WriteLine(Encoding.UTF8.GetString(output.ToArray()).Trim());
-Console.WriteLine($"Exit code: {command.ExitCode}");
+Console.WriteLine($"Exit code: {command.ExitCode?.ToString() ?? "(not provided)"}");
 ```
 
 The remaining examples assume the connected and authenticated `client` from above and a `ct` token for ongoing application work.

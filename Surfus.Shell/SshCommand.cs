@@ -50,6 +50,12 @@ namespace Surfus.Shell
         public int? ExitCode => _channel.ExitCode;
 
         /// <summary>
+        /// Completes when the command's channel closes, even if no exit status was sent.
+        /// Use <c>Completion.WaitAsync(cancellationToken)</c> for a bounded wait.
+        /// </summary>
+        public Task Completion => _channel.Completion;
+
+        /// <summary>
         /// Wraps an already-opened session channel as a command.
         /// </summary>
         public SshCommand(SshChannel channel)

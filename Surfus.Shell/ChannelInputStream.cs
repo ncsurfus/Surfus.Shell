@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using Surfus.Shell.Exceptions;
 
 namespace Surfus.Shell
 {
@@ -83,13 +84,18 @@ namespace Surfus.Shell
             {
                 completed = await _channel.SendEofAsync(cts.Token).ConfigureAwait(false);
             }
-            catch { }
-
-            if (completed)
+            catch (OperationCanceledException ex) when (cts.IsCancellationRequested)
             {
-                _closed = true;
-                GC.SuppressFinalize(this);
+                throw new SshException("Timed out while sending channel EOF.", ex);
             }
+
+            if (!completed)
+            {
+                throw new SshException("Failed to send channel EOF.");
+            }
+
+            _closed = true;
+            GC.SuppressFinalize(this);
         }
 
         protected override void Dispose(bool disposing)

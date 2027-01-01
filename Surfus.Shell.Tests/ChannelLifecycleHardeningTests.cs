@@ -47,20 +47,69 @@ public class ChannelLifecycleHardeningTests
     }
 
     [Fact]
-    public async Task ChannelInputStreamDisposeAsync_HeldSendGate_ReturnsWithinBound()
+    public async Task ChannelInputStreamDisposeAsync_HeldSendGate_FailsWithinBoundAndAllowsRetry()
     {
         var channel = await TestChannelFactory.OpenChannelAsync();
+        var sent = new List<IClientMessage>();
+        channel.Inbox.OnSend = (message, _) =>
+        {
+            lock (sent)
+            {
+                sent.Add(message);
+            }
+            return Task.CompletedTask;
+        };
         var gate = GetPrivateField<SemaphoreSlim>(channel, "_sendGate");
         await gate.WaitAsync();
         try
         {
             var stopwatch = Stopwatch.StartNew();
-            await channel.StandardInput.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            await Assert.ThrowsAsync<SshException>(() =>
+                channel.StandardInput.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5))
+            );
             Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(4));
         }
         finally
         {
             gate.Release();
+        }
+
+        await channel.StandardInput.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.IsType<ChannelEof>(Assert.Single(sent));
+        await channel.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task CopyLocalToRemote_HeldSendGate_FailsWithinBound()
+    {
+        var channel = await TestChannelFactory.OpenChannelAsync();
+        var gate = GetPrivateField<SemaphoreSlim>(channel, "_sendGate");
+        await gate.WaitAsync();
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try
+        {
+            var acceptTask = listener.AcceptTcpClientAsync();
+            using var tcp = new TcpClient();
+            await tcp.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port, Timeout());
+            using var accepted = await acceptTask.WaitAsync(TimeSpan.FromSeconds(2));
+            await using var network = new NetworkStream(tcp.Client, ownsSocket: false);
+            // The local side sees EOF immediately, so the pump reaches its EOF-send teardown.
+            accepted.Client.Shutdown(SocketShutdown.Send);
+
+            var method = typeof(SshClientExtensions).GetMethod(
+                "CopyLocalToRemoteAsync",
+                BindingFlags.NonPublic | BindingFlags.Static
+            )!;
+            var stopwatch = Stopwatch.StartNew();
+            var task = (Task)method.Invoke(null, new object[] { network, channel, CancellationToken.None })!;
+            await Assert.ThrowsAsync<SshException>(() => task.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(4));
+        }
+        finally
+        {
+            gate.Release();
+            listener.Stop();
         }
         await channel.DisposeAsync();
     }
