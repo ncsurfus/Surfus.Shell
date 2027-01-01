@@ -54,6 +54,10 @@ namespace Surfus.Shell
         private readonly TaskCompletionSource _openTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _closedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly object _openLock = new();
+        private readonly CancellationTokenSource _closeCts = new();
+        private RequestReplyDispatcher? _localReplyDispatcher;
+
+        internal RequestReplyDispatcher? ReplyDispatcher { get; set; }
 
         internal static readonly TimeSpan CloseSendTimeout = TimeSpan.FromSeconds(2);
         private static readonly TimeSpan PendingOpenCleanupTimeout = TimeSpan.FromSeconds(10);
@@ -229,6 +233,11 @@ namespace Surfus.Shell
                 Interlocked.Exchange(ref _closed, 1);
             }
             _closedTcs.TrySetResult();
+            try
+            {
+                _closeCts.Cancel();
+            }
+            catch (ObjectDisposedException) { }
             Stdout.Complete(error);
             Stderr.Complete(error);
             if (releaseBuffered)
@@ -574,23 +583,35 @@ namespace Surfus.Shell
 
                 case MessageType.SSH_MSG_CHANNEL_REQUEST:
                 {
+                    var handled = false;
+                    var wantReply = false;
                     try
                     {
                         var req = new ChannelRequestView(messageEvent.Payload);
+                        wantReply = req.WantReply;
                         if (req.RequestType.Is("exit-status"u8))
                         {
                             if (req.RequestData.Length < 4)
                                 throw new SshException("Malformed exit-status request data.");
                             ExitCode = (int)req.ExitStatus;
+                            handled = true;
                         }
                         else if (req.RequestType.Is("exit-signal"u8))
                         {
                             ExitCode = TryMapSignalToExitCode(req.ExitSignalName, out var exitCode) ? exitCode : 255;
+                            handled = true;
                         }
                     }
                     catch (Exception ex) when (ex is SshException or ArgumentException or IndexOutOfRangeException)
                     {
                         FailChannel(ex as SshException ?? new SshException("Malformed channel request.", ex));
+                        return ValueTask.FromResult(false);
+                    }
+
+                    if (wantReply)
+                    {
+                        IClientMessage reply = handled ? new ChannelSuccess(ServerId) : new ChannelFailure(ServerId);
+                        EnqueueRequestReply(reply);
                     }
                     return ValueTask.FromResult(false);
                 }
@@ -607,6 +628,40 @@ namespace Surfus.Shell
 
                 default:
                     return ValueTask.FromResult(false);
+            }
+        }
+
+        private void EnqueueRequestReply(IClientMessage reply)
+        {
+            var dispatcher = ReplyDispatcher;
+            if (dispatcher != null)
+            {
+                if (!dispatcher.TryEnqueue(ct => SendRequestReplyAsync(reply, ct)))
+                {
+                    throw new SshException("Too many pending request replies.");
+                }
+                return;
+            }
+
+            _localReplyDispatcher ??= new RequestReplyDispatcher(
+                _closeCts.Token,
+                error => FailChannel(new SshException("Channel request reply failed.", error))
+            );
+            if (!_localReplyDispatcher.TryEnqueue(ct => SendRequestReplyAsync(reply, ct)))
+            {
+                FailChannel(new SshException("Too many pending request replies."));
+            }
+        }
+
+        private async Task SendRequestReplyAsync(IClientMessage reply, CancellationToken cancellationToken)
+        {
+            try
+            {
+                await SendWhileOpenAsync(reply, cancellationToken).ConfigureAwait(false);
+            }
+            catch (SshException) when (!IsOpen)
+            {
+                // The channel closed before the queued reply could be sent.
             }
         }
 
