@@ -29,6 +29,22 @@ public class OpenSshIntegrationTests
     }
 
     [Fact]
+    public async Task ConnectAndAuthenticate_EncryptedOpenSshKey()
+    {
+        await using var server = await OpenSshTestServer.StartAsync();
+        const string password = "test passphrase";
+        await OpenSshTestServer.RunAsync(OpenSshTestServer.ResolveTools().SshKeygen,
+            ["-p", "-P", "", "-N", password, "-f", server.PrivateKeyPath]);
+        var pem = await File.ReadAllTextAsync(server.PrivateKeyPath);
+        Assert.StartsWith("-----BEGIN OPENSSH PRIVATE KEY-----", pem);
+
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await client.ConnectAsync(Timeout());
+        await client.AuthenticateAsync(Environment.UserName, new PrivateKeyAuth(pem, password), Timeout());
+        Assert.True(client.IsConnected);
+    }
+
+    [Fact]
     public async Task ConnectAndAuthenticate_PublicKey_Rsa()
     {
         await using var server = await OpenSshTestServer.StartAsync();

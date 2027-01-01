@@ -115,7 +115,9 @@ namespace Surfus.Shell
             return str;
         }
 
-        internal byte[] ReadBinaryString()
+        internal byte[] ReadBinaryString() => ReadBinaryMemory().ToArray();
+
+        internal ReadOnlyMemory<byte> ReadBinaryMemory()
         {
             var length = (int)ReadUInt32();
             if (length < 0)
@@ -123,7 +125,7 @@ namespace Surfus.Shell
                 throw new SshException("Invalid string length in SSH message.");
             }
             EnsureAvailable(length);
-            var binaryString = Span.Slice(Position, length).ToArray();
+            var binaryString = Bytes.Slice(Position, length);
             Position += length;
             return binaryString;
         }

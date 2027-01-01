@@ -118,9 +118,9 @@ await client.AuthenticateAsync("user", agent, ct);
 ```
 
 ```csharp
-// PEM-encoded RSA or ECDSA private key (P-256/P-384/P-521). OpenSSH's default
-// "OPENSSH PRIVATE KEY" format is not supported.
-var pem = await File.ReadAllTextAsync("/path/to/key.pem", ct);
+// RSA or ECDSA (P-256/P-384/P-521) in PEM or OpenSSH format.
+// Encrypted OpenSSH keys use bcrypt (1–256 rounds) and aes256-ctr.
+var pem = await File.ReadAllTextAsync("/path/to/id_ecdsa", ct);
 var key = new PrivateKeyAuth(pem); // Pass a passphrase as a second argument if encrypted.
 await client.AuthenticateAsync("user", key, ct);
 ```
