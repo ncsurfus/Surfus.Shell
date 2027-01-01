@@ -1,7 +1,9 @@
 using System;
+using System.Formats.Asn1;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
+using Surfus.Shell.Exceptions;
 using Surfus.Shell.Messages;
 using Surfus.Shell.Messages.UserAuth;
 
@@ -22,6 +24,11 @@ namespace Surfus.Shell.Authentication
     /// </summary>
     public class PrivateKeyAuth : IAuthMethod
     {
+        // ImportFromEncryptedPem has no cancellation and runs PBKDF2 synchronously, so bound attacker-supplied KDF work.
+        private const int MaxPbkdf2Iterations = 2_000_000;
+        private const string Pbes2Oid = "1.2.840.113549.1.5.13";
+        private const string Pbkdf2Oid = "1.2.840.113549.1.5.12";
+
         private readonly AsymmetricAlgorithm _key;
         private readonly string _keyType;
         private readonly string _publicKeyAlgorithm;
@@ -194,6 +201,8 @@ namespace Surfus.Shell.Authentication
             Func<ECDsa> ecdsaFactory
         )
         {
+            ValidateEncryptedPemPbkdf2Iterations(pem, passphrase);
+
             CryptographicException? passphraseError = null;
             var decrypted = false;
 
@@ -236,6 +245,67 @@ namespace Surfus.Shell.Authentication
             }
 
             throw new NotSupportedException("Could not load private key. Supported formats: RSA, ECDSA (nistp256/384/521).");
+        }
+
+        private static void ValidateEncryptedPemPbkdf2Iterations(string pem, string? passphrase)
+        {
+            if (passphrase == null)
+            {
+                return;
+            }
+
+            // ImportFromEncryptedPem skips non-key PEM blocks, so inspect every ENCRYPTED PRIVATE KEY block.
+            var remaining = pem.AsSpan();
+            while (PemEncoding.TryFind(remaining, out var pemFields))
+            {
+                var label = remaining[pemFields.Label];
+                var base64Data = remaining[pemFields.Base64Data];
+                remaining = remaining[pemFields.Location.End.Value..];
+
+                if (!label.SequenceEqual("ENCRYPTED PRIVATE KEY"))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    var der = Convert.FromBase64String(base64Data.ToString());
+                    var reader = new AsnReader(der, AsnEncodingRules.DER);
+                    var outer = reader.ReadSequence();
+                    var algorithm = outer.ReadSequence();
+                    if (algorithm.ReadObjectIdentifier() != Pbes2Oid)
+                    {
+                        throw new SshException("Unsupported encrypted private key encryption scheme (expected PBES2).");
+                    }
+
+                    var pbes2Params = algorithm.ReadSequence();
+                    var kdf = pbes2Params.ReadSequence();
+                    if (kdf.ReadObjectIdentifier() != Pbkdf2Oid)
+                    {
+                        throw new SshException(
+                            "Unsupported encrypted private key key derivation function (expected PBKDF2)."
+                        );
+                    }
+
+                    var kdfParams = kdf.ReadSequence();
+                    kdfParams.ReadOctetString(); // salt
+                    var iterations = kdfParams.ReadInteger();
+                    if (iterations <= 0 || iterations > MaxPbkdf2Iterations)
+                    {
+                        throw new SshException(
+                            $"Private key PBKDF2 iteration count must be between 1 and {MaxPbkdf2Iterations}."
+                        );
+                    }
+                }
+                catch (SshException)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (ex is CryptographicException or InvalidOperationException or FormatException or ArgumentException)
+                {
+                    throw new SshException("Encrypted private key has invalid PBES2 parameters.", ex);
+                }
+            }
         }
 
         private static void ImportPem(AsymmetricAlgorithm key, string pem, string? passphrase)

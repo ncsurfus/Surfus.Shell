@@ -9,8 +9,10 @@ namespace Surfus.Shell.Cisco
 {
     public static class CiscoExtensions
     {
-        // Case-insensitive: platforms spell the password prompt differently.
-        private const string PasswordOrPromptPattern = @"(?<passwordPrompt>password:?\s*)|((?<privileged>\#)|(?<user>[^#>]*)>)\s*";
+        // Case-insensitive and line-anchored (RegexOptions.Multiline). Adjacent character sets never overlap,
+        // so scans stay linear and '#', '>' or leading 'password' inside ordinary output lines cannot match.
+        private const string PasswordOrPromptPattern =
+            @"^[ \t]*(?<passwordPrompt>password(?:[ \t]*:)?[ \t]*)\r?$|^[^\r\n#>]*(?:(?<privileged>#)|(?<user>>))[ \t]*\r?$";
 
         public static async Task<CiscoTerminal> CiscoInitializeAndEnable(
             this SshTerminal terminal,
@@ -42,6 +44,11 @@ namespace Surfus.Shell.Cisco
             await terminal.GetEnableModeAsync(enablePassword, cancellationToken);
 
             prompt = await terminal.GetPromptAsync(cancellationToken);
+            if (!prompt.Groups["privileged"].Success)
+            {
+                throw new SshRejectedEnable("Server did not reach privileged mode after enable.");
+            }
+
             await terminal.FixTerminalLength(prompt.Groups["fullPrompt"].Value, cancellationToken);
             return new CiscoTerminal
             {
@@ -98,8 +105,9 @@ namespace Surfus.Shell.Cisco
             // Attempt to get enable prompt
             await terminal.WriteLineAsync("enable", cancellationToken).ConfigureAwait(false);
 
+            var regexOptions = RegexOptions.IgnoreCase | RegexOptions.Multiline;
             var enablePrompt = await terminal
-                .ExpectRegexMatchAsync(PasswordOrPromptPattern, RegexOptions.IgnoreCase, cancellationToken)
+                .ExpectRegexMatchAsync(PasswordOrPromptPattern, regexOptions, cancellationToken)
                 .ConfigureAwait(false);
 
             // Server gave privileged prompt with no password.
@@ -123,23 +131,36 @@ namespace Surfus.Shell.Cisco
             // Write enable password
             await terminal.WriteLineAsync(enablePassword, cancellationToken).ConfigureAwait(false);
 
-            // Check result of new prompt
-            var enableResult = await terminal
-                .ExpectRegexMatchAsync(PasswordOrPromptPattern, RegexOptions.IgnoreCase, cancellationToken)
-                .ConfigureAwait(false);
-            if (enableResult.Groups["privileged"].Success)
-            {
-                return;
-            }
+            // Skip an echoed copy of the password line first, since a password ending in '#' or '>' looks like a prompt.
+            var resultPattern = enablePassword.Length > 0
+                ? $"(?<echoed>{Regex.Escape(enablePassword)}\\r?$)|{PasswordOrPromptPattern}"
+                : PasswordOrPromptPattern;
 
-            if (enableResult.Groups["user"].Success)
+            while (true)
             {
-                throw new SshRejectedEnable("Server rejected enable request and returned to user prompt");
-            }
+                var enableResult = await terminal
+                    .ExpectRegexMatchAsync(resultPattern, regexOptions, cancellationToken)
+                    .ConfigureAwait(false);
 
-            if (enableResult.Groups["passwordPrompt"].Success)
-            {
-                throw new SshRejectedEnable("Server rejected enable request and returned to password prompt");
+                if (enableResult.Groups["echoed"].Success)
+                {
+                    continue;
+                }
+
+                if (enableResult.Groups["privileged"].Success)
+                {
+                    return;
+                }
+
+                if (enableResult.Groups["user"].Success)
+                {
+                    throw new SshRejectedEnable("Server rejected enable request and returned to user prompt");
+                }
+
+                if (enableResult.Groups["passwordPrompt"].Success)
+                {
+                    throw new SshRejectedEnable("Server rejected enable request and returned to password prompt");
+                }
             }
         }
 

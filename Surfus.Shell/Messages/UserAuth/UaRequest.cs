@@ -52,6 +52,10 @@ namespace Surfus.Shell.Messages.UserAuth
         public MessageType Type { get; } = MessageType.SSH_MSG_USERAUTH_REQUEST;
         public byte MessageId => (byte)Type;
 
+        // Omit Password so record debug/assertion dumps never render the plaintext secret.
+        public override string ToString() =>
+            $"UaRequest {{ Username = {Username}, ServiceName = {ServiceName}, MethodName = {MethodName}, HasPassword = {Password != null} }}";
+
         public int GetPayloadSize()
         {
             var size = Username.GetStringSize() + ServiceName.GetAsciiStringSize() + MethodName.GetAsciiStringSize();
