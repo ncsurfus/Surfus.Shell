@@ -894,6 +894,11 @@ namespace Surfus.Shell
             }
             catch
             {
+                if (channel.PendingOpenCanceled)
+                {
+                    // Handler stays registered to close a late OPEN_CONFIRMATION; release happens then or on teardown.
+                    throw;
+                }
                 try
                 {
                     await channel.DisposeAsync().ConfigureAwait(false);
