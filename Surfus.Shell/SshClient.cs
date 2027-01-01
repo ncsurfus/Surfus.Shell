@@ -171,26 +171,33 @@ namespace Surfus.Shell
             }
         }
 
-        private void NotifyHandlersOfError(Exception? error)
+        // Reserve under the lock so cancellation-induced failures cannot claim the notification before callbacks run.
+        private (Exception Error, ImmutableList<IMessageHandler> Handlers)? ReserveHandlerError(Exception? error)
         {
-            ImmutableList<IMessageHandler> handlers;
-            Exception notificationError;
             lock (_handlersLock)
             {
                 if (_handlersNotified != 0)
                 {
-                    return;
+                    return null;
                 }
                 _handlersNotified = 1;
-                notificationError = error ?? new Exceptions.SshException("Connection closed.");
+                var notificationError = error ?? new Exceptions.SshException("Connection closed.");
                 _notifiedError = notificationError;
-                handlers = _messageHandlers;
+                return (notificationError, _messageHandlers);
             }
-            foreach (var handler in handlers)
+        }
+
+        private static void InvokeHandlerError((Exception Error, ImmutableList<IMessageHandler> Handlers)? notification)
+        {
+            if (notification is not { } reserved)
+            {
+                return;
+            }
+            foreach (var handler in reserved.Handlers)
             {
                 try
                 {
-                    handler.OnError(notificationError);
+                    handler.OnError(reserved.Error);
                 }
                 catch { }
             }
@@ -218,20 +225,24 @@ namespace Surfus.Shell
             return tcs.Task;
         }
 
-        private static async Task CompleteOnCloseAsync(Func<ValueTask> onClose, TaskCompletionSource tcs)
+        // Run the user callback off the teardown thread so it cannot block reserved error delivery.
+        private static Task CompleteOnCloseAsync(Func<ValueTask> onClose, TaskCompletionSource tcs)
         {
-            var previous = InCloseCallback.Value;
-            InCloseCallback.Value = true;
-            try
+            return Task.Run(async () =>
             {
-                await onClose().ConfigureAwait(false);
-            }
-            catch { }
-            finally
-            {
-                InCloseCallback.Value = previous;
-                tcs.TrySetResult();
-            }
+                var previous = InCloseCallback.Value;
+                InCloseCallback.Value = true;
+                try
+                {
+                    await onClose().ConfigureAwait(false);
+                }
+                catch { }
+                finally
+                {
+                    InCloseCallback.Value = previous;
+                    tcs.TrySetResult();
+                }
+            });
         }
 
         private async ValueTask InvokeOnCloseOnceAsync()
@@ -397,9 +408,10 @@ namespace Surfus.Shell
                     _sshClientState = State.Error;
                 }
             }
+            var notification = ReserveHandlerError(error);
             FailWriteGate(error);
             _closeCts.Cancel();
-            NotifyHandlersOfError(error);
+            InvokeHandlerError(notification);
         }
 
         private void ThrowIfWriteUnavailable()
@@ -426,13 +438,18 @@ namespace Surfus.Shell
                 }
             }
             FailWriteGate(error);
-            NotifyHandlersOfError(error);
+            // Cancellation from connection teardown must not mask the teardown's own error.
+            var notification =
+                error is not OperationCanceledException || !_closeCts.IsCancellationRequested
+                    ? ReserveHandlerError(error)
+                    : null;
             _closeCts.Cancel();
             try
             {
                 _stream?.Dispose();
             }
             catch { }
+            InvokeHandlerError(notification);
             InvokeOnCloseBestEffort();
         }
 
@@ -731,9 +748,9 @@ namespace Surfus.Shell
             }
             finally
             {
-                _closeCts.Cancel();
+                var notification = ReserveHandlerError(loopError);
                 FailWriteGate(loopError ?? new SshException("Connection closed."));
-                NotifyHandlersOfError(loopError);
+                _closeCts.Cancel();
                 DisposeKeyExchanger();
                 lock (_lifecycleLock)
                 {
@@ -753,7 +770,11 @@ namespace Surfus.Shell
                         _stream?.Dispose();
                     }
                     catch { }
+                }
 
+                InvokeHandlerError(notification);
+                if (loopError != null)
+                {
                     InvokeOnCloseBestEffort();
                 }
             }
@@ -1224,9 +1245,9 @@ namespace Surfus.Shell
             {
                 _sshClientState = State.Closed;
             }
+            var notification = ReserveHandlerError(null);
             _closeCts.Cancel();
             FailWriteGate(new SshException("The client has been closed."));
-            NotifyHandlersOfError(null);
 
             try
             {
@@ -1234,6 +1255,7 @@ namespace Surfus.Shell
             }
             catch { }
 
+            InvokeHandlerError(notification);
             DisposeDisposablesBestEffort();
             DisposeAuthentication();
             DisposeKeyExchanger();
@@ -1380,9 +1402,9 @@ namespace Surfus.Shell
                     connectCompletion = _connectCompletion;
                     awaitConnect = _stream != null && connectCompletion != null;
                 }
+                var notification = ReserveHandlerError(null);
                 _closeCts.Cancel();
                 FailWriteGate(new SshException("The client is closing."));
-                NotifyHandlersOfError(null);
 
                 // Stop in-flight I/O first: disposing the stream aborts reads and writes that ignore
                 // cancellation, so tracked resources finish disposing instead of waiting on them.
@@ -1391,6 +1413,8 @@ namespace Surfus.Shell
                     _stream?.Dispose();
                 }
                 catch { }
+
+                InvokeHandlerError(notification);
 
                 // Auth and key exchange disposal cancel any saturated inbox delivery holding the read loop.
                 DisposeAuthentication();
