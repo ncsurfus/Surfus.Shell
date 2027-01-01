@@ -23,7 +23,7 @@ namespace Surfus.Shell.Signing
                 RsaParameters = new RSAParameters { Exponent = exponent, Modulus = modulus };
                 KeySize = modulus.Length * 8;
             }
-            catch (Exception ex) when (ex is ArgumentException or IndexOutOfRangeException)
+            catch (Exception ex) when (ex is SshException or ArgumentException or IndexOutOfRangeException)
             {
                 throw new SshException("Malformed ssh-rsa public key.", ex);
             }
@@ -50,7 +50,7 @@ namespace Surfus.Shell.Signing
                 rsaService.ImportParameters(RsaParameters);
                 return rsaService.VerifyData(data, sigData, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
             }
-            catch (Exception ex) when (ex is ArgumentException or IndexOutOfRangeException or CryptographicException)
+            catch (Exception ex) when (ex is SshException or ArgumentException or IndexOutOfRangeException or CryptographicException)
             {
                 return false;
             }

@@ -5,7 +5,7 @@ namespace Surfus.Shell.MessageViews.UserAuth;
 
 /// <summary>
 /// Zero-copy view of SSH_MSG_USERAUTH_FAILURE.
-/// Short payloads are tolerated so peers sending empty failures still parse.
+/// Malformed payloads yield empty methods and PartialSuccess = false.
 /// </summary>
 internal readonly ref struct UserAuthFailureView
 {
@@ -15,17 +15,22 @@ internal readonly ref struct UserAuthFailureView
     public UserAuthFailureView(ReadOnlySpan<byte> payload)
     {
         var reader = new SpanReader(payload);
-        if (reader.Remaining >= 4)
-        {
-            var rawLength = reader.ReadUInt32();
-            var length = rawLength > (uint)reader.Remaining ? reader.Remaining : (int)rawLength;
-            AllowedMethods = new SshNameList(reader.ReadBytes(length));
-        }
-        else
+        if (reader.Remaining < 5)
         {
             AllowedMethods = default;
+            PartialSuccess = false;
+            return;
         }
 
-        PartialSuccess = reader.Remaining > 0 && reader.ReadByte() != 0;
+        var rawLength = reader.ReadUInt32();
+        if (rawLength > (uint)(reader.Remaining - 1))
+        {
+            AllowedMethods = default;
+            PartialSuccess = false;
+            return;
+        }
+
+        AllowedMethods = new SshNameList(reader.ReadBytes((int)rawLength));
+        PartialSuccess = reader.ReadByte() != 0;
     }
 }

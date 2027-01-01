@@ -29,6 +29,11 @@ internal readonly ref struct ChannelRequestView
     {
         get
         {
+            if (RequestData.Length < 4)
+            {
+                throw new Exceptions.SshException("Malformed exit-status request: expected 4-byte status");
+            }
+
             var reader = new SpanReader(RequestData);
             return reader.ReadUInt32();
         }

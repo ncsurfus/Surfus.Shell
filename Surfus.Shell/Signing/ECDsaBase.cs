@@ -38,7 +38,7 @@ namespace Surfus.Shell.Signing
                 };
                 KeySize = x.Length * 8;
             }
-            catch (Exception ex) when (ex is ArgumentException or IndexOutOfRangeException)
+            catch (Exception ex) when (ex is SshException or ArgumentException or IndexOutOfRangeException)
             {
                 throw new SshException($"Malformed {Name} public key.", ex);
             }
@@ -85,7 +85,7 @@ namespace Surfus.Shell.Signing
                 using var ecdsa = ECDsa.Create(Parameters);
                 return ecdsa.VerifyData(data, rsSignature, HashName);
             }
-            catch (Exception ex) when (ex is ArgumentException or IndexOutOfRangeException or CryptographicException)
+            catch (Exception ex) when (ex is SshException or ArgumentException or IndexOutOfRangeException or CryptographicException)
             {
                 return false;
             }

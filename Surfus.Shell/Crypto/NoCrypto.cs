@@ -44,11 +44,11 @@ namespace Surfus.Shell.Crypto
             CancellationToken cancellationToken
         )
         {
-            var blockSize = CipherBlockSize;
+            var blockSize = Math.Max(8, CipherBlockSize);
 
             // Read the first block to get the packet length.
             var firstBlock = ArrayPool<byte>.Shared.Rent(blockSize);
-            uint sshPacketSize;
+            byte[]? buffer = null;
             try
             {
                 var pos = 0;
@@ -61,15 +61,21 @@ namespace Surfus.Shell.Crypto
                     }
                     pos += bytesRead;
                 }
-                sshPacketSize = BinaryPrimitives.ReadUInt32BigEndian(firstBlock.AsSpan(0));
+                var sshPacketSize = (int)BinaryPrimitives.ReadUInt32BigEndian(firstBlock.AsSpan(0));
 
                 if (sshPacketSize > 35000)
                 {
                     throw new SshException("Invalid message sent, packet was too large!");
                 }
 
-                int bufferLength = (int)(4 + 4 + sshPacketSize + hmacSize);
-                var buffer = ArrayPool<byte>.Shared.Rent(bufferLength);
+                // RFC 4253 section 6: length field + body must align to blockSize, body holds pad length + >=4 pad + type byte.
+                if (sshPacketSize < 6 || (isEtm ? sshPacketSize % blockSize : (sshPacketSize + 4) % blockSize) != 0)
+                {
+                    throw new SshException("Invalid message sent, packet length is malformed!");
+                }
+
+                int bufferLength = 4 + 4 + sshPacketSize + hmacSize;
+                buffer = ArrayPool<byte>.Shared.Rent(bufferLength);
 
                 ByteWriter.WriteUint(buffer.AsSpan(0), packetSequenceNumber);
                 // Copy the full first block (length + start of body) into the buffer.
@@ -79,7 +85,10 @@ namespace Surfus.Shell.Crypto
                 // Read the rest of the packet.
                 while (bufferPosition < bufferLength)
                 {
-                    var bytesRead = await stream.ReadAsync(buffer.AsMemory(bufferPosition, bufferLength - bufferPosition), cancellationToken);
+                    var bytesRead = await stream.ReadAsync(
+                        buffer.AsMemory(bufferPosition, bufferLength - bufferPosition),
+                        cancellationToken
+                    );
                     if (bytesRead == 0)
                     {
                         throw new SshException("Connection closed.");
@@ -87,11 +96,17 @@ namespace Surfus.Shell.Crypto
                     bufferPosition += bytesRead;
                 }
 
-                return new SshPacket(buffer, 4, bufferLength - 4 - hmacSize, pooled: true);
+                var packet = new SshPacket(buffer, 4, bufferLength - 4 - hmacSize, pooled: true);
+                buffer = null;
+                return packet;
             }
             finally
             {
                 ArrayPool<byte>.Shared.Return(firstBlock);
+                if (buffer != null)
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
+                }
             }
         }
 

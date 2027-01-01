@@ -11,6 +11,7 @@ namespace Surfus.Shell
 {
     internal class SshAuthentication : IMessageHandler, IDisposable
     {
+        private const int MaxInfoRequestRounds = 20;
         private readonly Func<ReadOnlyMemory<byte>> _getSessionIdentifier;
         private readonly SshMessageInbox _inbox = new();
         private bool _serviceAccepted;
@@ -91,8 +92,10 @@ namespace Surfus.Shell
 
             await _inbox.SendAsync(request, cancellationToken).ConfigureAwait(false);
 
+            var infoRequestRounds = 0;
             while (true)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 using var msg = await ReadAuthMessageAsync(cancellationToken).ConfigureAwait(false);
 
                 switch (msg.Type)
@@ -120,6 +123,12 @@ namespace Surfus.Shell
                         throw new SshInvalidCredentials(failure.AllowedMethods.ToStringArray());
 
                     case MessageType.SSH_MSG_USERAUTH_INFO_REQUEST:
+                        // Zero-prompt requests are auto-answered without user callbacks, so bound total rounds.
+                        if (++infoRequestRounds > MaxInfoRequestRounds)
+                        {
+                            throw new SshAuthenticationException("Server exceeded the maximum number of authentication prompt rounds.");
+                        }
+
                         IClientMessage? response;
                         try
                         {
@@ -160,13 +169,28 @@ namespace Surfus.Shell
         {
             while (true)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var msg = await _inbox.ReadAsync(cancellationToken).ConfigureAwait(false);
 
                 if (msg.Type == MessageType.SSH_MSG_USERAUTH_BANNER)
                 {
-                    var banner = new MessageViews.UserAuth.UserAuthBannerView(msg.Payload);
-                    OnBanner?.Invoke(banner.Message.ToString());
+                    string? bannerText = null;
+                    try
+                    {
+                        var banner = new MessageViews.UserAuth.UserAuthBannerView(msg.Payload);
+                        bannerText = banner.Message.ToString();
+                    }
+                    catch (SshException)
+                    {
+                        // A malformed banner carries no auth result; ignore it and keep reading.
+                    }
                     msg.Dispose();
+
+                    if (bannerText != null)
+                    {
+                        OnBanner?.Invoke(bannerText);
+                    }
+
                     continue;
                 }
 
