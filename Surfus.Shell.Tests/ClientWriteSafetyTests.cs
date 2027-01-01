@@ -109,6 +109,7 @@ public class ClientWriteSafetyTests
         var stream = new FakeTransportStream(Encoding.ASCII.GetBytes("SSH-2.0-TestServer\r\n"));
         await using var client = new SshClient(stream);
         await Assert.ThrowsAnyAsync<Exception>(() => client.ConnectAsync(Timeout()));
+        stream = AttachFreshTransport(client);
 
         var sequenceBefore = client.ConnectionInfo.OutboundPacketSequence;
         var writesBefore = stream.WriteCount;
@@ -134,6 +135,7 @@ public class ClientWriteSafetyTests
         var stream = new FakeTransportStream(Encoding.ASCII.GetBytes("SSH-2.0-TestServer\r\n"));
         await using var client = new SshClient(stream);
         await Assert.ThrowsAnyAsync<Exception>(() => client.ConnectAsync(Timeout()));
+        stream = AttachFreshTransport(client);
 
         await client.WriteMessageAsync(new NewKeys(), CancellationToken.None).WaitAsync(Timeout());
         await client.WriteMessageAsync(new NewKeysComplete { Failed = true }, CancellationToken.None).WaitAsync(Timeout());
@@ -147,6 +149,16 @@ public class ClientWriteSafetyTests
 
     private static SshClient.State GetState(SshClient client) =>
         (SshClient.State)typeof(SshClient).GetField("_sshClientState", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(client)!;
+
+    // Failed connects dispose the transport; these white-box tests still exercise writes over a fresh stream.
+    private static FakeTransportStream AttachFreshTransport(SshClient client)
+    {
+        var transport = new FakeTransportStream(Array.Empty<byte>());
+        typeof(SshClient)
+            .GetField("_stream", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .SetValue(client, new TransportReadStream(transport));
+        return transport;
+    }
 
     private sealed class RecordingHandler : IMessageHandler
     {
