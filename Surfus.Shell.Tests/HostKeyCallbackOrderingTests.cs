@@ -166,6 +166,106 @@ public sealed class HostKeyCallbackOrderingTests
     }
 
     [Fact]
+    public async Task Ecdh_EmptyServerPoint_ThrowsSshExceptionWithoutCallbackOrCertificate() =>
+        await AssertEcdhMalformedPointRejectedAsync(Array.Empty<byte>());
+
+    [Fact]
+    public async Task Ecdh_TruncatedServerPoint_ThrowsSshExceptionWithoutCallbackOrCertificate() =>
+        await AssertEcdhMalformedPointRejectedAsync(new byte[] { 0x04, 0x01, 0x02 });
+
+    [Fact]
+    public async Task Ecdh_WrongCoordinateLengthServerPoint_ThrowsSshExceptionWithoutCallbackOrCertificate() =>
+        await AssertEcdhMalformedPointRejectedAsync(CreateMalformedPoint(31));
+
+    [Theory]
+    [InlineData("ecdh-sha2-nistp256", 32)]
+    [InlineData("ecdh-sha2-nistp384", 48)]
+    [InlineData("ecdh-sha2-nistp521", 66)]
+    public async Task Ecdh_OffCurveServerPoint_ThrowsSshExceptionWithoutCallbackOrCertificate(string kexName, int coordLen)
+    {
+        var (curve, hashName) = kexName switch
+        {
+            "ecdh-sha2-nistp256" => (ECCurve.NamedCurves.nistP256, HashAlgorithmName.SHA256),
+            "ecdh-sha2-nistp384" => (ECCurve.NamedCurves.nistP384, HashAlgorithmName.SHA384),
+            "ecdh-sha2-nistp521" => (ECCurve.NamedCurves.nistP521, HashAlgorithmName.SHA512),
+            _ => throw new ArgumentOutOfRangeException(nameof(kexName))
+        };
+        await AssertEcdhMalformedPointRejectedAsync(CreateOffCurvePoint(coordLen), curve, kexName, hashName);
+    }
+
+    private static byte[] CreateOffCurvePoint(int coordLen)
+    {
+        // Uncompressed marker with X = Y = 1, which is not on any NIST curve.
+        var point = new byte[1 + 2 * coordLen];
+        point[0] = 0x04;
+        point[coordLen] = 0x01;
+        point[2 * coordLen] = 0x01;
+        return point;
+    }
+
+    private static byte[] CreateMalformedPoint(int coordLen)
+    {
+        var point = new byte[1 + 2 * coordLen];
+        point[0] = 0x04;
+        for (var i = 1; i < point.Length; i++)
+        {
+            point[i] = (byte)(i * 31 % 251);
+        }
+        return point;
+    }
+
+    private static Task AssertEcdhMalformedPointRejectedAsync(byte[] qS) =>
+        AssertEcdhMalformedPointRejectedAsync(
+            qS,
+            ECCurve.NamedCurves.nistP256,
+            "ecdh-sha2-nistp256",
+            HashAlgorithmName.SHA256
+        );
+
+    private static async Task AssertEcdhMalformedPointRejectedAsync(
+        byte[] qS,
+        ECCurve curve,
+        string kexName,
+        HashAlgorithmName hashName
+    )
+    {
+        using var rsa = RSA.Create(2048);
+        var hostKey = BuildRsaHostKey(rsa);
+
+        var inbox = new SshMessageInbox { OnSend = (_, _) => Task.CompletedTask };
+        await inbox.DeliverAsync(
+            CreateReply(
+                type: 31,
+                bw =>
+                {
+                    bw.WriteBinaryString(hostKey);
+                    bw.WriteBinaryString(qS);
+                    bw.WriteBinaryString(BuildSignatureBlob(new byte[20]));
+                }
+            )
+        );
+
+        var callbacks = 0;
+        var context = new KexContext(
+            inbox,
+            ClientVersion,
+            ServerVersion,
+            (_, _) =>
+            {
+                callbacks++;
+                return Task.FromResult(true);
+            },
+            new SshAlgorithms()
+        );
+        var kex = new EcdhKeyExchange(context, NewKexResult(kexName), curve, hashName);
+
+        await Assert.ThrowsAsync<SshException>(() => kex.ExchangeAsync(CancellationToken.None));
+        Assert.Equal(0, callbacks);
+        Assert.True(context.ServerCertificate.IsEmpty);
+        Assert.Equal(0, context.ServerCertificateSize);
+    }
+
+    [Fact]
     public async Task Dh_GarbageSignature_DoesNotInvokeCallbackOrSetCertificate()
     {
         using var rsa = RSA.Create(2048);

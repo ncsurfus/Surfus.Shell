@@ -63,28 +63,44 @@ namespace Surfus.Shell.KeyExchange.Ecdh
 
             // Parse server's public key (uncompressed point)
             var qS = serverPublicKey.AsSpan();
-            if (qS.Length < 3 || qS.Length % 2 == 0 || qS[0] != 0x04)
+            var coordLen = ecParams.Q.X!.Length;
+            if (qS.Length != 1 + 2 * coordLen || qS[0] != 0x04)
             {
                 throw new SshException("Server ECDH public key is not in uncompressed format.");
             }
 
-            var coordLen = (qS.Length - 1) / 2;
-            var serverParams = new ECParameters
+            byte[] sharedSecret;
+            try
             {
-                Curve = _curve,
-                Q = new ECPoint
+                var serverParams = new ECParameters
                 {
-                    X = qS.Slice(1, coordLen).ToArray(),
-                    Y = qS.Slice(1 + coordLen, coordLen).ToArray()
-                }
-            };
+                    Curve = _curve,
+                    Q = new ECPoint
+                    {
+                        X = qS.Slice(1, coordLen).ToArray(),
+                        Y = qS.Slice(1 + coordLen, coordLen).ToArray()
+                    }
+                };
+                serverParams.Validate();
 
-            using var serverKey = ECDiffieHellman.Create(serverParams);
-            var sharedSecret = ecdh.DeriveRawSecretAgreement(serverKey.PublicKey);
+                using var serverKey = ECDiffieHellman.Create(serverParams);
+                sharedSecret = ecdh.DeriveRawSecretAgreement(serverKey.PublicKey);
+            }
+            catch (Exception ex) when (ex is CryptographicException or ArgumentException)
+            {
+                throw new SshException("Server ECDH public key is invalid.", ex);
+            }
 
             // Shared secret K is an mpint (strip leading zeros, ensure positive)
-            var k = new BigInt(new BigInteger(sharedSecret, isUnsigned: true, isBigEndian: true));
-            CryptographicOperations.ZeroMemory(sharedSecret);
+            BigInt k;
+            try
+            {
+                k = new BigInt(new BigInteger(sharedSecret, isUnsigned: true, isBigEndian: true));
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(sharedSecret);
+            }
 
             var signingAlgorithm = _context.Algorithms.CreateSigner(
                 _kexInitExchangeResult.ServerHostKeyAlgorithm,

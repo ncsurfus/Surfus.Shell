@@ -43,7 +43,8 @@ namespace Surfus.Shell.Crypto.AesCtr
             }
 
             _symmetricAlgorithm = symmetricAlgorithm;
-            _counter = counter;
+            // Each transform advances its own counter; callers may reuse the same IV array for both directions.
+            _counter = (byte[])counter.Clone();
             _xorMask = Array.Empty<byte>();
             _xorMaskIndex = 0;
             _xorMaskLength = 0;
@@ -139,6 +140,7 @@ namespace Surfus.Shell.Crypto.AesCtr
         public void Dispose()
         {
             CryptographicOperations.ZeroMemory(_xorMask);
+            CryptographicOperations.ZeroMemory(_counter);
             _xorMask = Array.Empty<byte>();
             _xorMaskIndex = 0;
             _xorMaskLength = 0;

@@ -122,6 +122,34 @@ public class AesGcmReceiveTests
         }
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    public async Task ReadPacketAsync_PacketLengthBelowMinimum_ThrowsSshException(int packetSize)
+    {
+        var (key, iv) = CreateCredentials();
+        using var sender = CreateCrypto(key, iv);
+        using var receiver = CreateCrypto(key, iv);
+        var body = new byte[packetSize];
+        if (packetSize > 0)
+        {
+            body[0] = 4;
+        }
+        var wire = new byte[4 + packetSize + TagSize];
+        BinaryPrimitives.WriteUInt32BigEndian(wire.AsSpan(0), (uint)packetSize);
+        body.CopyTo(wire.AsSpan(4));
+        sender.Encrypt(wire, 0, 4 + packetSize);
+
+        var ex = await Assert.ThrowsAsync<SshException>(() =>
+            receiver.ReadPacketAsync(new MemoryStream(wire), 0, 0, false, CancellationToken.None)
+        );
+        Assert.Contains("malformed", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
     private sealed class RecordingStream : MemoryStream
     {
         public RecordingStream(byte[] wire)
