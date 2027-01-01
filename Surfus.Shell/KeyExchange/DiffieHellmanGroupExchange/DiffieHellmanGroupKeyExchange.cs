@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Numerics;
 using System.Security.Cryptography;
 using System.Threading;
@@ -6,7 +7,6 @@ using System.Threading.Tasks;
 using Surfus.Shell.Exceptions;
 using Surfus.Shell.Messages;
 using Surfus.Shell.Messages.KeyExchange.DiffieHellmanGroup;
-using Surfus.Shell.Signing;
 
 namespace Surfus.Shell.KeyExchange.DiffieHellmanGroupExchange
 {
@@ -45,10 +45,15 @@ namespace Surfus.Shell.KeyExchange.DiffieHellmanGroupExchange
         /// </summary>
         private readonly KexContext _context;
 
-        /// <summary>
-        /// The signing algorithm.
-        /// </summary>
-        private Signer? _signingAlgorithm;
+        private const int MaxCachedGroups = 64;
+        private static readonly object GroupCacheLock = new();
+        private static readonly List<(BigInteger P, BigInteger G)> VerifiedGroups = new();
+
+        // Fixed prime bases for Miller-Rabin; 16 rounds keep uncached group checks bounded.
+        private static readonly int[] MillerRabinBases =
+        [
+            2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53
+        ];
 
         /// <summary>
         /// Initializes a new instance of the <see cref="DiffieHellmanGroupKeyExchange"/> class.
@@ -117,7 +122,7 @@ namespace Surfus.Shell.KeyExchange.DiffieHellmanGroupExchange
             var g = new BigInt(dhgGroupView.G);
 
             // Validate server-provided DH group parameters
-            if (p.BigInteger.GetBitLength() < 2048)
+            if (p.BigInteger.Sign <= 0 || p.BigInteger.GetBitLength() < 2048)
             {
                 throw new SshException("Server DH group P is too small (must be at least 2048 bits).");
             }
@@ -125,7 +130,7 @@ namespace Surfus.Shell.KeyExchange.DiffieHellmanGroupExchange
             {
                 throw new SshException("Server DH group P is too large (must be at most 8192 bits).");
             }
-            if (p.BigInteger % 2 == 0)
+            if (p.BigInteger.IsEven)
             {
                 throw new SshException("Server DH group P must be odd.");
             }
@@ -133,6 +138,8 @@ namespace Surfus.Shell.KeyExchange.DiffieHellmanGroupExchange
             {
                 throw new SshException("Server DH group G is out of valid range.");
             }
+
+            ValidateSafePrimeGroup(p.BigInteger, g.BigInteger, cancellationToken);
 
             // Generate random number 'x'.
             var x = GenerateRandomBigInteger(1, (p.BigInteger - 1) / 2);
@@ -150,8 +157,8 @@ namespace Surfus.Shell.KeyExchange.DiffieHellmanGroupExchange
             var f = new BigInt(replyView.F);
             var hSignature = replyView.HSignature.ToArray();
 
-            // Verify 'F' is in the range of [1, p-1]
-            if (f.BigInteger < 1 || f.BigInteger > p.BigInteger - 1)
+            // Verify 'F' is in the range 1 < f < p - 1 (RFC 4253 §8).
+            if (f.BigInteger <= 1 || f.BigInteger >= p.BigInteger - 1)
             {
                 throw new SshException("Invalid 'F' from server!");
             }
@@ -160,18 +167,10 @@ namespace Surfus.Shell.KeyExchange.DiffieHellmanGroupExchange
             var k = new BigInt(BigInteger.ModPow(f.BigInteger, x, p.BigInteger));
 
             // Prepare the signing algorithm from the servers public key.
-            _signingAlgorithm = _context.Algorithms.CreateSigner(
+            var signingAlgorithm = _context.Algorithms.CreateSigner(
                 _kexInitExchangeResult.ServerHostKeyAlgorithm,
                 serverHostKey
             );
-
-            _context.ServerCertificate = serverHostKey;
-            _context.ServerCertificateSize = _signingAlgorithm.KeySize;
-
-            if (_context.HostKeyCallback != null && !await _context.HostKeyCallback(serverHostKey, cancellationToken).ConfigureAwait(false))
-            {
-                throw new SshException("Rejected Host Key.");
-            }
 
             // Generate 'H', the computed hash.
             var totalBytes =
@@ -207,13 +206,97 @@ namespace Surfus.Shell.KeyExchange.DiffieHellmanGroupExchange
 
             var h = Hash(byteWriter.Bytes);
 
-            // Use the signing algorithm to verify the data sent by the server is correct.
-            if (!_signingAlgorithm.VerifySignature(h, hSignature))
+            // Verify proof of possession before invoking trust callbacks that may persist or prompt.
+            if (!signingAlgorithm.VerifySignature(h, hSignature))
             {
                 throw new SshException("Invalid Host Signature.");
             }
 
+            if (_context.HostKeyCallback != null && !await _context.HostKeyCallback(serverHostKey, cancellationToken).ConfigureAwait(false))
+            {
+                throw new SshException("Rejected Host Key.");
+            }
+
+            _context.ServerCertificate = serverHostKey;
+            _context.ServerCertificateSize = signingAlgorithm.KeySize;
+
             return new KeyExchangeResult(h, k);
+        }
+
+        private static void ValidateSafePrimeGroup(BigInteger p, BigInteger g, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (GroupCacheLock)
+            {
+                if (VerifiedGroups.Contains((p, g)))
+                {
+                    return;
+                }
+            }
+
+            // With p = 2q + 1 both prime and 1 < g < p - 1, g's multiplicative order is q or 2q, never small.
+            // Only verified groups are cached, and the cache holds at most MaxCachedGroups entries.
+            if (!IsProbablePrime(p, cancellationToken) || !IsProbablePrime((p - 1) >> 1, cancellationToken))
+            {
+                throw new SshException("Server DH group P is not a safe prime.");
+            }
+
+            lock (GroupCacheLock)
+            {
+                if (!VerifiedGroups.Contains((p, g)))
+                {
+                    while (VerifiedGroups.Count >= MaxCachedGroups)
+                    {
+                        VerifiedGroups.RemoveAt(0);
+                    }
+                    VerifiedGroups.Add((p, g));
+                }
+            }
+        }
+
+        private static bool IsProbablePrime(BigInteger n, CancellationToken cancellationToken)
+        {
+            if (n < 3 || n.IsEven)
+            {
+                return n == 2;
+            }
+
+            var d = n - 1;
+            var s = 0;
+            while (d.IsEven)
+            {
+                d >>= 1;
+                s++;
+            }
+
+            foreach (var baseValue in MillerRabinBases)
+            {
+                // ModPow cannot be interrupted mid-call, so honor cancellation between bases.
+                cancellationToken.ThrowIfCancellationRequested();
+                var x = BigInteger.ModPow(new BigInteger(baseValue), d, n);
+                if (x.IsOne || x == n - 1)
+                {
+                    continue;
+                }
+
+                var composite = true;
+                for (var r = 1; r < s; r++)
+                {
+                    x = BigInteger.ModPow(x, new BigInteger(2), n);
+                    if (x == n - 1)
+                    {
+                        composite = false;
+                        break;
+                    }
+                }
+
+                if (composite)
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
     }
 }

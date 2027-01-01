@@ -86,6 +86,9 @@ namespace Surfus.Shell
         private readonly object _handlersLock = new();
         private ImmutableList<IMessageHandler> _messageHandlers = ImmutableList.Create<IMessageHandler>();
 
+        // Touched only by the read loop; true between receiving KEXINIT and NEWKEYS under strict KEX.
+        private bool _strictKexWindowOpen;
+
         /// <summary>
         /// Registers a message handler. Automatically wires OnSend to WriteMessageAsync.
         /// Returns a disposable that unregisters it.
@@ -363,6 +366,8 @@ namespace Surfus.Shell
 
         /// <summary>
         /// When set, calls this callback function to determine if the host key is valid and if the connection should continue.
+        /// When null (the default), all host keys are accepted. Invoked only after the server signature over the exchange hash is verified.
+        /// Use <see cref="KnownHosts.CreateCallback"/> for OpenSSH known_hosts verification.
         /// </summary>
         public Func<ReadOnlyMemory<byte>, CancellationToken, Task<bool>>? HostKeyCallback { get; init; }
 
@@ -797,6 +802,26 @@ namespace Surfus.Shell
                         break;
                 }
 
+                if (messageEvent.Type == MessageType.SSH_MSG_KEXINIT)
+                {
+                    var serverKexInit = new MessageViews.KeyExchange.KexInitView(messageEvent.Payload);
+                    // OpenSSH sends kex-strict-s only in the initial KEXINIT, so strict mode latches for the session.
+                    if (serverKexInit.KexAlgorithms.Contains("kex-strict-s-v00@openssh.com"u8))
+                    {
+                        ConnectionInfo.StrictKeyExchange = true;
+                    }
+                    _strictKexWindowOpen = ConnectionInfo.StrictKeyExchange;
+                }
+                else if (_strictKexWindowOpen)
+                {
+                    var typeId = (int)messageEvent.Type;
+                    // OpenSSH strict KEX allows only DISCONNECT and KEX messages (20-49) between KEXINIT and NEWKEYS.
+                    if (typeId != (int)MessageType.SSH_MSG_DISCONNECT && (typeId < 20 || typeId > 49))
+                    {
+                        throw new SshException($"Unexpected message type {typeId} during strict key exchange.");
+                    }
+                }
+
                 // Deliver to registered message handlers. Short-circuit if a handler claims the message.
                 var claimed = false;
                 var handlers = _messageHandlers;
@@ -815,6 +840,12 @@ namespace Surfus.Shell
                 {
                     var applyReadCrypto = await ConnectionInfo.KeyExchanger!.GetNewReadKeysAsync(cancellationToken).ConfigureAwait(false);
                     applyReadCrypto();
+                    if (ConnectionInfo.StrictKeyExchange)
+                    {
+                        // Reset after the sequence increment and crypto switch; NEWKEYS itself used old keys and sequence.
+                        ConnectionInfo.InboundPacketSequence = 0;
+                    }
+                    _strictKexWindowOpen = false;
                 }
 
                 // If nobody claimed the message, dispose it (returns buffer to pool).
@@ -918,6 +949,11 @@ namespace Surfus.Shell
                     await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
                     ConnectionInfo.OutboundPacketSequence =
                         ConnectionInfo.OutboundPacketSequence != uint.MaxValue ? ConnectionInfo.OutboundPacketSequence + 1 : 0;
+                    if (message is NewKeys && ConnectionInfo.StrictKeyExchange)
+                    {
+                        // Still inside _writeSemaphore and after the increment above, so the reset is not clobbered.
+                        ConnectionInfo.OutboundPacketSequence = 0;
+                    }
 
                     // A successful NewKeys holds the semaphore until NewKeysComplete releases it.
                     newKeysWritten = message is NewKeys;

@@ -23,7 +23,13 @@ dotnet add package Surfus.Shell
 ## Quick Start
 
 ```csharp
-await using var client = new SshClient("192.168.1.1");
+var host = "192.168.1.1";
+await using var client = new SshClient(host, 22)
+{
+    // Opt-in host key verification against ~/.ssh/known_hosts (default addNewHosts: false).
+    HostKeyCallback = KnownHosts.CreateCallback(host, port: 22),
+};
+
 await client.ConnectAsync(cancellationToken);
 await client.AuthenticateAsync("admin", "password", cancellationToken);
 
@@ -31,12 +37,18 @@ var terminal = await client.CreateTerminalAsync(cancellationToken);
 await terminal.StandardInput.WriteAsync("show version\n"u8.ToArray(), cancellationToken);
 ```
 
+> **Note:** For compatibility, `HostKeyCallback` defaults to `null`, which accepts any host key (insecure against man-in-the-middle attacks). Always set `HostKeyCallback` using `KnownHosts.CreateCallback` or your own verification callback in production. Key exchange supports OpenSSH strict key exchange automatically when the server offers it; algorithm defaults include legacy options for older devices and can be narrowed via `client.Algorithms`.
+
 ## Examples
 
 ### Connect and Authenticate
 
 ```csharp
-await using var client = new SshClient("host", 22);
+const string host = "host";
+await using var client = new SshClient(host, 22)
+{
+    HostKeyCallback = KnownHosts.CreateCallback(host, port: 22),
+};
 await client.ConnectAsync(ct);
 
 // Password authentication
@@ -148,14 +160,46 @@ await scp.DownloadAsync("/remote/file.txt", "/local/file.txt", ct);
 
 ### Host Key Verification
 
+`HostKeyCallback` is `null` by default and accepts any host key so existing applications keep working. This is insecure by default: an active attacker on the network can present their own key and read credentials sent over the connection. Set `HostKeyCallback` explicitly. The callback runs only after the server has proven possession of the host private key by signing the exchange hash.
+
+`KnownHosts` checks the presented `K_S` host key blob against an OpenSSH `known_hosts` file (default `~/.ssh/known_hosts`, or pass `knownHostsPath` to override it):
+
 ```csharp
-var client = new SshClient("host")
+const string host = "example.com";
+const int port = 22;
+
+await using var client = new SshClient(host, (ushort)port)
 {
-    HostKeyCallback = async (hostKey, ct) =>
-    {
-        // Verify the host key and return true to accept
-        return true;
-    }
+    // addNewHosts defaults to false: only keys already present in known_hosts are accepted.
+    HostKeyCallback = KnownHosts.CreateCallback(
+        host,
+        port: port,
+        addNewHosts: false,
+        knownHostsPath: null // null uses ~/.ssh/known_hosts
+    ),
+};
+```
+
+With `addNewHosts: true`, an unknown host's key is appended to `known_hosts` on first connection (trust on first use, which cannot detect a man-in-the-middle on that very first connection):
+
+```csharp
+HostKeyCallback = KnownHosts.CreateCallback("example.com", 22, addNewHosts: true);
+```
+
+Rules and limits:
+
+- Matching uses the `K_S` key blob bytes and the key format name inside the blob (such as `ssh-rsa` or `ecdsa-sha2-nistp256`), not negotiated signature names like `rsa-sha2-256`. Supported key types match library support (RSA and ECDSA; no `ssh-ed25519`).
+- Port 22 matches `hostname` (or bare IPv6 like `2001:db8::1`); non-22 ports match `[hostname]:port` (like `[2001:db8::1]:2222`). Plain host names match case-insensitively and comma-separated aliases and `|1|` HMAC-SHA1 hashed entries are supported (wildcards are not matched). Blank lines, `#` comments, and malformed lines are skipped.
+- `@revoked` entries always reject a matching key, even if another line also matches it. `@cert-authority` (and other non-`@revoked` `@` markers) are ignored: CA public keys are never treated as pinned host keys, and host certificates are not validated.
+- With `addNewHosts: true`, the entry is appended only when the host pattern has no entries yet. If the host already has entries and the presented key does not match, verification returns `false` and the file is not changed. Existing lines are never edited or deleted; appended files get `0600` and `~/.ssh` `0700` on Unix.
+
+You can also call `KnownHosts.VerifyAsync` directly inside your own callback, or write a custom callback:
+
+```csharp
+var client = new SshClient("host", 22)
+{
+    HostKeyCallback = (keyBlob, ct) =>
+        KnownHosts.VerifyAsync("host", 22, keyBlob, addNewHosts: false, cancellationToken: ct),
 };
 ```
 

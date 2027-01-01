@@ -46,6 +46,11 @@ namespace Surfus.Shell
         internal uint OutboundPacketSequence { get; set; }
 
         /// <summary>
+        /// True once OpenSSH strict key exchange has been negotiated (applies to the session, including rekeys).
+        /// </summary>
+        internal volatile bool StrictKeyExchange;
+
+        /// <summary>
         /// The Key Exchanger that sets up a secure connection.
         /// </summary>
         internal SshKeyExchanger? KeyExchanger { get; set; }

@@ -121,8 +121,8 @@ namespace Surfus.Shell.KeyExchange.DiffieHellman
             var hSignature = reply.HSignature.ToArray();
             var f = new BigInt(reply.F);
 
-            // Verify 'F' is in the range of [1, p-1]
-            if (f.BigInteger < 1 || f.BigInteger > P.BigInteger - 1)
+            // Verify 'F' is in the range 1 < f < p - 1 (RFC 4253 §8).
+            if (f.BigInteger <= 1 || f.BigInteger >= P.BigInteger - 1)
             {
                 throw new SshException("Invalid 'F' from server!");
             }
@@ -135,14 +135,6 @@ namespace Surfus.Shell.KeyExchange.DiffieHellman
                 _kexInitExchangeResult.ServerHostKeyAlgorithm,
                 serverHostKey
             );
-
-            _context.ServerCertificate = serverHostKey;
-            _context.ServerCertificateSize = signingAlgorithm.KeySize;
-
-            if (_context.HostKeyCallback != null && !await _context.HostKeyCallback(serverHostKey, cancellationToken).ConfigureAwait(false))
-            {
-                throw new SshException("Rejected Host Key.");
-            }
 
             // Generate 'H', the computed hash.
             var totalBytes =
@@ -167,11 +159,19 @@ namespace Surfus.Shell.KeyExchange.DiffieHellman
 
             var h = Hash(byteWriter.Bytes);
 
-            // Use the signing algorithm to verify the data sent by the server is correct.
+            // Verify proof of possession before invoking trust callbacks that may persist or prompt.
             if (!signingAlgorithm.VerifySignature(h, hSignature))
             {
                 throw new SshException("Invalid Host Signature.");
             }
+
+            if (_context.HostKeyCallback != null && !await _context.HostKeyCallback(serverHostKey, cancellationToken).ConfigureAwait(false))
+            {
+                throw new SshException("Rejected Host Key.");
+            }
+
+            _context.ServerCertificate = serverHostKey;
+            _context.ServerCertificateSize = signingAlgorithm.KeySize;
 
             return new KeyExchangeResult(h, k);
         }
