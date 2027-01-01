@@ -19,10 +19,10 @@ namespace Surfus.Shell.Authentication
     }
 
     /// <summary>
-    /// Authenticates using a private key loaded from PEM format.
+    /// Authenticates using a PEM or OpenSSH private key.
     /// Supports RSA and ECDSA (nistp256/384/521) keys.
     /// </summary>
-    public class PrivateKeyAuth : IAuthMethod
+    public partial class PrivateKeyAuth : IAuthMethod
     {
         // ImportFromEncryptedPem has no cancellation and runs PBKDF2 synchronously, so bound attacker-supplied KDF work.
         private const int MaxPbkdf2Iterations = 2_000_000;
@@ -35,7 +35,7 @@ namespace Surfus.Shell.Authentication
         private readonly byte[] _publicKeyBlob;
 
         /// <summary>
-        /// Creates a PrivateKeyAuth from a PEM-encoded private key string.
+        /// Creates a PrivateKeyAuth from a PEM or OpenSSH private key string.
         /// </summary>
         public PrivateKeyAuth(string pemKey)
         {
@@ -44,7 +44,7 @@ namespace Surfus.Shell.Authentication
         }
 
         /// <summary>
-        /// Creates a PrivateKeyAuth from a PEM-encoded private key with a passphrase.
+        /// Creates a PrivateKeyAuth from a PEM or OpenSSH private key with a passphrase.
         /// </summary>
         public PrivateKeyAuth(string pemKey, string passphrase)
         {
@@ -201,6 +201,11 @@ namespace Surfus.Shell.Authentication
             Func<ECDsa> ecdsaFactory
         )
         {
+            if (pem.Contains("-----BEGIN OPENSSH PRIVATE KEY-----", StringComparison.Ordinal))
+            {
+                return LoadOpenSshKey(pem.AsSpan().Trim(), passphrase, rsaFactory, ecdsaFactory);
+            }
+
             ValidateEncryptedPemPbkdf2Iterations(pem, passphrase);
 
             CryptographicException? passphraseError = null;

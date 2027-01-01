@@ -371,7 +371,7 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         return null;
     }
 
-    private static async Task RunAsync(string command, IReadOnlyList<string> args)
+    internal static async Task RunAsync(string command, IReadOnlyList<string> args)
     {
         var psi = new ProcessStartInfo(command)
         {
