@@ -575,7 +575,7 @@ public class ChannelLifecycleHardeningTests
         typeof(SshClient).GetField("_stream", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(client, stream);
         typeof(SshClient)
             .GetField("_sshClientState", BindingFlags.NonPublic | BindingFlags.Instance)!
-            .SetValue(client, SshClient.State.Connected);
+            .SetValue(client, SshClient.State.Authenticated);
     }
 
     private static MessageType[] GetWrittenTypes(FakeTransportStream stream, int startIndex)
