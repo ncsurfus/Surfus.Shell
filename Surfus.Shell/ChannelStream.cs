@@ -3,7 +3,6 @@ using System.IO;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
-using Surfus.Shell.Exceptions;
 using Surfus.Shell.Messages;
 using Surfus.Shell.MessageViews.Channel;
 
@@ -18,14 +17,16 @@ namespace Surfus.Shell
         internal int MaxBufferSize { get; init; } = 16 * 1024 * 1024;
 
         private readonly Channel<MessageEvent> _channel = Channel.CreateUnbounded<MessageEvent>(
-            new UnboundedChannelOptions { SingleReader = true, SingleWriter = true }
+            new UnboundedChannelOptions { SingleReader = false, SingleWriter = true }
         );
 
+        // Guards _currentEvent, _currentOffset and _bufferedBytes against concurrent release and read. Never held across awaits.
+        private readonly object _sync = new();
         private MessageEvent? _currentEvent;
         private int _currentOffset;
         private long _bufferedBytes;
 
-        internal Func<int, ValueTask>? OnConsumed { get; init; }
+        internal Func<int, CancellationToken, ValueTask>? OnConsumed { get; init; }
 
         internal ChannelStream() { }
 
@@ -41,28 +42,46 @@ namespace Surfus.Shell
 
         /// <summary>
         /// Pushes a MessageEvent containing channel data. The stream takes ownership and
-        /// will dispose the event after the data is fully consumed.
+        /// will dispose the event after the data is fully consumed. Returns false (with the event
+        /// already disposed) if the buffer limit was exceeded, so the caller can close only the channel.
         /// </summary>
-        internal void Push(MessageEvent messageEvent)
+        internal bool Push(MessageEvent messageEvent)
         {
             var dataLength = GetDataLength(messageEvent);
             if (dataLength == 0)
             {
                 messageEvent.Dispose();
-                return;
+                return true;
             }
 
-            if (Interlocked.Add(ref _bufferedBytes, dataLength) > MaxBufferSize)
+            lock (_sync)
             {
-                Interlocked.Add(ref _bufferedBytes, -dataLength);
-                messageEvent.Dispose();
-                throw new SshException("Channel received too much data.");
-            }
+                if (_bufferedBytes + dataLength > MaxBufferSize)
+                {
+                    messageEvent.Dispose();
+                    return false;
+                }
 
-            if (!_channel.Writer.TryWrite(messageEvent))
+                _bufferedBytes += dataLength;
+                if (!_channel.Writer.TryWrite(messageEvent))
+                {
+                    _bufferedBytes -= dataLength;
+                    messageEvent.Dispose();
+                }
+
+                return true;
+            }
+        }
+
+        /// <summary>Releases unread events to return their pooled buffers; completion state is unchanged.</summary>
+        internal void ReleaseBufferedEvents()
+        {
+            lock (_sync)
             {
-                Interlocked.Add(ref _bufferedBytes, -dataLength);
-                messageEvent.Dispose();
+                ReleaseCurrentLocked();
+                while (_channel.Reader.TryRead(out var evt))
+                    evt.Dispose();
+                _bufferedBytes = 0;
             }
         }
 
@@ -74,95 +93,71 @@ namespace Surfus.Shell
 
         private volatile Exception? _error;
 
-        public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         {
             ArgumentNullException.ThrowIfNull(buffer);
             ArgumentOutOfRangeException.ThrowIfNegative(offset);
             ArgumentOutOfRangeException.ThrowIfNegative(count);
             if (offset + count > buffer.Length)
                 throw new ArgumentException("Offset and count exceed buffer length.");
-            if (count == 0) return 0;
+            return ReadCoreAsync(buffer.AsMemory(offset, count), cancellationToken);
+        }
 
-            var totalCopied = CopyFromCurrent(buffer.AsSpan(offset, count));
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            new(ReadCoreAsync(buffer, cancellationToken));
 
-            if (totalCopied == 0)
+        private async Task<int> ReadCoreAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+        {
+            if (buffer.Length == 0)
+                return 0;
+
+            int totalCopied;
+            lock (_sync)
+            {
+                totalCopied = CopyLocked(buffer.Span);
+            }
+
+            while (totalCopied == 0)
             {
                 if (!await _channel.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
                 {
-                    if (_error is { } err) throw err;
+                    if (_error is { } err)
+                        throw err;
                     return 0;
                 }
-                if (!_channel.Reader.TryRead(out var evt))
+
+                lock (_sync)
                 {
-                    if (_error is { } err) throw err;
-                    return 0;
+                    if (_channel.Reader.TryRead(out var evt))
+                    {
+                        _currentEvent = evt;
+                        _currentOffset = 0;
+                        totalCopied = CopyLocked(buffer.Span);
+                    }
                 }
-
-                ReleaseCurrent();
-                _currentEvent = evt;
-                _currentOffset = 0;
-                totalCopied = CopyFromCurrent(buffer.AsSpan(offset, count));
             }
 
-            if (totalCopied > 0)
-            {
-                Interlocked.Add(ref _bufferedBytes, -totalCopied);
-                var handler = OnConsumed;
-                if (handler != null)
-                    await handler(totalCopied).ConfigureAwait(false);
-            }
-
+            var handler = OnConsumed;
+            if (handler != null)
+                await handler(totalCopied, cancellationToken).ConfigureAwait(false);
             return totalCopied;
         }
 
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        // Caller must hold _sync so pooled buffers cannot be returned mid-copy.
+        private int CopyLocked(Span<byte> dest)
         {
-            if (buffer.Length == 0) return 0;
-
-            var totalCopied = CopyFromCurrent(buffer.Span);
-
-            if (totalCopied == 0)
-            {
-                if (!await _channel.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
-                {
-                    if (_error is { } err) throw err;
-                    return 0;
-                }
-                if (!_channel.Reader.TryRead(out var evt))
-                {
-                    if (_error is { } err) throw err;
-                    return 0;
-                }
-
-                ReleaseCurrent();
-                _currentEvent = evt;
-                _currentOffset = 0;
-                totalCopied = CopyFromCurrent(buffer.Span);
-            }
-
-            if (totalCopied > 0)
-            {
-                Interlocked.Add(ref _bufferedBytes, -totalCopied);
-                var handler = OnConsumed;
-                if (handler != null)
-                    await handler(totalCopied).ConfigureAwait(false);
-            }
-
-            return totalCopied;
-        }
-
-        private int CopyFromCurrent(Span<byte> dest)
-        {
-            if (_currentEvent == null || dest.Length == 0) return 0;
+            if (_currentEvent == null || dest.Length == 0)
+                return 0;
 
             var data = GetDataSpan(_currentEvent);
             var remaining = data.Slice(_currentOffset);
             var toCopy = Math.Min(remaining.Length, dest.Length);
             remaining.Slice(0, toCopy).CopyTo(dest);
             _currentOffset += toCopy;
+            _bufferedBytes -= toCopy;
 
             if (_currentOffset >= data.Length)
-                ReleaseCurrent();
+                ReleaseCurrentLocked();
 
             return toCopy;
         }
@@ -191,7 +186,7 @@ namespace Surfus.Shell
                 return new ChannelDataView(payload).Data.Length;
         }
 
-        private void ReleaseCurrent()
+        private void ReleaseCurrentLocked()
         {
             if (_currentEvent != null)
             {
@@ -202,19 +197,21 @@ namespace Surfus.Shell
         }
 
         public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException("Use ReadAsync instead.");
+
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
         public override void Flush() { }
+
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
         public override void SetLength(long value) => throw new NotSupportedException();
 
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
-                ReleaseCurrent();
-                while (_channel.Reader.TryRead(out var evt))
-                    evt.Dispose();
                 Complete();
+                ReleaseBufferedEvents();
             }
             base.Dispose(disposing);
         }

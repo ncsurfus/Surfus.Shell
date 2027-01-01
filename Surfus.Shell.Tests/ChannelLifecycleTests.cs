@@ -28,19 +28,23 @@ public class ChannelLifecycleTests
         var sent = new List<IClientMessage>();
         channel.Inbox.OnSend = (message, _) =>
         {
-            sent.Add(message);
+            lock (sent)
+            {
+                sent.Add(message);
+            }
             return Task.CompletedTask;
         };
 
-        // Queue CHANNEL_OPEN_CONFIRMATION so OpenAsync completes without a network server.
+        // Deliver CHANNEL_OPEN_CONFIRMATION so OpenAsync completes without a network server.
         var confirmation = new byte[16];
         BinaryPrimitives.WriteUInt32BigEndian(confirmation.AsSpan(0), channel.ClientId);
         BinaryPrimitives.WriteUInt32BigEndian(confirmation.AsSpan(4), 7); // server channel id
         BinaryPrimitives.WriteUInt32BigEndian(confirmation.AsSpan(8), 64 * 1024); // peer's receive window
         BinaryPrimitives.WriteUInt32BigEndian(confirmation.AsSpan(12), 32000);
-        await channel.Inbox.DeliverAsync(CreateMessage(MessageType.SSH_MSG_CHANNEL_OPEN_CONFIRMATION, confirmation));
-
-        await channel.OpenAsync(new ChannelOpenSession(channel.ClientId, initialWindowSize), CancellationToken.None);
+        var openTask = channel.OpenAsync(new ChannelOpenSession(channel.ClientId, initialWindowSize), CancellationToken.None);
+        using var confirmEvent = CreateMessage(MessageType.SSH_MSG_CHANNEL_OPEN_CONFIRMATION, confirmation);
+        await ((IMessageHandler)channel).ProcessMessageAsync(confirmEvent);
+        await openTask;
         sent.Clear();
         return (channel, sent);
     }
@@ -75,6 +79,17 @@ public class ChannelLifecycleTests
     public async Task InboundChannelClose_SendsReciprocalCloseOnce()
     {
         var (channel, sent) = await OpenTestChannelAsync();
+        var closeSent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        channel.Inbox.OnSend = (message, _) =>
+        {
+            lock (sent)
+            {
+                sent.Add(message);
+            }
+            if (message is ChannelClose)
+                closeSent.TrySetResult();
+            return Task.CompletedTask;
+        };
 
         var payload = new byte[4];
         BinaryPrimitives.WriteUInt32BigEndian(payload, channel.ClientId);
@@ -82,12 +97,22 @@ public class ChannelLifecycleTests
         Assert.False(await ((IMessageHandler)channel).ProcessMessageAsync(closeEvent));
 
         Assert.False(channel.IsOpen);
-        var close = Assert.IsType<ChannelClose>(Assert.Single(sent));
+
+        // Reciprocal close is dispatched in the background so inbound close never blocks the read loop.
+        await closeSent.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        ChannelClose close;
+        lock (sent)
+        {
+            close = Assert.IsType<ChannelClose>(Assert.Single(sent));
+        }
         Assert.Equal(7u, close.RecipientChannel);
 
         // Disposing after a reciprocal close must not send a second close.
         await channel.DisposeAsync();
-        Assert.Single(sent);
+        lock (sent)
+        {
+            Assert.Single(sent);
+        }
     }
 
     [Theory]
