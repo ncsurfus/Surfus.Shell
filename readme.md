@@ -221,8 +221,8 @@ var client = new SshClient("host")
 For custom channel types or advanced use cases:
 
 ```csharp
-// Open a raw session channel
-var channel = await client.OpenChannelAsync(new ChannelOpenSession(), ct);
+// Open a raw session channel; OpenChannelAsync assigns the sender channel id
+var channel = await client.OpenChannelAsync(new ChannelOpenSession(0), ct);
 
 // Send custom requests
 await channel.RequestAsync(new ChannelRequestSubsystem(channel.ServerId, true, "sftp"), ct);
@@ -241,7 +241,8 @@ await terminal.RequestAsync(ct);
 // Use an existing stream (e.g., over a proxy)
 await using var client = new SshClient(myStream);
 
-// Or use a factory for reconnectable transports
+// Or supply the transport from a factory with an optional close callback.
+// A client connects once; create a new SshClient to reconnect after it closes.
 await using var client = new SshClient(async ct =>
 {
     var tcp = new TcpClient();
