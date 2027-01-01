@@ -40,6 +40,7 @@ func main() {
 	macs := flag.String("macs", "", "comma-separated MACs (empty = all supported)")
 	authorizedKey := flag.String("authorized-key", "", "path to authorized public key file for publickey auth")
 	originatorLog := flag.String("originator-log", "", "path to append direct-tcpip originator address and port")
+	keepAliveMode := flag.String("keepalive-mode", "reply", "global keepalive handling: reply or ignore")
 	flag.Parse()
 
 	signer := generateHostKey(*hostKeyType)
@@ -140,11 +141,11 @@ func main() {
 				continue
 			}
 		}
-		go handleConn(conn, config, *shellMode, *originatorLog)
+		go handleConn(conn, config, *shellMode, *originatorLog, *keepAliveMode)
 	}
 }
 
-func handleConn(conn net.Conn, config *ssh.ServerConfig, shellMode string, originatorLog string) {
+func handleConn(conn net.Conn, config *ssh.ServerConfig, shellMode string, originatorLog string, keepAliveMode string) {
 	defer conn.Close()
 
 	sshConn, chans, reqs, err := ssh.NewServerConn(conn, config)
@@ -154,7 +155,7 @@ func handleConn(conn net.Conn, config *ssh.ServerConfig, shellMode string, origi
 	}
 	defer sshConn.Close()
 
-	go ssh.DiscardRequests(reqs)
+	go handleGlobalRequests(reqs, keepAliveMode)
 
 	for newChannel := range chans {
 		switch newChannel.ChannelType() {
@@ -168,6 +169,25 @@ func handleConn(conn net.Conn, config *ssh.ServerConfig, shellMode string, origi
 			go handleDirectTcpIp(newChannel, originatorLog)
 		default:
 			newChannel.Reject(ssh.UnknownChannelType, "unknown channel type")
+		}
+	}
+}
+
+func handleGlobalRequests(reqs <-chan *ssh.Request, keepAliveMode string) {
+	for req := range reqs {
+		if req.Type == "keepalive@openssh.com" {
+			if keepAliveMode == "ignore" {
+				log.Printf("KEEPALIVE:ignored wantReply=%v", req.WantReply)
+				continue
+			}
+			log.Printf("KEEPALIVE:replied wantReply=%v", req.WantReply)
+			if req.WantReply {
+				req.Reply(false, nil)
+			}
+			continue
+		}
+		if req.WantReply {
+			req.Reply(false, nil)
 		}
 	}
 }

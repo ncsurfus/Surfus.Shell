@@ -10,15 +10,45 @@ namespace Surfus.Shell.Tests;
 public sealed class SshTestServer : IAsyncDisposable
 {
     private readonly Process _process;
+    private readonly StringBuilder _stderr;
 
     public int Port { get; }
     public string HostKeyFingerprint { get; }
 
-    private SshTestServer(Process process, int port, string fingerprint)
+    private SshTestServer(Process process, int port, string fingerprint, StringBuilder stderr)
     {
         _process = process;
         Port = port;
         HostKeyFingerprint = fingerprint;
+        _stderr = stderr;
+    }
+
+    public int CountKeepAlives()
+    {
+        string stderr;
+        lock (_stderr)
+            stderr = _stderr.ToString();
+        var count = 0;
+        var index = 0;
+        while ((index = stderr.IndexOf("KEEPALIVE:", index, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            index += "KEEPALIVE:".Length;
+        }
+        return count;
+    }
+
+    public async Task<bool> WaitForKeepAliveCountAsync(int count, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (true)
+        {
+            if (CountKeepAlives() >= count)
+                return true;
+            if (DateTime.UtcNow >= deadline)
+                return CountKeepAlives() >= count;
+            await Task.Delay(25);
+        }
     }
 
     public static async Task<SshTestServer> StartAsync(
@@ -30,7 +60,8 @@ public sealed class SshTestServer : IAsyncDisposable
         string user = "testuser",
         string pass = "testpass",
         string? authorizedKeyPath = null,
-        string? originatorLogPath = null
+        string? originatorLogPath = null,
+        string keepAliveMode = "reply"
     )
     {
         var serverPath = FindServerBinary();
@@ -52,6 +83,8 @@ public sealed class SshTestServer : IAsyncDisposable
         psi.ArgumentList.Add(user);
         psi.ArgumentList.Add("--pass");
         psi.ArgumentList.Add(pass);
+        psi.ArgumentList.Add("--keepalive-mode");
+        psi.ArgumentList.Add(keepAliveMode);
 
         if (kex != null)
         {
@@ -129,7 +162,7 @@ public sealed class SshTestServer : IAsyncDisposable
             if (port == 0)
                 throw new Exception("Failed to read port from test SSH server");
 
-            return new SshTestServer(process, port, fingerprint);
+            return new SshTestServer(process, port, fingerprint, stderr);
         }
         catch (Exception ex)
         {
