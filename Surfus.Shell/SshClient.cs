@@ -56,11 +56,17 @@ namespace Surfus.Shell
         /// Ensures handlers are notified of a connection error at most once.
         /// </summary>
         private int _handlersNotified;
+        private Exception? _notifiedError;
 
         /// <summary>
-        /// Ensures DisposeAsync tears down only once.
+        /// Serializes connection lifecycle transitions and teardown.
         /// </summary>
-        private int _disposeStarted;
+        private readonly object _lifecycleLock = new();
+
+        private TaskCompletionSource? _connectCompletion;
+        private TaskCompletionSource? _disposeCompletion;
+        private int _authenticating;
+        private Exception? _fatalError;
 
         /// <summary>
         /// Cancellation Token Source that is cancelled when the client is closing.
@@ -81,7 +87,9 @@ namespace Surfus.Shell
         /// Callback invoked once when the client is closed, to clean up the transport.
         /// </summary>
         private Func<ValueTask>? _onCloseAsync;
-        private int _onCloseCalled;
+        private readonly object _onCloseLock = new();
+        private Task? _onCloseTask;
+        private static readonly AsyncLocal<bool> InCloseCallback = new();
 
         private readonly object _handlersLock = new();
         private ImmutableList<IMessageHandler> _messageHandlers = ImmutableList.Create<IMessageHandler>();
@@ -101,13 +109,25 @@ namespace Surfus.Shell
         private HandlerRegistration RegisterMessageHandler(IMessageHandler handler, IAsyncDisposable? disposable)
         {
             handler.OnSend = WriteMessageAsync;
+            bool alreadyNotified;
+            Exception? notifiedError;
             lock (_handlersLock)
             {
                 _messageHandlers = _messageHandlers.Add(handler);
+                alreadyNotified = _handlersNotified != 0;
+                notifiedError = _notifiedError;
             }
             if (disposable != null)
             {
                 AddDisposable(disposable);
+            }
+            if (alreadyNotified)
+            {
+                try
+                {
+                    handler.OnError(notifiedError ?? new Exceptions.SshException("Connection closed."));
+                }
+                catch { }
             }
             return new HandlerRegistration(this, handler, disposable);
         }
@@ -146,51 +166,84 @@ namespace Surfus.Shell
 
         private void NotifyHandlersOfError(Exception? error)
         {
-            if (Interlocked.Exchange(ref _handlersNotified, 1) != 0)
+            ImmutableList<IMessageHandler> handlers;
+            Exception notificationError;
+            lock (_handlersLock)
             {
-                return;
+                if (_handlersNotified != 0)
+                {
+                    return;
+                }
+                _handlersNotified = 1;
+                notificationError = error ?? new Exceptions.SshException("Connection closed.");
+                _notifiedError = notificationError;
+                handlers = _messageHandlers;
             }
-            var handlers = _messageHandlers;
             foreach (var handler in handlers)
             {
                 try
                 {
-                    handler.OnError(error ?? new Exceptions.SshException("Connection closed."));
+                    handler.OnError(notificationError);
                 }
                 catch { }
             }
         }
 
-        private async ValueTask InvokeOnCloseOnceAsync()
+        private Task? StartOnClose()
         {
-            var onClose = _onCloseAsync;
-            if (onClose == null || Interlocked.Exchange(ref _onCloseCalled, 1) != 0)
+            Func<ValueTask>? onClose;
+            TaskCompletionSource? tcs;
+            lock (_onCloseLock)
             {
-                return;
+                if (_onCloseTask != null)
+                {
+                    return _onCloseTask;
+                }
+                onClose = _onCloseAsync;
+                if (onClose == null)
+                {
+                    return null;
+                }
+                tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _onCloseTask = tcs.Task;
             }
+            _ = CompleteOnCloseAsync(onClose, tcs);
+            return tcs.Task;
+        }
+
+        private static async Task CompleteOnCloseAsync(Func<ValueTask> onClose, TaskCompletionSource tcs)
+        {
+            var previous = InCloseCallback.Value;
+            InCloseCallback.Value = true;
             try
             {
                 await onClose().ConfigureAwait(false);
             }
             catch { }
+            finally
+            {
+                InCloseCallback.Value = previous;
+                tcs.TrySetResult();
+            }
+        }
+
+        private async ValueTask InvokeOnCloseOnceAsync()
+        {
+            var task = StartOnClose();
+            if (task == null || InCloseCallback.Value)
+            {
+                return;
+            }
+            await task.ConfigureAwait(false);
         }
 
         private void InvokeOnCloseBestEffort()
         {
-            var onClose = _onCloseAsync;
-            if (onClose == null || Interlocked.Exchange(ref _onCloseCalled, 1) != 0)
+            var task = StartOnClose();
+            if (task != null)
             {
-                return;
+                Observe(task);
             }
-            try
-            {
-                var pending = onClose();
-                if (!pending.IsCompletedSuccessfully)
-                {
-                    Observe(pending.AsTask());
-                }
-            }
-            catch { }
         }
 
         private void DisposeDisposablesBestEffort()
@@ -325,13 +378,55 @@ namespace Surfus.Shell
 
         private void OnKeyExchangeFailed(Exception error)
         {
+            lock (_lifecycleLock)
+            {
+                // A late key-exchange failure must not clear a gate opened after an earlier connection failure.
+                if (_sshClientState == State.Error || _sshClientState == State.Closed)
+                {
+                    return;
+                }
+                if (_sshClientState == State.Connected || _sshClientState == State.Authenticated)
+                {
+                    _sshClientState = State.Error;
+                }
+            }
             FailWriteGate(error);
             _closeCts.Cancel();
-            if (_sshClientState == State.Connected || _sshClientState == State.Authenticated)
-            {
-                _sshClientState = State.Error;
-            }
             NotifyHandlersOfError(error);
+        }
+
+        private void ThrowIfWriteUnavailable()
+        {
+            if (Volatile.Read(ref _isDisposed) != 0)
+            {
+                throw new SshException("The client has been closed.");
+            }
+            var fatal = Volatile.Read(ref _fatalError);
+            if (fatal != null)
+            {
+                throw new SshException("The connection is no longer usable after a failed write.", fatal);
+            }
+        }
+
+        private void PoisonConnection(Exception error)
+        {
+            Interlocked.CompareExchange(ref _fatalError, error, null);
+            lock (_lifecycleLock)
+            {
+                if (_sshClientState != State.Closed)
+                {
+                    _sshClientState = State.Error;
+                }
+            }
+            FailWriteGate(error);
+            NotifyHandlersOfError(error);
+            _closeCts.Cancel();
+            try
+            {
+                _stream?.Dispose();
+            }
+            catch { }
+            InvokeOnCloseBestEffort();
         }
 
         /// <summary>
@@ -437,47 +532,108 @@ namespace Surfus.Shell
         /// <returns>A task representing the state of the connection attempt</returns>
         public async Task ConnectAsync(CancellationToken cancellationToken)
         {
-            // Validate current state of SshClient
-            if (_sshClientState != State.Initial)
+            CancellationToken closeToken;
+            TaskCompletionSource completion;
+            lock (_lifecycleLock)
             {
-                ThrowOnInvalidState();
+                if (_sshClientState != State.Initial || Volatile.Read(ref _isDisposed) != 0)
+                {
+                    ThrowOnInvalidState();
+                }
+                _sshClientState = State.Connecting;
+                completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _connectCompletion = completion;
+                closeToken = _closeCts.Token;
             }
 
-            // Set new state of SshClient
-            _sshClientState = State.Connecting;
-
+            using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, closeToken);
+            var connectToken = connectCts.Token;
+            SshKeyExchanger? keyExchanger = null;
+            Task? keyExchangeTask = null;
             try
             {
-                // Set SshClient defaults
-                ConnectionInfo.KeyExchanger = new SshKeyExchanger(ConnectionInfo, HostKeyCallback, Algorithms)
+                if (connectToken.IsCancellationRequested)
                 {
-                    OnSend = WriteMessageAsync
-                };
+                    throw new OperationCanceledException("The connection attempt was cancelled.", connectToken);
+                }
 
-                // Perform version exchange and key exchange
-                ConnectionInfo.ServerVersion = await ExchangeVersionAsync(cancellationToken).ConfigureAwait(false);
+                var (rawStream, onCloseAsync) = await _streamFactory(connectToken).ConfigureAwait(false);
+                var attach = false;
+                lock (_lifecycleLock)
+                {
+                    if (Volatile.Read(ref _isDisposed) == 0 && _sshClientState == State.Connecting && !connectToken.IsCancellationRequested)
+                    {
+                        _stream = new TransportReadStream(rawStream);
+                        _onCloseAsync = onCloseAsync;
+                        attach = true;
+                    }
+                }
+                if (!attach)
+                {
+                    try
+                    {
+                        rawStream.Dispose();
+                    }
+                    catch { }
+                    if (onCloseAsync != null)
+                    {
+                        try
+                        {
+                            await onCloseAsync().ConfigureAwait(false);
+                        }
+                        catch { }
+                    }
+                    throw new OperationCanceledException("The connection attempt was cancelled.", connectToken);
+                }
 
-                // Register key exchanger to receive kex-related messages
-                AddDisposable((IAsyncDisposable)RegisterMessageHandler(ConnectionInfo.KeyExchanger));
+                ConnectionInfo.ServerVersion = await ExchangeVersionAsync(connectToken).ConfigureAwait(false);
 
-                var keyExchangeTask = ConnectionInfo.KeyExchanger.HandleKeyExchangeAsync(
-                    cancellationToken,
-                    _closeCts.Token,
-                    OnKeyExchangeFailed
-                );
-                await ConnectionInfo.KeyExchanger.Ready.ConfigureAwait(false);
+                lock (_lifecycleLock)
+                {
+                    if (Volatile.Read(ref _isDisposed) != 0 || _sshClientState != State.Connecting)
+                    {
+                        throw new OperationCanceledException("The connection attempt was cancelled.", connectToken);
+                    }
+                    keyExchanger = new SshKeyExchanger(ConnectionInfo, HostKeyCallback, Algorithms)
+                    {
+                        OnSend = WriteMessageAsync,
+                        CloseToken = closeToken
+                    };
+                    ConnectionInfo.KeyExchanger = keyExchanger;
+                }
 
-                // Start the read loop. When the loop exits for any reason, cancel and notify handlers.
-                _readLoop = ReadLoopAsync();
+                AddDisposable((IAsyncDisposable)RegisterMessageHandler(keyExchanger));
 
-                await ConnectionInfo.KeyExchanger.InitialKeyExchangeComplete.ConfigureAwait(false);
-                _sshClientState = State.Connected;
+                keyExchangeTask = keyExchanger.HandleKeyExchangeAsync(connectToken, closeToken, OnKeyExchangeFailed);
+                await keyExchanger.Ready.ConfigureAwait(false);
+
+                lock (_lifecycleLock)
+                {
+                    if (Volatile.Read(ref _isDisposed) != 0 || _sshClientState != State.Connecting)
+                    {
+                        throw new OperationCanceledException("The connection attempt was cancelled.", connectToken);
+                    }
+                    _readLoop = ReadLoopAsync();
+                }
+
+                await keyExchanger.InitialKeyExchangeComplete.ConfigureAwait(false);
+                lock (_lifecycleLock)
+                {
+                    if (Volatile.Read(ref _isDisposed) != 0 || _sshClientState != State.Connecting)
+                    {
+                        throw new OperationCanceledException("The connection attempt was cancelled.", connectToken);
+                    }
+                    _sshClientState = State.Connected;
+                }
             }
             catch (Exception ex)
             {
-                if (_sshClientState != State.Closed)
+                lock (_lifecycleLock)
                 {
-                    _sshClientState = State.Error;
+                    if (_sshClientState == State.Connecting)
+                    {
+                        _sshClientState = State.Error;
+                    }
                 }
                 _closeCts.Cancel();
                 FailWriteGate(ex);
@@ -490,6 +646,19 @@ namespace Surfus.Shell
                 }
                 catch { }
 
+                keyExchanger?.Dispose();
+                if (
+                    keyExchangeTask != null
+                    && (keyExchangeTask.IsCompleted || keyExchanger?.InitialKeyExchangeComplete.IsFaulted == true)
+                )
+                {
+                    try
+                    {
+                        await keyExchangeTask.ConfigureAwait(false);
+                    }
+                    catch { }
+                }
+
                 foreach (var disposable in SnapshotDisposables())
                 {
                     try
@@ -500,17 +669,33 @@ namespace Surfus.Shell
                     RemoveDisposable(disposable);
                 }
 
-                await InvokeOnCloseOnceAsync().ConfigureAwait(false);
+                InvokeOnCloseBestEffort();
 
-                if (_readLoop != null)
+                Task? readLoop;
+                lock (_lifecycleLock)
+                {
+                    readLoop = _readLoop;
+                }
+                if (readLoop != null)
                 {
                     try
                     {
-                        await _readLoop.ConfigureAwait(false);
+                        await readLoop.ConfigureAwait(false);
                     }
                     catch { }
                 }
                 throw;
+            }
+            finally
+            {
+                lock (_lifecycleLock)
+                {
+                    if (ReferenceEquals(_connectCompletion, completion))
+                    {
+                        _connectCompletion = null;
+                    }
+                }
+                completion.TrySetResult();
             }
         }
 
@@ -533,9 +718,13 @@ namespace Surfus.Shell
                 _closeCts.Cancel();
                 FailWriteGate(loopError ?? new SshException("Connection closed."));
                 NotifyHandlersOfError(loopError);
-                if (_sshClientState == State.Connected || _sshClientState == State.Authenticated)
+                DisposeKeyExchanger();
+                lock (_lifecycleLock)
                 {
-                    _sshClientState = State.Error;
+                    if (_sshClientState == State.Connected || _sshClientState == State.Authenticated)
+                    {
+                        _sshClientState = State.Error;
+                    }
                 }
 
                 if (loopError != null)
@@ -562,34 +751,14 @@ namespace Surfus.Shell
         /// SecureString is deprecated in .NET Core and offers no real protection.</param>
         /// <param name="cancellationToken">The cancellation token used to cancel the connection request</param>
         /// <returns>A task representing the state of the connection attempt</returns>
-        public async Task AuthenticateAsync(string username, string password, CancellationToken cancellationToken)
-        {
-            // Validate current state of SshClient
-            if (!IsConnected)
-            {
-                ThrowOnInvalidState();
-            }
-
-            var auth = EnsureAuthentication();
-            using var _ = RegisterMessageHandler(auth);
-            await auth.LoginAsync(username, new PasswordAuth(password), cancellationToken).ConfigureAwait(false);
-            _sshClientState = State.Authenticated;
-        }
+        public Task AuthenticateAsync(string username, string password, CancellationToken cancellationToken) =>
+            AuthenticateCoreAsync((auth, token) => auth.LoginAsync(username, new PasswordAuth(password), token), cancellationToken);
 
         /// <summary>
         /// AuthenticateAsync authenticates to the SSH server with the specified username and authentication method.
         /// </summary>
-        public async Task AuthenticateAsync(string username, IAuthMethod authMethod, CancellationToken cancellationToken)
-        {
-            if (!IsConnected)
-            {
-                ThrowOnInvalidState();
-            }
-            var auth = EnsureAuthentication();
-            using var _ = RegisterMessageHandler(auth);
-            await auth.LoginAsync(username, authMethod, cancellationToken).ConfigureAwait(false);
-            _sshClientState = State.Authenticated;
-        }
+        public Task AuthenticateAsync(string username, IAuthMethod authMethod, CancellationToken cancellationToken) =>
+            AuthenticateCoreAsync((auth, token) => auth.LoginAsync(username, authMethod, token), cancellationToken);
 
         /// <summary>
         /// AuthenticateAsync authenticates to the SSH server with the specific username and interactive login callback.
@@ -598,23 +767,15 @@ namespace Surfus.Shell
         /// <param name="interactiveResponse">interactiveResponse is a callback to a method for interactive login</param>
         /// <param name="cancellationToken">The cancellation token used to cancel the connection request</param>
         /// <returns>A task representing the state of the connection attempt</returns>
-        public async Task AuthenticateAsync(
+        public Task AuthenticateAsync(
             string username,
             Func<string, CancellationToken, Task<string>> interactiveResponse,
             CancellationToken cancellationToken
-        )
-        {
-            // Validate current state of SshClient
-            if (!IsConnected)
-            {
-                ThrowOnInvalidState();
-            }
-
-            var auth = EnsureAuthentication();
-            using var _ = RegisterMessageHandler(auth);
-            await auth.LoginAsync(username, new KeyboardInteractiveAuth(interactiveResponse), cancellationToken).ConfigureAwait(false);
-            _sshClientState = State.Authenticated;
-        }
+        ) =>
+            AuthenticateCoreAsync(
+                (auth, token) => auth.LoginAsync(username, new KeyboardInteractiveAuth(interactiveResponse), token),
+                cancellationToken
+            );
 
         /// <summary>
         /// Authenticates to the SSH server with keyboard-interactive authentication, passing each prompt's
@@ -623,22 +784,17 @@ namespace Surfus.Shell
         /// <param name="username">The username to login as</param>
         /// <param name="interactiveResponse">Callback returning the answer for each prompt</param>
         /// <param name="cancellationToken">The cancellation token used to cancel the authentication request</param>
-        public async Task AuthenticateKeyboardInteractiveAsync(
+        public Task AuthenticateKeyboardInteractiveAsync(
             string username,
             KeyboardInteractiveResponseHandler interactiveResponse,
             CancellationToken cancellationToken
         )
         {
             ArgumentNullException.ThrowIfNull(interactiveResponse);
-            if (!IsConnected)
-            {
-                ThrowOnInvalidState();
-            }
-
-            var auth = EnsureAuthentication();
-            using var _ = RegisterMessageHandler(auth);
-            await auth.LoginAsync(username, new KeyboardInteractiveAuth(interactiveResponse), cancellationToken).ConfigureAwait(false);
-            _sshClientState = State.Authenticated;
+            return AuthenticateCoreAsync(
+                (auth, token) => auth.LoginAsync(username, new KeyboardInteractiveAuth(interactiveResponse), token),
+                cancellationToken
+            );
         }
 
         /// <summary>
@@ -647,28 +803,24 @@ namespace Surfus.Shell
         /// <param name="username">The username to login as</param>
         /// <param name="agent">The SSH agent client</param>
         /// <param name="cancellationToken">The cancellation token used to cancel the connection request</param>
-        public async Task AuthenticateAsync(string username, SshAgentClient agent, CancellationToken cancellationToken)
-        {
-            if (!IsConnected)
-            {
-                ThrowOnInvalidState();
-            }
-
-            var auth = EnsureAuthentication();
-            using var _ = RegisterMessageHandler(auth);
-            var keys = await agent.ListKeysAsync(cancellationToken).ConfigureAwait(false);
-            if (keys.Count == 0)
-            {
-                throw new Exceptions.SshAuthenticationException("The SSH agent has no keys.");
-            }
-            var methods = new List<IAuthMethod>();
-            foreach (var key in keys)
-            {
-                methods.Add(new AgentAuth(agent, key));
-            }
-            await auth.LoginAsync(username, methods, cancellationToken).ConfigureAwait(false);
-            _sshClientState = State.Authenticated;
-        }
+        public Task AuthenticateAsync(string username, SshAgentClient agent, CancellationToken cancellationToken) =>
+            AuthenticateCoreAsync(
+                async (auth, token) =>
+                {
+                    var keys = await agent.ListKeysAsync(token).ConfigureAwait(false);
+                    if (keys.Count == 0)
+                    {
+                        throw new Exceptions.SshAuthenticationException("The SSH agent has no keys.");
+                    }
+                    var methods = new List<IAuthMethod>();
+                    foreach (var key in keys)
+                    {
+                        methods.Add(new AgentAuth(agent, key));
+                    }
+                    await auth.LoginAsync(username, methods, token).ConfigureAwait(false);
+                },
+                cancellationToken
+            );
 
         /// <summary>
         /// AuthenticateAsync authenticates to the SSH server using a specific SSH agent key.
@@ -677,17 +829,43 @@ namespace Surfus.Shell
         /// <param name="agent">The SSH agent client</param>
         /// <param name="key">The agent key to authenticate with</param>
         /// <param name="cancellationToken">The cancellation token used to cancel the connection request</param>
-        public async Task AuthenticateAsync(string username, SshAgentClient agent, SshAgentKey key, CancellationToken cancellationToken)
+        public Task AuthenticateAsync(string username, SshAgentClient agent, SshAgentKey key, CancellationToken cancellationToken) =>
+            AuthenticateCoreAsync((auth, token) => auth.LoginAsync(username, new AgentAuth(agent, key), token), cancellationToken);
+
+        private async Task AuthenticateCoreAsync(
+            Func<SshAuthentication, CancellationToken, Task> authenticate,
+            CancellationToken cancellationToken
+        )
         {
             if (!IsConnected)
             {
                 ThrowOnInvalidState();
             }
-
-            var auth = EnsureAuthentication();
-            using var _ = RegisterMessageHandler(auth);
-            await auth.LoginAsync(username, new AgentAuth(agent, key), cancellationToken).ConfigureAwait(false);
-            _sshClientState = State.Authenticated;
+            if (Interlocked.CompareExchange(ref _authenticating, 1, 0) != 0)
+            {
+                throw new SshException($"The {nameof(SshClient)} is already authenticating.");
+            }
+            try
+            {
+                if (!IsConnected)
+                {
+                    ThrowOnInvalidState();
+                }
+                var auth = GetOrCreateAuthentication();
+                using var _ = RegisterMessageHandler(auth);
+                await authenticate(auth, cancellationToken).ConfigureAwait(false);
+                lock (_lifecycleLock)
+                {
+                    if (Volatile.Read(ref _isDisposed) == 0 && _sshClientState == State.Connected)
+                    {
+                        _sshClientState = State.Authenticated;
+                    }
+                }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _authenticating, 0);
+            }
         }
 
         /// <summary>
@@ -731,12 +909,8 @@ namespace Surfus.Shell
         /// </summary>
         private async Task<string> ExchangeVersionAsync(CancellationToken cancellationToken)
         {
-            var (stream, onCloseAsync) = await _streamFactory(cancellationToken).ConfigureAwait(false);
-            _stream = new TransportReadStream(stream); // Read-ahead so each packet's header and body share one read.
-            _onCloseAsync = onCloseAsync;
-
             var result = await SshVersionExchange.ExchangeAsync(
-                _stream, ConnectionInfo.ClientVersion, cancellationToken).ConfigureAwait(false);
+                _stream!, ConnectionInfo.ClientVersion, cancellationToken).ConfigureAwait(false);
 
             foreach (var line in result.BannerLines)
             {
@@ -878,9 +1052,17 @@ namespace Surfus.Shell
         /// <returns></returns>
         public async Task WriteMessageAsync(IClientMessage message, CancellationToken cancellationToken)
         {
-            if (message is NewKeysComplete)
+            if (message is NewKeysComplete complete)
             {
-                OpenWriteGate();
+                if (complete.Failed)
+                {
+                    var error = new SshException("Key exchange failed after NEWKEYS was sent.");
+                    Interlocked.CompareExchange(ref _fatalError, error, null);
+                }
+                else if (Volatile.Read(ref _fatalError) == null && Volatile.Read(ref _isDisposed) == 0)
+                {
+                    OpenWriteGate();
+                }
                 _writeSemaphore.Release();
                 return;
             }
@@ -888,6 +1070,7 @@ namespace Surfus.Shell
             var exempt = IsKexGateExempt(message);
             while (true)
             {
+                ThrowIfWriteUnavailable();
                 if (!exempt)
                 {
                     var gate = GetWriteGateTask();
@@ -899,7 +1082,6 @@ namespace Surfus.Shell
                 }
 
                 await _writeSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
-
                 // Re-check under the semaphore: a KEXINIT may have closed the gate while we waited.
                 if (exempt || GetWriteGateTask() == null)
                 {
@@ -911,20 +1093,30 @@ namespace Surfus.Shell
             var newKeysWritten = false;
             try
             {
-                if (message is Messages.KeyExchange.KexInit)
-                {
-                    // Close the gate while holding the write semaphore so no application packet can
-                    // follow KEXINIT onto the wire until NEWKEYS completes.
-                    CloseWriteGate();
-                }
+                // Avoid building a packet for a canceled or closed connection.
+                cancellationToken.ThrowIfCancellationRequested();
+                ThrowIfWriteUnavailable();
 
                 var blockSize = Math.Max(ConnectionInfo.WriteCryptoAlgorithm.CipherBlockSize, 8);
                 var isEtm = ConnectionInfo.WriteMacAlgorithm.IsEtm || ConnectionInfo.WriteCryptoAlgorithm.IsAead;
                 var macSize = ConnectionInfo.WriteMacAlgorithm.OutputSize;
                 var sshPacket = SshPacket.Create(message, ConnectionInfo.OutboundPacketSequence, blockSize, isEtm, macSize);
 
+                var fatal = false;
                 try
                 {
+                    // Last check before encryption mutates cipher state.
+                    cancellationToken.ThrowIfCancellationRequested();
+                    ThrowIfWriteUnavailable();
+                    fatal = true;
+
+                    if (message is Messages.KeyExchange.KexInit)
+                    {
+                        // Close the gate while holding the write semaphore so no application packet can
+                        // follow KEXINIT onto the wire until NEWKEYS completes.
+                        CloseWriteGate();
+                    }
+
                     var macDestination = sshPacket.Buffer.AsSpan(sshPacket.Offset + sshPacket.Length, macSize);
                     if (ConnectionInfo.WriteMacAlgorithm.IsEtm)
                     {
@@ -958,6 +1150,14 @@ namespace Surfus.Shell
                     // A successful NewKeys holds the semaphore until NewKeysComplete releases it.
                     newKeysWritten = message is NewKeys;
                 }
+                catch (Exception ex)
+                {
+                    if (fatal)
+                    {
+                        PoisonConnection(ex);
+                    }
+                    throw;
+                }
                 finally
                 {
                     sshPacket.Return();
@@ -985,7 +1185,10 @@ namespace Surfus.Shell
             {
                 return;
             }
-            _sshClientState = State.Closed;
+            lock (_lifecycleLock)
+            {
+                _sshClientState = State.Closed;
+            }
             _closeCts.Cancel();
             FailWriteGate(new SshException("The client has been closed."));
             NotifyHandlersOfError(null);
@@ -997,6 +1200,8 @@ namespace Surfus.Shell
             catch { }
 
             DisposeDisposablesBestEffort();
+            DisposeAuthentication();
+            DisposeKeyExchanger();
             InvokeOnCloseBestEffort();
         }
 
@@ -1005,14 +1210,55 @@ namespace Surfus.Shell
         /// </summary>
         private SshAuthentication? _authentication;
 
-        private SshAuthentication EnsureAuthentication()
+        private SshAuthentication GetOrCreateAuthentication()
         {
-            if (_authentication == null)
+            lock (_lifecycleLock)
             {
-                _authentication = new SshAuthentication(() => ConnectionInfo.SessionIdentifier);
-                _authentication.OnBanner = banner => { if (banner != null) OnAuthenticationBanner?.Invoke(banner); };
+                if (Volatile.Read(ref _isDisposed) != 0 || _sshClientState == State.Closed)
+                {
+                    throw new SshException($"The {nameof(SshClient)} has disconnected.");
+                }
+                if (_authentication == null)
+                {
+                    _authentication = new SshAuthentication(() => ConnectionInfo.SessionIdentifier);
+                    _authentication.OnBanner = banner =>
+                    {
+                        if (banner != null)
+                            OnAuthenticationBanner?.Invoke(banner);
+                    };
+                }
+                return _authentication;
             }
-            return _authentication;
+        }
+
+        private void DisposeAuthentication()
+        {
+            SshAuthentication? authentication;
+            lock (_lifecycleLock)
+            {
+                authentication = _authentication;
+                _authentication = null;
+            }
+            try
+            {
+                authentication?.Dispose();
+            }
+            catch { }
+        }
+
+        private void DisposeKeyExchanger()
+        {
+            SshKeyExchanger? keyExchanger;
+            lock (_lifecycleLock)
+            {
+                keyExchanger = ConnectionInfo.KeyExchanger;
+                ConnectionInfo.KeyExchanger = null;
+            }
+            try
+            {
+                keyExchanger?.Dispose();
+            }
+            catch { }
         }
 
         private void ThrowOnInvalidState()
@@ -1036,80 +1282,137 @@ namespace Surfus.Shell
 
         public async ValueTask DisposeAsync()
         {
-            if (Interlocked.Exchange(ref _disposeStarted, 1) != 0)
+            TaskCompletionSource completion;
+            bool owner;
+            lock (_lifecycleLock)
             {
+                if (_disposeCompletion != null)
+                {
+                    completion = _disposeCompletion;
+                    owner = false;
+                }
+                else
+                {
+                    completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _disposeCompletion = completion;
+                    owner = true;
+                }
+            }
+            if (!owner)
+            {
+                if (!InCloseCallback.Value)
+                {
+                    try
+                    {
+                        await completion.Task.ConfigureAwait(false);
+                        var closeTask = StartOnClose();
+                        if (closeTask != null)
+                        {
+                            await closeTask.ConfigureAwait(false);
+                        }
+                    }
+                    catch { }
+                }
                 return;
             }
 
-            // Best-effort: send disconnect before tearing down
-            if (IsConnected)
+            try
             {
+                // Best-effort: send disconnect before tearing down
+                if (IsConnected)
+                {
+                    try
+                    {
+                        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                        await WriteMessageAsync(
+                                new Messages.Disconnect(
+                                    Messages.Disconnect.DisconnectReason.SSH_DISCONNECT_BY_APPLICATION,
+                                    "Client disconnecting"
+                                ),
+                                cts.Token
+                            )
+                            .ConfigureAwait(false);
+                    }
+                    catch { }
+                }
+
+                TaskCompletionSource? connectCompletion;
+                bool awaitConnect;
+                lock (_lifecycleLock)
+                {
+                    Volatile.Write(ref _isDisposed, 1);
+                    _sshClientState = State.Closed;
+                    connectCompletion = _connectCompletion;
+                    awaitConnect = _stream != null && connectCompletion != null;
+                }
+                _closeCts.Cancel();
+                FailWriteGate(new SshException("The client is closing."));
+                NotifyHandlersOfError(null);
+
+                // Stop in-flight I/O first: disposing the stream aborts reads and writes that ignore
+                // cancellation, so tracked resources finish disposing instead of waiting on them.
                 try
                 {
-                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-                    await WriteMessageAsync(
-                            new Messages.Disconnect(
-                                Messages.Disconnect.DisconnectReason.SSH_DISCONNECT_BY_APPLICATION,
-                                "Client disconnecting"
-                            ),
-                            cts.Token
-                        )
-                        .ConfigureAwait(false);
+                    _stream?.Dispose();
                 }
                 catch { }
-            }
 
-            Interlocked.Exchange(ref _isDisposed, 1);
-            _sshClientState = State.Closed;
-            _closeCts.Cancel();
-            FailWriteGate(new SshException("The client is closing."));
-            NotifyHandlersOfError(null);
+                // Auth and key exchange disposal cancel any saturated inbox delivery holding the read loop.
+                DisposeAuthentication();
+                DisposeKeyExchanger();
 
-            // Stop in-flight I/O first: disposing the stream aborts reads and writes that ignore
-            // cancellation, so tracked resources finish disposing instead of waiting on them.
-            try
-            {
-                _stream?.Dispose();
-            }
-            catch { }
+                if (awaitConnect && connectCompletion != null)
+                {
+                    try
+                    {
+                        await connectCompletion.Task.ConfigureAwait(false);
+                    }
+                    catch { }
+                }
 
-            foreach (var disposable in SnapshotDisposables())
-            {
+                foreach (var disposable in SnapshotDisposables())
+                {
+                    try
+                    {
+                        await disposable.DisposeAsync().ConfigureAwait(false);
+                    }
+                    catch { }
+                }
+
+                Task? readLoop;
+                lock (_lifecycleLock)
+                {
+                    readLoop = _readLoop;
+                }
+                if (readLoop != null)
+                {
+                    try
+                    {
+                        await readLoop.ConfigureAwait(false);
+                    }
+                    catch (Exception) { }
+                }
+
+                // Wait for any in-flight write to leave the semaphore before shared state is disposed.
+                var drained = false;
                 try
                 {
-                    await disposable.DisposeAsync().ConfigureAwait(false);
+                    drained = await _writeSemaphore.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
                 }
-                catch { }
-            }
+                catch (ObjectDisposedException) { }
 
-            if (_readLoop != null)
-            {
-                try
+                ConnectionInfo.Dispose();
+                if (drained)
                 {
-                    await _readLoop.ConfigureAwait(false);
+                    _writeSemaphore.Dispose();
                 }
-                catch (Exception) { }
+                // _closeCts stays alive: background key exchange work may still observe its token.
+                completion.TrySetResult();
+                await InvokeOnCloseOnceAsync().ConfigureAwait(false);
             }
-
-            // Wait for any in-flight write to leave the semaphore before shared state is disposed.
-            var drained = false;
-            try
+            finally
             {
-                drained = await _writeSemaphore.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
-            }
-            catch (ObjectDisposedException) { }
-
-            await InvokeOnCloseOnceAsync().ConfigureAwait(false);
-
-            ConnectionInfo.Dispose();
-            try
-            {
-                _closeCts.Dispose();
-            }
-            catch (ObjectDisposedException) { }
-            if (drained)
-            {
-                _writeSemaphore.Dispose();
+                completion.TrySetResult();
             }
         }
 
