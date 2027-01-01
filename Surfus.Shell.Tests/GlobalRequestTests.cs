@@ -1,7 +1,4 @@
-using System.Buffers.Binary;
-using System.IO;
 using System.Reflection;
-using System.Text;
 using Surfus.Shell.Messages;
 
 namespace Surfus.Shell.Tests;
@@ -13,9 +10,9 @@ public class GlobalRequestTests
     [InlineData(false)]
     public async Task GlobalRequest_RepliesWithFailureExactlyWhenRequested(bool wantReply)
     {
-        var packet = BuildWirePacket(
+        var packet = TestPacketBuilder.BuildWirePacket(
             MessageType.SSH_MSG_GLOBAL_REQUEST,
-            BuildGlobalRequestPayload("keepalive@openssh.com", wantReply)
+            TestPacketBuilder.BuildGlobalRequestPayload("keepalive@openssh.com", wantReply)
         );
         var stream = new FakeTransportStream(packet, endOfStreamWhenDrained: false, captureWrites: true);
         var client = new SshClient(stream);
@@ -52,37 +49,5 @@ public class GlobalRequestTests
         {
             await client.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
         }
-    }
-
-    private static byte[] BuildGlobalRequestPayload(string requestType, bool wantReply)
-    {
-        using var ms = new MemoryStream();
-        var typeBytes = Encoding.ASCII.GetBytes(requestType);
-        Span<byte> tmp = stackalloc byte[4];
-        BinaryPrimitives.WriteUInt32BigEndian(tmp, (uint)typeBytes.Length);
-        ms.Write(tmp);
-        ms.Write(typeBytes);
-        ms.WriteByte(wantReply ? (byte)1 : (byte)0);
-        return ms.ToArray();
-    }
-
-    private static byte[] BuildWirePacket(MessageType type, byte[] payload)
-    {
-        var body = new List<byte> { (byte)type };
-        body.AddRange(payload);
-        var unpaddedLength = 1 + body.Count;
-        var padding = (8 - ((4 + unpaddedLength) % 8)) % 8;
-        if (padding < 4)
-            padding += 8;
-
-        var packetLength = unpaddedLength + padding;
-        using var ms = new MemoryStream();
-        Span<byte> header = stackalloc byte[5];
-        BinaryPrimitives.WriteUInt32BigEndian(header, (uint)packetLength);
-        header[4] = (byte)padding;
-        ms.Write(header);
-        ms.Write(body.ToArray());
-        ms.Write(new byte[padding]);
-        return ms.ToArray();
     }
 }

@@ -60,9 +60,14 @@ public class ReplyBackpressureTests
         var input = new List<byte>();
         for (var i = 0; i < requestCount; i++)
         {
-            input.AddRange(BuildWirePacket(MessageType.SSH_MSG_GLOBAL_REQUEST, BuildGlobalRequestPayload(true)));
+            input.AddRange(
+                TestPacketBuilder.BuildWirePacket(
+                    MessageType.SSH_MSG_GLOBAL_REQUEST,
+                    TestPacketBuilder.BuildGlobalRequestPayload("keepalive@openssh.com", true)
+                )
+            );
         }
-        input.AddRange(BuildWirePacket(MessageType.SSH_MSG_IGNORE, Array.Empty<byte>()));
+        input.AddRange(TestPacketBuilder.BuildWirePacket(MessageType.SSH_MSG_IGNORE, Array.Empty<byte>()));
 
         var stream = new StallingTransportStream(input.ToArray());
         var client = new SshClient(stream);
@@ -98,18 +103,21 @@ public class ReplyBackpressureTests
     public async Task GlobalReplies_WhenWriteStalls_OverflowFailsClosed()
     {
         var requestCount = RequestReplyDispatcher.DefaultCapacity + 2;
-        var firstRequest = BuildWirePacket(
+        var firstRequest = TestPacketBuilder.BuildWirePacket(
             MessageType.SSH_MSG_GLOBAL_REQUEST,
-            BuildGlobalRequestPayload(true)
+            TestPacketBuilder.BuildGlobalRequestPayload("keepalive@openssh.com", true)
         );
         var remaining = new List<byte>();
         for (var i = 1; i < requestCount; i++)
         {
             remaining.AddRange(
-                BuildWirePacket(MessageType.SSH_MSG_GLOBAL_REQUEST, BuildGlobalRequestPayload(true))
+                TestPacketBuilder.BuildWirePacket(
+                    MessageType.SSH_MSG_GLOBAL_REQUEST,
+                    TestPacketBuilder.BuildGlobalRequestPayload("keepalive@openssh.com", true)
+                )
             );
         }
-        remaining.AddRange(BuildWirePacket(MessageType.SSH_MSG_IGNORE, Array.Empty<byte>()));
+        remaining.AddRange(TestPacketBuilder.BuildWirePacket(MessageType.SSH_MSG_IGNORE, Array.Empty<byte>()));
 
         var stream = new StallingTransportStream(firstRequest);
         var client = new SshClient(stream);
@@ -144,30 +152,30 @@ public class ReplyBackpressureTests
     {
         var input = new List<byte>();
         input.AddRange(
-            BuildWirePacket(
+            TestPacketBuilder.BuildWirePacket(
                 MessageType.SSH_MSG_CHANNEL_REQUEST,
                 BuildChannelRequestPayload(1, "exit-status", true, new byte[] { 0, 0, 0, 1 })
             )
         );
         input.AddRange(
-            BuildWirePacket(
+            TestPacketBuilder.BuildWirePacket(
                 MessageType.SSH_MSG_CHANNEL_REQUEST,
                 BuildChannelRequestPayload(1, "keepalive@openssh.com", true, Array.Empty<byte>())
             )
         );
         input.AddRange(
-            BuildWirePacket(
+            TestPacketBuilder.BuildWirePacket(
                 MessageType.SSH_MSG_CHANNEL_REQUEST,
                 BuildChannelRequestPayload(1, "exit-status", true, new byte[] { 0, 0, 0, 2 })
             )
         );
         input.AddRange(
-            BuildWirePacket(
+            TestPacketBuilder.BuildWirePacket(
                 MessageType.SSH_MSG_CHANNEL_REQUEST,
                 BuildChannelRequestPayload(1, "keepalive@openssh.com", true, Array.Empty<byte>())
             )
         );
-        input.AddRange(BuildWirePacket(MessageType.SSH_MSG_IGNORE, Array.Empty<byte>()));
+        input.AddRange(TestPacketBuilder.BuildWirePacket(MessageType.SSH_MSG_IGNORE, Array.Empty<byte>()));
 
         var stream = new StallingTransportStream(input.ToArray());
         var client = new SshClient(stream);
@@ -211,7 +219,7 @@ public class ReplyBackpressureTests
     public async Task ChannelReplies_WhenWriteStalls_OverflowFailsClosed()
     {
         var requestCount = RequestReplyDispatcher.DefaultCapacity + 2;
-        var firstRequest = BuildWirePacket(
+        var firstRequest = TestPacketBuilder.BuildWirePacket(
             MessageType.SSH_MSG_CHANNEL_REQUEST,
             BuildChannelRequestPayload(1, "keepalive@openssh.com", true, Array.Empty<byte>())
         );
@@ -219,13 +227,13 @@ public class ReplyBackpressureTests
         for (var i = 1; i < requestCount; i++)
         {
             remaining.AddRange(
-                BuildWirePacket(
+                TestPacketBuilder.BuildWirePacket(
                     MessageType.SSH_MSG_CHANNEL_REQUEST,
                     BuildChannelRequestPayload(1, "keepalive@openssh.com", true, Array.Empty<byte>())
                 )
             );
         }
-        remaining.AddRange(BuildWirePacket(MessageType.SSH_MSG_IGNORE, Array.Empty<byte>()));
+        remaining.AddRange(TestPacketBuilder.BuildWirePacket(MessageType.SSH_MSG_IGNORE, Array.Empty<byte>()));
 
         var stream = new StallingTransportStream(firstRequest);
         var client = new SshClient(stream);
@@ -263,15 +271,18 @@ public class ReplyBackpressureTests
     public async Task ReadLoopOverflow_CancelsInFlightWriteBeforeNotifyingHandlers()
     {
         var requestCount = RequestReplyDispatcher.DefaultCapacity + 2;
-        var firstRequest = BuildWirePacket(
+        var firstRequest = TestPacketBuilder.BuildWirePacket(
             MessageType.SSH_MSG_GLOBAL_REQUEST,
-            BuildGlobalRequestPayload(true)
+            TestPacketBuilder.BuildGlobalRequestPayload("keepalive@openssh.com", true)
         );
         var remaining = new List<byte>();
         for (var i = 1; i < requestCount; i++)
         {
             remaining.AddRange(
-                BuildWirePacket(MessageType.SSH_MSG_GLOBAL_REQUEST, BuildGlobalRequestPayload(true))
+                TestPacketBuilder.BuildWirePacket(
+                    MessageType.SSH_MSG_GLOBAL_REQUEST,
+                    TestPacketBuilder.BuildGlobalRequestPayload("keepalive@openssh.com", true)
+                )
             );
         }
 
@@ -303,15 +314,18 @@ public class ReplyBackpressureTests
     public async Task ReadLoopOverflow_CloseCallbackWaitingOnChannelDoesNotBlockHandlerError()
     {
         var requestCount = RequestReplyDispatcher.DefaultCapacity + 2;
-        var firstRequest = BuildWirePacket(
+        var firstRequest = TestPacketBuilder.BuildWirePacket(
             MessageType.SSH_MSG_GLOBAL_REQUEST,
-            BuildGlobalRequestPayload(true)
+            TestPacketBuilder.BuildGlobalRequestPayload("keepalive@openssh.com", true)
         );
         var remaining = new List<byte>();
         for (var i = 1; i < requestCount; i++)
         {
             remaining.AddRange(
-                BuildWirePacket(MessageType.SSH_MSG_GLOBAL_REQUEST, BuildGlobalRequestPayload(true))
+                TestPacketBuilder.BuildWirePacket(
+                    MessageType.SSH_MSG_GLOBAL_REQUEST,
+                    TestPacketBuilder.BuildGlobalRequestPayload("keepalive@openssh.com", true)
+                )
             );
         }
 
@@ -447,18 +461,6 @@ public class ReplyBackpressureTests
         }
     }
 
-    private static byte[] BuildGlobalRequestPayload(bool wantReply)
-    {
-        using var ms = new MemoryStream();
-        var typeBytes = Encoding.ASCII.GetBytes("keepalive@openssh.com");
-        Span<byte> tmp = stackalloc byte[4];
-        BinaryPrimitives.WriteUInt32BigEndian(tmp, (uint)typeBytes.Length);
-        ms.Write(tmp);
-        ms.Write(typeBytes);
-        ms.WriteByte(wantReply ? (byte)1 : (byte)0);
-        return ms.ToArray();
-    }
-
     private static byte[] BuildChannelRequestPayload(uint recipient, string requestType, bool wantReply, byte[] data)
     {
         using var ms = new MemoryStream();
@@ -471,26 +473,6 @@ public class ReplyBackpressureTests
         ms.Write(typeBytes);
         ms.WriteByte(wantReply ? (byte)1 : (byte)0);
         ms.Write(data);
-        return ms.ToArray();
-    }
-
-    private static byte[] BuildWirePacket(MessageType type, byte[] payload)
-    {
-        var body = new List<byte> { (byte)type };
-        body.AddRange(payload);
-        var unpaddedLength = 1 + body.Count;
-        var padding = (8 - ((4 + unpaddedLength) % 8)) % 8;
-        if (padding < 4)
-            padding += 8;
-
-        var packetLength = unpaddedLength + padding;
-        using var ms = new MemoryStream();
-        Span<byte> header = stackalloc byte[5];
-        BinaryPrimitives.WriteUInt32BigEndian(header, (uint)packetLength);
-        header[4] = (byte)padding;
-        ms.Write(header);
-        ms.Write(body.ToArray());
-        ms.Write(new byte[padding]);
         return ms.ToArray();
     }
 

@@ -234,6 +234,51 @@ public class OpenSshIntegrationTests
     }
 
     [Fact]
+    public async Task ClientAndServerKeepalives_CoexistWhileIdle()
+    {
+        await using var server = await OpenSshTestServer.StartAsync(
+            clientAliveInterval: "1",
+            clientAliveCountMax: "1"
+        );
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port)
+        {
+            KeepAlive = new KeepAliveOptions(TimeSpan.FromMilliseconds(100), countMax: 2),
+        };
+        await client.ConnectAsync(Timeout());
+        var key = new PrivateKeyAuth(File.ReadAllText(server.PrivateKeyPath));
+        await client.AuthenticateAsync(Environment.UserName, key, Timeout());
+
+        await Task.Delay(TimeSpan.FromSeconds(3));
+        Assert.True(client.IsConnected);
+
+        // 100ms client probes reset the 1s server idle timer, so the server sends no keepalive requests of its own.
+        var stderr = server.Stderr;
+        Assert.True(
+            CountOccurrences(stderr, "server_input_global_request: rtype keepalive@openssh.com want_reply 1") >= 5,
+            stderr
+        );
+        Assert.DoesNotContain("for keepalive", stderr);
+
+        var command = await client.CreateCommandAsync(Timeout());
+        await command.StartAsync("echo after_both_keepalives", Timeout());
+        var output = new MemoryStream();
+        await command.StandardOutput.CopyToAsync(output, Timeout());
+        Assert.Contains("after_both_keepalives", Encoding.UTF8.GetString(output.ToArray()));
+    }
+
+    private static int CountOccurrences(string text, string value)
+    {
+        var count = 0;
+        var index = 0;
+        while ((index = text.IndexOf(value, index, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            index += value.Length;
+        }
+        return count;
+    }
+
+    [Fact]
     public async Task ExecCommand()
     {
         await using var server = await OpenSshTestServer.StartAsync();

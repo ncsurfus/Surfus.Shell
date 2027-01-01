@@ -76,6 +76,9 @@ namespace Surfus.Shell
 
         private readonly RequestReplyDispatcher _requestReplies;
 
+        private volatile SshKeepAlive? _keepAlive;
+        private Task? _keepAliveTask;
+
         /// <summary>
         /// _stream holds the transport stream for the SSH connection, wrapped for read buffering.
         /// </summary>
@@ -502,6 +505,14 @@ namespace Surfus.Shell
         public SshAlgorithms Algorithms { get; init; } = new();
 
         /// <summary>
+        /// When set, sends keepalive@openssh.com probes after authentication and fails the connection
+        /// when CountMax probes go unanswered. Null (the default) disables client-initiated keepalives.
+        /// While set, custom SSH_MSG_GLOBAL_REQUEST writes are rejected and keepalive replies are counted
+        /// before message handlers run.
+        /// </summary>
+        public KeepAliveOptions? KeepAlive { get; init; }
+
+        /// <summary>
         /// An SshClient that connects to the designated hostname and port.
         /// </summary>
         public SshClient(string hostname, ushort port = 22)
@@ -891,12 +902,18 @@ namespace Surfus.Shell
                 var auth = GetOrCreateAuthentication();
                 using var _ = RegisterMessageHandler(auth);
                 await authenticate(auth, cancellationToken).ConfigureAwait(false);
+                var authenticated = false;
                 lock (_lifecycleLock)
                 {
                     if (Volatile.Read(ref _isDisposed) == 0 && _sshClientState == State.Connected)
                     {
                         _sshClientState = State.Authenticated;
+                        authenticated = true;
                     }
+                }
+                if (authenticated)
+                {
+                    StartKeepAlive();
                 }
             }
             finally
@@ -904,6 +921,66 @@ namespace Surfus.Shell
                 Interlocked.Exchange(ref _authenticating, 0);
             }
         }
+
+        private void StartKeepAlive()
+        {
+            var options = KeepAlive;
+            if (options == null)
+                return;
+
+            lock (_lifecycleLock)
+            {
+                if (
+                    _keepAlive != null
+                    || _disposeCompletion != null
+                    || _closeCts.IsCancellationRequested
+                    || Volatile.Read(ref _isDisposed) != 0
+                    || _sshClientState != State.Authenticated
+                )
+                {
+                    return;
+                }
+
+                var keepAlive = new SshKeepAlive(
+                    options,
+                    (message, stopToken) => WriteKeepAliveMessageAsync(message, stopToken),
+                    PoisonConnection,
+                    _closeCts.Token
+                );
+                _keepAlive = keepAlive;
+                _keepAliveTask = keepAlive.RunAsync();
+            }
+        }
+
+        private void StopKeepAlive()
+        {
+            _keepAlive?.Stop();
+        }
+
+        private async Task<bool> WaitForKeepAliveAsync()
+        {
+            Task? keepAliveTask;
+            lock (_lifecycleLock)
+            {
+                keepAliveTask = _keepAliveTask;
+            }
+            if (keepAliveTask == null)
+            {
+                return true;
+            }
+            try
+            {
+                await keepAliveTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        private Task WriteKeepAliveMessageAsync(IClientMessage message, CancellationToken stopToken) =>
+            WriteMessageCoreAsync(message, stopToken, _closeCts.Token);
 
         /// <summary>
         /// Opens an SSH channel with the specified open message.
@@ -1038,6 +1115,15 @@ namespace Surfus.Shell
                     }
                 }
 
+                // Replies have no request id and arrive in wire order; settle the oldest probe before handlers can claim it.
+                if (
+                    messageEvent.Type == MessageType.SSH_MSG_REQUEST_SUCCESS
+                    || messageEvent.Type == MessageType.SSH_MSG_REQUEST_FAILURE
+                )
+                {
+                    _keepAlive?.OnReply();
+                }
+
                 // Deliver to registered message handlers. Short-circuit if a handler claims the message.
                 var claimed = false;
                 var handlers = _messageHandlers;
@@ -1106,8 +1192,22 @@ namespace Surfus.Shell
         /// <param name="message">The message to be sent</param>
         /// <param name="cancellationToken">The cancellation token is used to cancel the write message</param>
         /// <returns></returns>
-        public async Task WriteMessageAsync(IClientMessage message, CancellationToken cancellationToken)
+        public Task WriteMessageAsync(IClientMessage message, CancellationToken cancellationToken) =>
+            WriteMessageCoreAsync(message, cancellationToken, cancellationToken);
+
+        private async Task WriteMessageCoreAsync(
+            IClientMessage message,
+            CancellationToken cancellationToken,
+            CancellationToken writeCancellationToken
+        )
         {
+            if (KeepAlive != null && message is not Messages.GlobalRequest && message.Type == MessageType.SSH_MSG_GLOBAL_REQUEST)
+            {
+                throw new InvalidOperationException(
+                    "Cannot send SSH_MSG_GLOBAL_REQUEST messages while KeepAlive is enabled because global request replies are matched in order."
+                );
+            }
+
             if (message is NewKeysComplete complete)
             {
                 if (complete.Failed)
@@ -1193,8 +1293,8 @@ namespace Surfus.Shell
                     // The MAC sits directly after the packet, so packet and MAC go out in one write.
                     var writeLength = ConnectionInfo.WriteCryptoAlgorithm.IsAead ? sshPacket.Length + 16 : sshPacket.Length + macSize;
 
-                    await _stream!.WriteAsync(sshPacket.Buffer.AsMemory(sshPacket.Offset, writeLength), cancellationToken).ConfigureAwait(false);
-                    await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                    await _stream!.WriteAsync(sshPacket.Buffer.AsMemory(sshPacket.Offset, writeLength), writeCancellationToken).ConfigureAwait(false);
+                    await _stream.FlushAsync(writeCancellationToken).ConfigureAwait(false);
                     ConnectionInfo.OutboundPacketSequence =
                         ConnectionInfo.OutboundPacketSequence != uint.MaxValue ? ConnectionInfo.OutboundPacketSequence + 1 : 0;
                     if (message is NewKeys && ConnectionInfo.StrictKeyExchange)
@@ -1245,6 +1345,7 @@ namespace Surfus.Shell
             {
                 _sshClientState = State.Closed;
             }
+            StopKeepAlive();
             var notification = ReserveHandlerError(null);
             _closeCts.Cancel();
             FailWriteGate(new SshException("The client has been closed."));
@@ -1375,22 +1476,35 @@ namespace Surfus.Shell
 
             try
             {
-                // Best-effort: send disconnect before tearing down
-                if (IsConnected)
+                // Stop future probes and wait up to 2 seconds for an in-flight probe to finish.
+                // If it does not finish, skip disconnect so teardown can abort the blocked write.
+                StopKeepAlive();
+                var keepAliveStopped = await WaitForKeepAliveAsync().ConfigureAwait(false);
+
+                // Best-effort disconnect; run off this path and bound it so a blocking stream cannot hang dispose.
+                if (keepAliveStopped && IsConnected)
                 {
+                    Task? disconnectTask = null;
                     try
                     {
-                        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-                        await WriteMessageAsync(
+                        disconnectTask = Task.Run(() =>
+                            WriteMessageAsync(
                                 new Messages.Disconnect(
                                     Messages.Disconnect.DisconnectReason.SSH_DISCONNECT_BY_APPLICATION,
                                     "Client disconnecting"
                                 ),
-                                cts.Token
+                                _closeCts.Token
                             )
-                            .ConfigureAwait(false);
+                        );
+                        await disconnectTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
                     }
-                    catch { }
+                    catch
+                    {
+                        if (disconnectTask != null)
+                        {
+                            Observe(disconnectTask);
+                        }
+                    }
                 }
 
                 TaskCompletionSource? connectCompletion;
