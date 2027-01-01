@@ -23,6 +23,38 @@ public class SshCommandTests
     }
 
     [Fact]
+    public async Task Completion_CompletesOnCloseWithoutExitStatus()
+    {
+        var channel = await TestChannelFactory.OpenChannelAsync();
+        var command = new SshCommand(channel);
+
+        await TestChannelFactory.DeliverChannelMessageAsync(channel, MessageType.SSH_MSG_CHANNEL_EOF);
+        using var waitCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        var waitTask = command.Completion.WaitAsync(waitCts.Token);
+        await Task.Delay(50);
+        Assert.False(waitTask.IsCompleted);
+
+        await TestChannelFactory.DeliverChannelMessageAsync(channel, MessageType.SSH_MSG_CHANNEL_CLOSE);
+        await waitTask.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.True(command.Completion.IsCompletedSuccessfully);
+        Assert.Null(command.ExitCode);
+        await channel.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Completion_WaitAsyncStaysBoundedWhenChannelRemainsOpen()
+    {
+        var channel = await TestChannelFactory.OpenChannelAsync();
+        var command = new SshCommand(channel);
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => command.Completion.WaitAsync(cts.Token));
+        Assert.False(command.Completion.IsCompleted);
+        await channel.DisposeAsync();
+    }
+
+    [Fact]
     public async Task RequestPseudoTerminalAsync_SecondCall_Throws()
     {
         var channel = await TestChannelFactory.OpenChannelAsync();

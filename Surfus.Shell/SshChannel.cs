@@ -52,6 +52,7 @@ namespace Surfus.Shell
 
         // Completed by the read loop on CHANNEL_OPEN_CONFIRMATION (or failure/close) before OpenAsync resumes.
         private readonly TaskCompletionSource _openTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _closedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly object _openLock = new();
 
         internal static readonly TimeSpan CloseSendTimeout = TimeSpan.FromSeconds(2);
@@ -75,6 +76,11 @@ namespace Surfus.Shell
         /// Whether the channel is still open.
         /// </summary>
         public bool IsOpen => _closed == 0 && _opened;
+
+        /// <summary>
+        /// Completes when the channel closes, whether or not the server provided an exit status.
+        /// </summary>
+        internal Task Completion => _closedTcs.Task;
 
         /// <summary>
         /// The exit code returned by the remote process, or null if not yet received.
@@ -222,6 +228,7 @@ namespace Surfus.Shell
             {
                 Interlocked.Exchange(ref _closed, 1);
             }
+            _closedTcs.TrySetResult();
             Stdout.Complete(error);
             Stderr.Complete(error);
             if (releaseBuffered)
