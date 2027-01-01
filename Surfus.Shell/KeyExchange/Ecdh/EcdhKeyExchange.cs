@@ -63,7 +63,7 @@ namespace Surfus.Shell.KeyExchange.Ecdh
 
             // Parse server's public key (uncompressed point)
             var qS = serverPublicKey.AsSpan();
-            if (qS[0] != 0x04)
+            if (qS.Length < 3 || qS.Length % 2 == 0 || qS[0] != 0x04)
             {
                 throw new SshException("Server ECDH public key is not in uncompressed format.");
             }
@@ -84,19 +84,12 @@ namespace Surfus.Shell.KeyExchange.Ecdh
 
             // Shared secret K is an mpint (strip leading zeros, ensure positive)
             var k = new BigInt(new BigInteger(sharedSecret, isUnsigned: true, isBigEndian: true));
+            CryptographicOperations.ZeroMemory(sharedSecret);
 
             var signingAlgorithm = _context.Algorithms.CreateSigner(
                 _kexInitExchangeResult.ServerHostKeyAlgorithm,
                 serverHostKey
             );
-
-            _context.ServerCertificate = serverHostKey;
-            _context.ServerCertificateSize = signingAlgorithm.KeySize;
-
-            if (_context.HostKeyCallback != null && !await _context.HostKeyCallback(serverHostKey, cancellationToken).ConfigureAwait(false))
-            {
-                throw new SshException("Rejected Host Key.");
-            }
 
             // Compute exchange hash H
             var qCMem = (ReadOnlyMemory<byte>)qC;
@@ -126,12 +119,19 @@ namespace Surfus.Shell.KeyExchange.Ecdh
                 h = hashAlg.ComputeHash(byteWriter.Bytes);
             }
 
+            // Verify proof of possession before invoking trust callbacks that may persist or prompt.
             if (!signingAlgorithm.VerifySignature(h, hSignature))
             {
                 throw new SshException("Invalid Host Signature.");
             }
 
-            CryptographicOperations.ZeroMemory(sharedSecret);
+            if (_context.HostKeyCallback != null && !await _context.HostKeyCallback(serverHostKey, cancellationToken).ConfigureAwait(false))
+            {
+                throw new SshException("Rejected Host Key.");
+            }
+
+            _context.ServerCertificate = serverHostKey;
+            _context.ServerCertificateSize = signingAlgorithm.KeySize;
 
             return new KeyExchangeResult(h, k);
         }

@@ -15,7 +15,8 @@ namespace Surfus.Shell.Messages.KeyExchange
             RandomGenerator.GetBytes(randomBytes);
             RandomBytes = randomBytes;
 
-            KexAlgorithms = new NameList(algorithms.KeyExchangeNames);
+            // Advertise OpenSSH strict key exchange; pseudo-algorithm is never negotiated as a KEX method.
+            KexAlgorithms = new NameList(["kex-strict-c-v00@openssh.com", .. algorithms.KeyExchangeNames]);
             ServerHostKeyAlgorithms = new NameList(algorithms.HostKeyNames);
             EncryptionClientToServer = new NameList(algorithms.EncryptionNames);
             EncryptionServerToClient = new NameList(algorithms.EncryptionNames);

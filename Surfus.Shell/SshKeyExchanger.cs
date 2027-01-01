@@ -203,15 +203,31 @@ namespace Surfus.Shell
 
         private static bool FirstAlgorithmEquals(ReadOnlySpan<byte> nameList, string algorithm)
         {
-            var comma = nameList.IndexOf((byte)',');
-            var first = comma >= 0 ? nameList.Slice(0, comma) : nameList;
-            return first.SequenceEqual(System.Text.Encoding.ASCII.GetBytes(algorithm));
+            var remaining = nameList;
+            while (!remaining.IsEmpty)
+            {
+                var comma = remaining.IndexOf((byte)',');
+                var first = comma >= 0 ? remaining.Slice(0, comma) : remaining;
+                remaining = comma >= 0 ? remaining.Slice(comma + 1) : default;
+
+                // Pseudo-algorithms are capability markers, never the guessed first KEX algorithm.
+                if (first.StartsWith("kex-strict-"u8) || first.StartsWith("ext-info-"u8))
+                {
+                    continue;
+                }
+                return first.SequenceEqual(System.Text.Encoding.ASCII.GetBytes(algorithm));
+            }
+            return false;
         }
 
         private static string NegotiateAlgorithm(NameList client, SshNameList server)
         {
             foreach (var name in client.Names)
             {
+                if (name.StartsWith("kex-strict-", StringComparison.Ordinal))
+                {
+                    continue;
+                }
                 if (server.Contains(System.Text.Encoding.ASCII.GetBytes(name)))
                     return name;
             }
