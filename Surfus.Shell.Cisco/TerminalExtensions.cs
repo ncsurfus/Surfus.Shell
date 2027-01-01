@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using Surfus.Shell.Exceptions;
 
 namespace Surfus.Shell.Cisco
 {
@@ -15,6 +16,10 @@ namespace Surfus.Shell.Cisco
     /// </summary>
     internal static class TerminalExtensions
     {
+        // Bound accumulated output so a device that never sends the expected text cannot grow memory or match work forever.
+        private const int MaxAccumulatedLength = 128 * 1024;
+        private static readonly TimeSpan RegexMatchTimeout = TimeSpan.FromSeconds(5);
+
         // Bytes already read from the stream but not yet consumed by a previous read/expect call.
         // Keyed per terminal so it survives across calls without adding state to SshTerminal.
         private static readonly ConditionalWeakTable<SshTerminal, PendingBuffer> PendingBuffers = new();
@@ -174,15 +179,22 @@ namespace Surfus.Shell.Cisco
             var pending = GetPending(terminal);
             var decoded = new DecodedBuffer(pending.Take());
             var buf = new byte[4096];
+            var overLimit = false;
             try
             {
                 int index;
                 while ((index = decoded.Text.IndexOf(plainText, StringComparison.Ordinal)) == -1)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     var n = await terminal.StandardOutput.ReadAsync(buf, 0, buf.Length, cancellationToken).ConfigureAwait(false);
                     if (n == 0)
                         throw new EndOfStreamException("Connection closed before expected data was received");
                     decoded.Append(buf.AsSpan(0, n));
+                    if (decoded.Text.Length > MaxAccumulatedLength)
+                    {
+                        overLimit = true;
+                        throw new SshException("Terminal output exceeded the maximum buffer size while expecting text.");
+                    }
                 }
                 var text = decoded.Text;
                 index += plainText.Length;
@@ -191,7 +203,9 @@ namespace Surfus.Shell.Cisco
             }
             catch
             {
-                pending.Put(decoded.RemainingBytes(0));
+                // Drop flood data that broke the cap so later reads on this terminal are not poisoned by it.
+                if (!overLimit)
+                    pending.Put(decoded.RemainingBytes(0));
                 throw;
             }
         }
@@ -212,22 +226,35 @@ namespace Surfus.Shell.Cisco
             var pending = GetPending(terminal);
             var decoded = new DecodedBuffer(pending.Take());
             var buf = new byte[4096];
+            var regex = new Regex(regexText, regexOptions, RegexMatchTimeout);
+            var discardPending = false;
             try
             {
                 Match match;
-                while (!(match = Regex.Match(decoded.Text, regexText, regexOptions)).Success)
+                while (!(match = regex.Match(decoded.Text)).Success)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     var n = await terminal.StandardOutput.ReadAsync(buf, 0, buf.Length, cancellationToken).ConfigureAwait(false);
                     if (n == 0)
                         throw new EndOfStreamException("Connection closed before expected data was received");
                     decoded.Append(buf.AsSpan(0, n));
+                    if (decoded.Text.Length > MaxAccumulatedLength)
+                    {
+                        discardPending = true;
+                        throw new SshException("Terminal output exceeded the maximum buffer size while matching a pattern.");
+                    }
                 }
                 pending.Put(decoded.RemainingBytes(match.Index + match.Length));
                 return match;
             }
+            catch (RegexMatchTimeoutException ex)
+            {
+                throw new SshException("Timed out while matching terminal output.", ex);
+            }
             catch
             {
-                pending.Put(decoded.RemainingBytes(0));
+                if (!discardPending)
+                    pending.Put(decoded.RemainingBytes(0));
                 throw;
             }
         }

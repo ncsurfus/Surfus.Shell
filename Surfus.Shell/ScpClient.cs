@@ -312,7 +312,9 @@ namespace Surfus.Shell
             try
             {
                 var flags = useLegacyFlag ? $"-O {modeFlag}" : modeFlag;
-                await command.StartAsync($"scp {flags} {EscapeShellArg(remotePath)}", cancellationToken).ConfigureAwait(false);
+                // Prefix leading '-' relative paths with ./ so remote scp's getopt treats them as paths, not options.
+                var scpPath = remotePath.StartsWith("-", StringComparison.Ordinal) ? "./" + remotePath : remotePath;
+                await command.StartAsync($"scp {flags} {EscapeShellArg(scpPath)}", cancellationToken).ConfigureAwait(false);
                 await transfer(command, () => accepted = true).ConfigureAwait(false);
             }
             catch (SshException ex)
@@ -336,8 +338,8 @@ namespace Surfus.Shell
         {
             foreach (var line in stderr.Split('\n'))
             {
-                var lower = line.ToLowerInvariant();
-                if (Regex.IsMatch(lower, @"\b(option|flag)\b") && Regex.IsMatch(lower, @"\bo\b"))
+                // Require an explicit option-error message naming uppercase O (or -O), not text about lowercase -o.
+                if (Regex.IsMatch(line, @"(?i:\b(?:invalid|illegal|unknown|unsupported)\s+option\b).*?(?:['""]O['""]|\s--?\s*O\b)"))
                 {
                     return true;
                 }

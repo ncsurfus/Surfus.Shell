@@ -55,14 +55,29 @@ internal static class SshVersionExchange
                         throw new SshException("Server version contains invalid characters.");
                     }
                     var version = Encoding.ASCII.GetString(buffer, 0, end);
-                    if (!version.StartsWith("SSH-2.0-") && !version.StartsWith("SSH-1.99-"))
+                    var isSsh2 = version.StartsWith("SSH-2.0-", StringComparison.Ordinal);
+                    var isSsh199 = version.StartsWith("SSH-1.99-", StringComparison.Ordinal);
+                    if (!isSsh2 && !isSsh199)
                     {
                         throw new SshException("Server version is not supported.");
+                    }
+                    if (version.Length <= (isSsh2 ? "SSH-2.0-".Length : "SSH-1.99-".Length))
+                    {
+                        throw new SshException("Server version is not supported: software version is empty.");
                     }
                     return new VersionExchangeResult(version, bannerLines);
                 }
 
-                bannerLines.Add(Encoding.UTF8.GetString(buffer, 0, end));
+                // Strip control characters (C0, DEL, C1, CR, ESC) so untrusted banners cannot emit terminal escapes.
+                var decodedBanner = new StringBuilder(end);
+                foreach (var ch in Encoding.UTF8.GetString(buffer, 0, end))
+                {
+                    if (!char.IsControl(ch))
+                    {
+                        decodedBanner.Append(ch);
+                    }
+                }
+                bannerLines.Add(decodedBanner.ToString());
                 if (bannerLines.Count >= MaxBannerLines)
                 {
                     throw new SshException("Too many banner lines before version string.");
@@ -72,7 +87,8 @@ internal static class SshVersionExchange
             }
 
             pos++;
-            if (pos > MaxLineLength)
+            // Count CRLF (or LF) against the 255-byte RFC 4253 limit: pos+1 is total line bytes including LF.
+            if (pos + 1 > MaxLineLength)
             {
                 throw new SshException($"Failed to exchange SSH version. Line exceeds {MaxLineLength} bytes.");
             }
