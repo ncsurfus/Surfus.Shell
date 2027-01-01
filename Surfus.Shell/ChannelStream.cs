@@ -20,11 +20,16 @@ namespace Surfus.Shell
             new UnboundedChannelOptions { SingleReader = false, SingleWriter = true }
         );
 
-        // Guards _currentEvent, _currentOffset and _bufferedBytes against concurrent release and read. Never held across awaits.
+        // Guards _currentEvent, _currentOffset, _bufferedBytes, _completed and _discarding. Never held across awaits.
         private readonly object _sync = new();
         private MessageEvent? _currentEvent;
         private int _currentOffset;
         private long _bufferedBytes;
+        private bool _completed;
+        private bool _discarding;
+
+        // Serializes reads so concurrent readers cannot overwrite each other's partially consumed event.
+        private readonly SemaphoreSlim _readLock = new(1, 1);
 
         internal Func<int, CancellationToken, ValueTask>? OnConsumed { get; init; }
 
@@ -54,23 +59,39 @@ namespace Surfus.Shell
                 return true;
             }
 
+            bool creditDiscarded;
             lock (_sync)
             {
-                if (_bufferedBytes + dataLength > MaxBufferSize)
+                if (_discarding)
                 {
+                    // The consumer detached this stream while the channel remains open; discard
+                    // the data but return its shared channel window credit to the peer.
                     messageEvent.Dispose();
-                    return false;
+                    creditDiscarded = true;
                 }
-
-                _bufferedBytes += dataLength;
-                if (!_channel.Writer.TryWrite(messageEvent))
+                else
                 {
-                    _bufferedBytes -= dataLength;
-                    messageEvent.Dispose();
-                }
+                    if (_bufferedBytes + dataLength > MaxBufferSize)
+                    {
+                        messageEvent.Dispose();
+                        return false;
+                    }
 
-                return true;
+                    _bufferedBytes += dataLength;
+                    if (!_channel.Writer.TryWrite(messageEvent))
+                    {
+                        _bufferedBytes -= dataLength;
+                        messageEvent.Dispose();
+                    }
+                    return true;
+                }
             }
+
+            if (creditDiscarded)
+            {
+                CreditDiscarded(dataLength);
+            }
+            return true;
         }
 
         /// <summary>Releases unread events to return their pooled buffers; completion state is unchanged.</summary>
@@ -78,17 +99,26 @@ namespace Surfus.Shell
         {
             lock (_sync)
             {
-                ReleaseCurrentLocked();
-                while (_channel.Reader.TryRead(out var evt))
-                    evt.Dispose();
-                _bufferedBytes = 0;
+                ReleaseBufferedLocked();
             }
+        }
+
+        // Caller must hold _sync. Returns the number of unread bytes released.
+        private long ReleaseBufferedLocked()
+        {
+            var released = _bufferedBytes;
+            ReleaseCurrentLocked();
+            while (_channel.Reader.TryRead(out var evt))
+                evt.Dispose();
+            _bufferedBytes = 0;
+            return released;
         }
 
         internal void Complete(Exception? error = null)
         {
             lock (_sync)
             {
+                _completed = true;
                 if (error != null)
                 {
                     _error = error;
@@ -100,6 +130,32 @@ namespace Surfus.Shell
                 }
             }
             _channel.Writer.TryComplete();
+        }
+
+        private void CreditDiscarded(long count)
+        {
+            if (count <= 0)
+                return;
+
+            var handler = OnConsumed;
+            if (handler == null)
+                return;
+
+            _ = CreditDiscardedAsync(handler, (int)Math.Min(count, int.MaxValue));
+        }
+
+        private static async Task CreditDiscardedAsync(
+            Func<int, CancellationToken, ValueTask> handler,
+            int count)
+        {
+            try
+            {
+                await handler(count, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Discarding output must not surface callback failures to the read loop.
+            }
         }
 
         private volatile Exception? _error;
@@ -122,36 +178,44 @@ namespace Surfus.Shell
             if (buffer.Length == 0)
                 return 0;
 
-            int totalCopied;
-            lock (_sync)
+            await _readLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
             {
-                totalCopied = CopyLocked(buffer.Span);
-            }
-
-            while (totalCopied == 0)
-            {
-                if (!await _channel.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
-                {
-                    if (_error is { } err)
-                        throw err;
-                    return 0;
-                }
-
+                int totalCopied;
                 lock (_sync)
                 {
-                    if (_channel.Reader.TryRead(out var evt))
+                    totalCopied = CopyLocked(buffer.Span);
+                }
+
+                while (totalCopied == 0)
+                {
+                    if (!await _channel.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
                     {
-                        _currentEvent = evt;
-                        _currentOffset = 0;
-                        totalCopied = CopyLocked(buffer.Span);
+                        if (_error is { } err)
+                            throw err;
+                        return 0;
+                    }
+
+                    lock (_sync)
+                    {
+                        if (_channel.Reader.TryRead(out var evt))
+                        {
+                            _currentEvent = evt;
+                            _currentOffset = 0;
+                            totalCopied = CopyLocked(buffer.Span);
+                        }
                     }
                 }
-            }
 
-            var handler = OnConsumed;
-            if (handler != null)
-                await handler(totalCopied, cancellationToken).ConfigureAwait(false);
-            return totalCopied;
+                var handler = OnConsumed;
+                if (handler != null)
+                    await handler(totalCopied, cancellationToken).ConfigureAwait(false);
+                return totalCopied;
+            }
+            finally
+            {
+                _readLock.Release();
+            }
         }
 
         // Caller must hold _sync so pooled buffers cannot be returned mid-copy.
@@ -221,8 +285,21 @@ namespace Surfus.Shell
         {
             if (disposing)
             {
+                long discarded = 0;
+                bool creditDiscard = false;
+                lock (_sync)
+                {
+                    // Disposing a single stream detaches only that stream; keep crediting its
+                    // bytes so the shared channel window does not stall the other stream.
+                    creditDiscard = !_completed;
+                    _discarding = true;
+                    discarded = ReleaseBufferedLocked();
+                }
                 Complete();
-                ReleaseBufferedEvents();
+                if (creditDiscard)
+                {
+                    CreditDiscarded(discarded);
+                }
             }
             base.Dispose(disposing);
         }
