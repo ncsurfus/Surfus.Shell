@@ -176,8 +176,7 @@ namespace Surfus.Shell
                         async (command, markAccepted) =>
                         {
                             var stdout = new ScpStreamReader(command.StandardOutput);
-                            await command.StandardInput.WriteAsync(new byte[] { 0 }, cancellationToken).ConfigureAwait(false);
-                            await command.StandardInput.FlushAsync(cancellationToken).ConfigureAwait(false);
+                            await SendAckAsync(command.StandardInput, cancellationToken).ConfigureAwait(false);
 
                             // Read file header: C<permissions> <size> <filename>\n
                             var headerLine = await stdout.ReadLineAsync(cancellationToken).ConfigureAwait(false);
@@ -197,8 +196,7 @@ namespace Surfus.Shell
                                 throw new SshException($"Invalid SCP file header: {SanitizeServerText(headerLine)}");
                             }
 
-                            await command.StandardInput.WriteAsync(new byte[] { 0 }, cancellationToken).ConfigureAwait(false);
-                            await command.StandardInput.FlushAsync(cancellationToken).ConfigureAwait(false);
+                            await SendAckAsync(command.StandardInput, cancellationToken).ConfigureAwait(false);
 
                             var buffer = new byte[32768];
                             var remaining = fileSize;
@@ -226,8 +224,7 @@ namespace Surfus.Shell
                                 throw new SshException($"SCP error: {SanitizeServerText(msg)}");
                             }
 
-                            await command.StandardInput.WriteAsync(new byte[] { 0 }, cancellationToken).ConfigureAwait(false);
-                            await command.StandardInput.FlushAsync(cancellationToken).ConfigureAwait(false);
+                            await SendAckAsync(command.StandardInput, cancellationToken).ConfigureAwait(false);
                         },
                         cancellationToken
                     )
@@ -331,6 +328,19 @@ namespace Surfus.Shell
             finally
             {
                 await DisposeCommandAsync().ConfigureAwait(false);
+            }
+        }
+
+        // A failing remote scp may close before reading our ACKs; ignore a failed write so its buffered stdout error is still reported.
+        private static async Task SendAckAsync(Stream standardInput, CancellationToken cancellationToken)
+        {
+            try
+            {
+                await standardInput.WriteAsync(new byte[] { 0 }, cancellationToken).ConfigureAwait(false);
+                await standardInput.FlushAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (SshException)
+            {
             }
         }
 
