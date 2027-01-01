@@ -59,6 +59,13 @@ namespace Surfus.Shell
             return OnSend(message, cancellationToken);
         }
 
-        public void Dispose() => Complete();
+        public void Dispose()
+        {
+            Complete();
+            while (_channel.Reader.TryRead(out var message))
+            {
+                message.Dispose();
+            }
+        }
     }
 }

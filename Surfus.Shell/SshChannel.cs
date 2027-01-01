@@ -31,6 +31,8 @@ namespace Surfus.Shell
 
         // Bytes consumed by the reader since the last window adjust. Accumulated via Interlocked.Add;
         // flushed in FlushWindowAdjustAsync using a CompareExchange loop to avoid losing concurrent additions.
+        // The RFC 4254 window is channel-wide (shared by stdout and stderr); stream overflow closes the
+        // channel rather than refilling window credit that an unread stream could keep exhausting.
         private long _consumedBytes;
 
         private readonly Channel<bool> _sendWindowSignal = Channel.CreateBounded<bool>(1);
@@ -43,6 +45,13 @@ namespace Surfus.Shell
 
         // Serializes data, EOF, window adjust and close so none of them reach the wire after CHANNEL_CLOSE.
         private readonly SemaphoreSlim _sendGate = new(1, 1);
+
+        // Serializes whole stdin writes against EOF so EOF cannot land between chunks of one write.
+        private readonly SemaphoreSlim _stdinWriteLock = new(1, 1);
+        private bool _eofSent;
+
+        // Completed by the read loop on CHANNEL_OPEN_CONFIRMATION (or failure/close) before OpenAsync resumes.
+        private readonly TaskCompletionSource _openTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         private volatile bool _opened;
         private int _closed; // 0 = open, 1 = closed. Used with Interlocked for atomic close.
@@ -180,20 +189,14 @@ namespace Surfus.Shell
         /// </summary>
         public async Task CloseAsync(CancellationToken cancellationToken)
         {
-            Interlocked.Exchange(ref _closed, 1);
-            _sendWindowSignal.Writer.TryComplete();
-            FailPendingRequests(new SshException("Channel closed."));
+            CloseState(error: null, releaseBuffered: false);
             await SendCloseOnceAsync(cancellationToken).ConfigureAwait(false);
         }
 
         /// <inheritdoc/>
         public async ValueTask DisposeAsync()
         {
-            Interlocked.Exchange(ref _closed, 1);
-            Stdout.Complete();
-            Stderr.Complete();
-            _sendWindowSignal.Writer.TryComplete();
-            FailPendingRequests(new SshException("Channel closed."));
+            CloseState(error: null, releaseBuffered: true);
             try
             {
                 await SendCloseOnceAsync(CancellationToken.None).ConfigureAwait(false);
@@ -202,8 +205,59 @@ namespace Surfus.Shell
             {
                 // Best-effort: the connection may already be gone.
             }
+        }
+
+        // Graceful close keeps buffered output readable for draining; failure/dispose releases pooled events immediately.
+        private void CloseState(Exception? error, bool releaseBuffered)
+        {
+            var closeError = error ?? new SshException("Channel closed.");
+            Interlocked.Exchange(ref _closed, 1);
+            Stdout.Complete(error);
+            Stderr.Complete(error);
+            if (releaseBuffered)
+            {
+                Stdout.ReleaseBufferedEvents();
+                Stderr.ReleaseBufferedEvents();
+            }
+
+            _sendWindowSignal.Writer.TryComplete();
+            FailPendingRequests(closeError);
+            _openTcs.TrySetException(closeError);
             Registration?.Dispose();
             Inbox.Dispose();
+        }
+
+        // Containment for per-channel failures (buffer overflow, malformed channel request) so the connection survives.
+        private void FailChannel(Exception error)
+        {
+            CloseState(error, releaseBuffered: true);
+            _ = SendCloseInBackgroundAsync();
+        }
+
+        private async Task SendCloseInBackgroundAsync()
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            try
+            {
+                await SendCloseOnceAsync(cts.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best-effort reciprocal close; exceptions must never fault the read loop or go unobserved.
+            }
+        }
+
+        private async Task CloseLateConfirmedChannelAsync(uint serverChannelId)
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            try
+            {
+                await Inbox.SendAsync(new ChannelClose(serverChannelId), cts.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best-effort: the connection may already be gone.
+            }
         }
 
         private async Task SendCloseOnceAsync(CancellationToken cancellationToken)
@@ -235,106 +289,120 @@ namespace Surfus.Shell
             // WINDOW_ADJUST goes out before the peer's send window runs out, whatever size was chosen.
             WindowRefill = (int)Math.Clamp((long)openMessage.InitialWindowSize / 2, 1L, int.MaxValue);
             await Inbox.SendAsync(openMessage, cancellationToken).ConfigureAwait(false);
+            await _openTcs.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
 
-            while (true)
+            // The server can close the channel immediately after confirming; never return a dead open channel.
+            if (!IsOpen)
             {
-                using var msg = await Inbox.ReadAsync(cancellationToken).ConfigureAwait(false);
-                switch (msg.Type)
-                {
-                    case MessageType.SSH_MSG_CHANNEL_OPEN_CONFIRMATION:
-                        var confirm = new ChannelOpenConfirmationView(msg.Payload);
-                        ServerId = confirm.SenderChannel;
-                        Interlocked.Exchange(ref _sendWindow, confirm.InitialWindowSize);
-                        // A zero maximum is malformed; one byte keeps claims positive without looping on an empty packet.
-                        _maxPacketData = (int)Math.Clamp(confirm.MaximumPacketSize, 1u, (uint)MaxPacketData);
-                        _opened = true;
-                        return;
-                    case MessageType.SSH_MSG_CHANNEL_OPEN_FAILURE:
-                        throw new SshException("Server refused to open channel.");
-                }
+                throw new SshException("Channel closed while opening.");
             }
         }
 
         internal async Task WriteDataAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
         {
-            var offset = 0;
-            while (offset < buffer.Length)
+            await _stdinWriteLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
             {
-                int claimed;
-                while (true)
+                if (_eofSent)
                 {
+                    throw new SshException("Channel EOF already sent.");
+                }
+
+                var offset = 0;
+                while (offset < buffer.Length)
+                {
+                    int claimed;
+                    while (true)
+                    {
+                        if (!IsOpen)
+                        {
+                            throw new SshException("Channel closed.");
+                        }
+
+                        var current = Interlocked.Read(ref _sendWindow);
+                        if (current == 0)
+                        {
+                            try
+                            {
+                                await _sendWindowSignal.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+                            }
+                            catch (ChannelClosedException)
+                            {
+                                throw new SshException("Channel closed.");
+                            }
+                            continue;
+                        }
+
+                        claimed = (int)Math.Min(Math.Min(buffer.Length - offset, current), _maxPacketData);
+                        if (Interlocked.CompareExchange(ref _sendWindow, current - claimed, current) == current)
+                        {
+                            // One signal wakes one waiter; keep signaling while window remains.
+                            if (current - claimed > 0)
+                            {
+                                _sendWindowSignal.Writer.TryWrite(true);
+                            }
+                            break;
+                        }
+                    }
+
+                    // Re-check after claiming — if closed between claim and send, don't send.
                     if (!IsOpen)
                     {
                         throw new SshException("Channel closed.");
                     }
 
-                    var current = Interlocked.Read(ref _sendWindow);
-                    if (current == 0)
+                    try
                     {
-                        try
-                        {
-                            await _sendWindowSignal.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-                        }
-                        catch (ChannelClosedException)
-                        {
-                            throw new SshException("Channel closed.");
-                        }
-                        continue;
+                        var data = new ChannelData(ServerId, buffer.Slice(offset, claimed));
+                        await SendWhileOpenAsync(data, cancellationToken).ConfigureAwait(false);
                     }
-
-                    claimed = (int)Math.Min(Math.Min(buffer.Length - offset, current), _maxPacketData);
-                    if (Interlocked.CompareExchange(ref _sendWindow, current - claimed, current) == current)
+                    catch
                     {
-                        // One signal wakes one waiter; keep signaling while window remains.
-                        if (current - claimed > 0)
-                        {
-                            _sendWindowSignal.Writer.TryWrite(true);
-                        }
-                        break;
+                        // Release the claimed quota so a failed send does not leak window.
+                        AddSendWindow(claimed);
+                        throw;
                     }
+                    offset += claimed;
                 }
-
-                // Re-check after claiming — if closed between claim and send, don't send.
-                if (!IsOpen)
-                {
-                    throw new SshException("Channel closed.");
-                }
-
-                try
-                {
-                    var data = new ChannelData(ServerId, buffer.Slice(offset, claimed));
-                    await SendWhileOpenAsync(data, cancellationToken).ConfigureAwait(false);
-                }
-                catch
-                {
-                    // Release the claimed quota so a failed send does not leak window.
-                    AddSendWindow(claimed);
-                    throw;
-                }
-                offset += claimed;
+            }
+            finally
+            {
+                _stdinWriteLock.Release();
             }
         }
 
         /// <summary>Sends EOF to the server, signaling no more data will be written.</summary>
         internal async Task SendEofAsync(CancellationToken cancellationToken)
         {
-            await SendWhileOpenAsync(new ChannelEof(ServerId), cancellationToken).ConfigureAwait(false);
-        }
+            await _stdinWriteLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (_eofSent)
+                {
+                    return;
+                }
+                _eofSent = true;
 
-        // IMessageHandler methods below are always called from the single-threaded SshClient read loop.
+                await SendWhileOpenAsync(new ChannelEof(ServerId), cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                _stdinWriteLock.Release();
+            }
+        }
 
         Func<IClientMessage, CancellationToken, Task> IMessageHandler.OnSend
         {
             set => Inbox.OnSend = value;
         }
 
-        async ValueTask<bool> IMessageHandler.ProcessMessageAsync(MessageEvent messageEvent)
+        ValueTask<bool> IMessageHandler.ProcessMessageAsync(MessageEvent messageEvent)
         {
             // Messages 91-100 start with a recipient channel id; CHANNEL_OPEN (90) starts with a channel type string.
             var typeId = messageEvent.TypeId;
             if (typeId < (byte)MessageType.SSH_MSG_CHANNEL_OPEN_CONFIRMATION || typeId > (byte)MessageType.SSH_MSG_CHANNEL_FAILURE)
             {
-                return false;
+                return ValueTask.FromResult(false);
             }
 
             var payload = messageEvent.Payload;
@@ -344,81 +412,137 @@ namespace Surfus.Shell
             }
 
             var recipientChannel = new SpanReader(payload).ReadUInt32();
-            if (recipientChannel != ClientId) return false;
+            if (recipientChannel != ClientId)
+                return ValueTask.FromResult(false);
 
             if (!_opened)
             {
-                await Inbox.DeliverAsync(messageEvent).ConfigureAwait(false);
-                return true;
+                switch (messageEvent.Type)
+                {
+                    case MessageType.SSH_MSG_CHANNEL_OPEN_CONFIRMATION:
+                    {
+                        try
+                        {
+                            var confirm = new ChannelOpenConfirmationView(payload);
+                            if (Volatile.Read(ref _closed) != 0)
+                            {
+                                // Confirmation arrived after local close/cancel; close the server's channel without opening ours.
+                                _ = CloseLateConfirmedChannelAsync(confirm.SenderChannel);
+                                return ValueTask.FromResult(false);
+                            }
+
+                            ServerId = confirm.SenderChannel;
+                            Interlocked.Exchange(ref _sendWindow, confirm.InitialWindowSize);
+                            // A zero maximum is malformed; one byte keeps claims positive without looping on an empty packet.
+                            _maxPacketData = (int)Math.Clamp(confirm.MaximumPacketSize, 1u, (uint)MaxPacketData);
+                            _opened = true;
+                            _openTcs.TrySetResult();
+                        }
+                        catch (Exception ex) when (ex is SshException or ArgumentException or IndexOutOfRangeException)
+                        {
+                            FailChannel(ex as SshException ?? new SshException("Malformed channel open confirmation.", ex));
+                        }
+                        return ValueTask.FromResult(false);
+                    }
+
+                    case MessageType.SSH_MSG_CHANNEL_OPEN_FAILURE:
+                        FailChannel(new SshException("Server refused to open channel."));
+                        return ValueTask.FromResult(false);
+
+                    case MessageType.SSH_MSG_CHANNEL_CLOSE:
+                        FailChannel(new SshException("Channel closed before it was opened."));
+                        return ValueTask.FromResult(false);
+
+                    default:
+                        // Never queue pre-open messages into Inbox; returning false lets the caller dispose the event.
+                        return ValueTask.FromResult(false);
+                }
             }
 
             switch (messageEvent.Type)
             {
                 case MessageType.SSH_MSG_CHANNEL_DATA:
-                    Stdout.Push(messageEvent);
-                    return true;
+                    return ValueTask.FromResult(PushData(Stdout, messageEvent));
 
                 case MessageType.SSH_MSG_CHANNEL_EXTENDED_DATA:
-                    (CombineStderr ? Stdout : Stderr).Push(messageEvent);
-                    return true;
+                    return ValueTask.FromResult(PushData(CombineStderr ? Stdout : Stderr, messageEvent));
 
                 case MessageType.SSH_MSG_CHANNEL_WINDOW_ADJUST:
                 {
-                    var msg = new ChannelWindowAdjustView(messageEvent.Payload);
-                    AddSendWindow(msg.BytesToAdd);
-                    return false;
+                    try
+                    {
+                        var msg = new ChannelWindowAdjustView(messageEvent.Payload);
+                        AddSendWindow(msg.BytesToAdd);
+                    }
+                    catch (Exception ex) when (ex is SshException or ArgumentException or IndexOutOfRangeException)
+                    {
+                        FailChannel(ex as SshException ?? new SshException("Malformed channel window adjust.", ex));
+                    }
+                    return ValueTask.FromResult(false);
                 }
 
                 case MessageType.SSH_MSG_CHANNEL_SUCCESS:
                     DequeueRequest(true);
-                    return false;
+                    return ValueTask.FromResult(false);
 
                 case MessageType.SSH_MSG_CHANNEL_FAILURE:
                     DequeueRequest(false);
-                    return false;
+                    return ValueTask.FromResult(false);
 
                 case MessageType.SSH_MSG_CHANNEL_REQUEST:
                 {
-                    var req = new ChannelRequestView(messageEvent.Payload);
-                    if (req.RequestType.Is("exit-status"u8))
-                        ExitCode = (int)req.ExitStatus;
-                    return false;
+                    try
+                    {
+                        var req = new ChannelRequestView(messageEvent.Payload);
+                        if (req.RequestType.Is("exit-status"u8))
+                        {
+                            if (req.RequestData.Length < 4)
+                                throw new SshException("Malformed exit-status request data.");
+                            ExitCode = (int)req.ExitStatus;
+                        }
+                    }
+                    catch (Exception ex) when (ex is SshException or ArgumentException or IndexOutOfRangeException)
+                    {
+                        FailChannel(ex as SshException ?? new SshException("Malformed channel request.", ex));
+                    }
+                    return ValueTask.FromResult(false);
                 }
 
                 case MessageType.SSH_MSG_CHANNEL_EOF:
                     Stdout.Complete();
                     Stderr.Complete();
-                    return false;
+                    return ValueTask.FromResult(false);
 
                 case MessageType.SSH_MSG_CHANNEL_CLOSE:
-                    Interlocked.Exchange(ref _closed, 1);
-                    Stdout.Complete();
-                    Stderr.Complete();
-                    _sendWindowSignal.Writer.TryComplete();
-                    FailPendingRequests(new SshException("Channel closed."));
-                    try
-                    {
-                        await SendCloseOnceAsync(CancellationToken.None).ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        // Best-effort reciprocal close; the connection may already be gone.
-                    }
-                    return false;
+                    CloseState(error: null, releaseBuffered: false);
+                    _ = SendCloseInBackgroundAsync();
+                    return ValueTask.FromResult(false);
 
                 default:
-                    return false;
+                    return ValueTask.FromResult(false);
             }
+        }
+
+        // Takes ownership of the event; overflow or malformed framing fails only this channel.
+        private bool PushData(ChannelStream stream, MessageEvent messageEvent)
+        {
+            try
+            {
+                if (!stream.Push(messageEvent))
+                    FailChannel(new SshException("Channel received too much data."));
+            }
+            catch (Exception ex) when (ex is SshException or ArgumentException or IndexOutOfRangeException)
+            {
+                messageEvent.Dispose();
+                FailChannel(ex as SshException ?? new SshException("Malformed channel data.", ex));
+            }
+            return true;
         }
 
         void IMessageHandler.OnError(Exception error)
         {
             Inbox.OnError(error);
-            Interlocked.Exchange(ref _closed, 1);
-            Stdout.Complete(error);
-            Stderr.Complete(error);
-            _sendWindowSignal.Writer.TryComplete();
-            FailPendingRequests(error);
+            CloseState(error, releaseBuffered: true);
         }
 
         private void FailPendingRequests(Exception error)
@@ -450,7 +574,8 @@ namespace Surfus.Shell
 
         private void AddSendWindow(long bytes)
         {
-            long current, updated;
+            long current,
+                updated;
             do
             {
                 current = Interlocked.Read(ref _sendWindow);
@@ -474,16 +599,16 @@ namespace Surfus.Shell
         }
 
         /// <summary>Accumulates consumed bytes and triggers a window adjust when the threshold is reached.</summary>
-        private ValueTask OnBytesConsumedAsync(int count)
+        private ValueTask OnBytesConsumedAsync(int count, CancellationToken cancellationToken)
         {
             if (Interlocked.Add(ref _consumedBytes, count) >= WindowRefill)
             {
-                return FlushWindowAdjustAsync();
+                return FlushWindowAdjustAsync(cancellationToken, retryAfterCancellation: true);
             }
             return ValueTask.CompletedTask;
         }
 
-        private async ValueTask FlushWindowAdjustAsync()
+        private async ValueTask FlushWindowAdjustAsync(CancellationToken cancellationToken, bool retryAfterCancellation)
         {
             // Use CompareExchange loop to subtract only what we're claiming, so concurrent
             // additions from the other stream's OnConsumed are not lost.
@@ -504,13 +629,24 @@ namespace Surfus.Shell
 
             try
             {
-                await SendWhileOpenAsync(new ChannelWindowAdjust(ServerId, (uint)toRefill), CancellationToken.None).ConfigureAwait(false);
+                await SendWhileOpenAsync(new ChannelWindowAdjust(ServerId, (uint)toRefill), cancellationToken).ConfigureAwait(false);
             }
             catch
             {
-                // Restore so a later flush retries sending the adjust.
+                // Credit is restored once; bytes already copied into the caller's buffer are never lost to cancellation.
                 Interlocked.Add(ref _consumedBytes, toRefill);
+                if (retryAfterCancellation && cancellationToken.IsCancellationRequested && IsOpen)
+                {
+                    // The peer's window may already be exhausted, so finish the adjust on an independent bounded token.
+                    _ = RetryWindowAdjustAsync();
+                }
             }
+        }
+
+        private async Task RetryWindowAdjustAsync()
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await FlushWindowAdjustAsync(cts.Token, retryAfterCancellation: false).ConfigureAwait(false);
         }
     }
 }

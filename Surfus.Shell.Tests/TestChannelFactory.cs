@@ -33,9 +33,11 @@ internal static class TestChannelFactory
         BinaryPrimitives.WriteUInt32BigEndian(confirmation.AsSpan(4), 7); // server channel id
         BinaryPrimitives.WriteUInt32BigEndian(confirmation.AsSpan(8), peerWindow);
         BinaryPrimitives.WriteUInt32BigEndian(confirmation.AsSpan(12), peerMaxPacketSize);
-        await channel.Inbox.DeliverAsync(CreateMessage(MessageType.SSH_MSG_CHANNEL_OPEN_CONFIRMATION, confirmation));
+        var openTask = channel.OpenAsync(new ChannelOpenSession(channel.ClientId, 35000), CancellationToken.None);
+        using var confirmationEvent = CreateMessage(MessageType.SSH_MSG_CHANNEL_OPEN_CONFIRMATION, confirmation);
+        await ((IMessageHandler)channel).ProcessMessageAsync(confirmationEvent);
 
-        await channel.OpenAsync(new ChannelOpenSession(channel.ClientId, 35000), CancellationToken.None);
+        await openTask;
         return channel;
     }
 
