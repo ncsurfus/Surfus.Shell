@@ -63,7 +63,9 @@ public sealed class SshTestServer : IAsyncDisposable
         string? originatorLogPath = null,
         string keepAliveMode = "reply",
         bool requireCode = false,
-        string? directTcpIpGateDir = null
+        string? directTcpIpGateDir = null,
+        string? tcpipForwardMode = null,
+        string? tcpipForwardLogPath = null
     )
     {
         var serverPath = FindServerBinary();
@@ -121,6 +123,16 @@ public sealed class SshTestServer : IAsyncDisposable
         {
             psi.ArgumentList.Add("--direct-tcpip-gate-dir");
             psi.ArgumentList.Add(directTcpIpGateDir);
+        }
+        if (tcpipForwardMode != null)
+        {
+            psi.ArgumentList.Add("--tcpip-forward-mode");
+            psi.ArgumentList.Add(tcpipForwardMode);
+        }
+        if (tcpipForwardLogPath != null)
+        {
+            psi.ArgumentList.Add("--tcpip-forward-log");
+            psi.ArgumentList.Add(tcpipForwardLogPath);
         }
 
         var process = Process.Start(psi) ?? throw new Exception("Failed to start test SSH server");
