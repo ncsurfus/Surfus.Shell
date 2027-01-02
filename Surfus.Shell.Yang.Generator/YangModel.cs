@@ -252,6 +252,7 @@ namespace Surfus.Shell.Yang.Generator
         public bool IsSubmodule { get; set; }
         public string Name { get; set; } = string.Empty;
         public string YangVersion { get; set; } = "1.0";
+        public string? Revision { get; set; }
         public string? Namespace { get; set; }
         public string? Prefix { get; set; }
         public string? BelongsToModule { get; set; }

@@ -1031,6 +1031,304 @@ public class YangGeneratorTests
     }
 
     [Fact]
+    public void Generate_YangVersionOne_GeneratesModuleAndSubmoduleAndRestrictsActions()
+    {
+        var module = """
+            module parent {
+              yang-version 1;
+              namespace "urn:example:parent";
+              prefix p;
+              include child;
+              container system { uses details; }
+            }
+            """;
+        var submodule = """
+            submodule child {
+              yang-version 1;
+              belongs-to parent { prefix p; }
+              grouping details { leaf value { type string; } }
+            }
+            """;
+
+        var run = YangGeneratorTestHost.Run("Example.Generated", ("parent.yang", module), ("child.yang", submodule));
+
+        Assert.Empty(run.GeneratorDiagnostics);
+        YangGeneratorTestHost.AssertCompiles(run);
+        Assert.Contains("public string? Value", run.GeneratedSource);
+        Assert.Contains("YangVersion = \"1.0\"", run.GeneratedSource);
+
+        var action = """
+            module example {
+              yang-version 1;
+              namespace "urn:example:test";
+              prefix ex;
+              container x { action reset { input { leaf delay { type uint32; } } } }
+            }
+            """;
+        var actionRun = YangGeneratorTestHost.Run("Example.Generated", ("action.yang", action));
+        var diagnostic = Assert.Single(actionRun.GeneratorDiagnostics, d => d.Id == "YANG003");
+        Assert.Contains("YANG 1.1 is required for actions", diagnostic.GetMessage());
+    }
+
+    [Fact]
+    public void Generate_RevisionPinnedImportAndInclude_ResolveMatchingRevisions()
+    {
+        var common = """
+            module common {
+              yang-version 1.1;
+              namespace "urn:example:common";
+              prefix c;
+              revision 2024-01-02;
+              grouping extra { leaf note { type string; } }
+            }
+            """;
+        var submodule = """
+            submodule child {
+              yang-version 1.1;
+              belongs-to parent { prefix p; }
+              revision 2024-03-04;
+              typedef counter { type uint64; }
+            }
+            """;
+        var parent = """
+            module parent {
+              yang-version 1.1;
+              namespace "urn:example:parent";
+              prefix p;
+              import common {
+                prefix c;
+                revision-date 2024-01-02;
+              }
+              include child {
+                revision-date 2024-03-04;
+              }
+              container root {
+                uses c:extra;
+                leaf count { type counter; }
+              }
+            }
+            """;
+
+        var run = YangGeneratorTestHost.Run(
+            "Example.Generated",
+            ("common.yang", common),
+            ("child.yang", submodule),
+            ("parent.yang", parent)
+        );
+
+        Assert.Empty(run.GeneratorDiagnostics);
+        YangGeneratorTestHost.AssertCompiles(run);
+        Assert.Contains("public string? Note", run.GeneratedSource);
+        Assert.Contains("public ulong? Count", run.GeneratedSource);
+    }
+
+    [Fact]
+    public void Generate_RevisionPinnedDependenciesWithUnavailableOrHistoricalRevisions_ReportDiagnostic()
+    {
+        var common = """
+            module common {
+              yang-version 1.1;
+              namespace "urn:example:common";
+              prefix c;
+              revision 2024-01-02;
+              revision 2023-01-01;
+              grouping extra { leaf note { type string; } }
+            }
+            """;
+        var olderImport = """
+            module main {
+              yang-version 1.1;
+              namespace "urn:example:main";
+              prefix m;
+              import common { prefix c; revision-date 2023-01-01; }
+              container root { uses c:extra; }
+            }
+            """;
+        var olderImportRun = YangGeneratorTestHost.Run("Example.Generated", ("common.yang", common), ("main.yang", olderImport));
+        var importDiagnostic = Assert.Single(olderImportRun.GeneratorDiagnostics, d => d.Id == "YANG021");
+        Assert.Contains("2023-01-01", importDiagnostic.GetMessage());
+        Assert.Contains("2024-01-02", importDiagnostic.GetMessage());
+        Assert.Empty(olderImportRun.GeneratedSource);
+
+        var submodule = """
+            submodule child {
+              yang-version 1.1;
+              belongs-to parent { prefix p; }
+              revision 2024-03-04;
+              revision 2023-03-04;
+            }
+            """;
+        var olderInclude = """
+            module parent {
+              yang-version 1.1;
+              namespace "urn:example:parent";
+              prefix p;
+              include child { revision-date 2023-03-04; }
+            }
+            """;
+        var olderIncludeRun = YangGeneratorTestHost.Run("Example.Generated", ("child.yang", submodule), ("parent.yang", olderInclude));
+        var includeDiagnostic = Assert.Single(olderIncludeRun.GeneratorDiagnostics, d => d.Id == "YANG021");
+        Assert.Contains("2023-03-04", includeDiagnostic.GetMessage());
+        Assert.Contains("2024-03-04", includeDiagnostic.GetMessage());
+
+        var missingRevisionImport = """
+            module main {
+              yang-version 1.1;
+              namespace "urn:example:main";
+              prefix m;
+              import common { prefix c; revision-date 2025-01-01; }
+            }
+            """;
+        var missingRevisionRun = YangGeneratorTestHost.Run(
+            "Example.Generated",
+            ("common.yang", common),
+            ("main.yang", missingRevisionImport)
+        );
+        Assert.Contains(missingRevisionRun.GeneratorDiagnostics, d => d.Id == "YANG021");
+
+        var missingModuleImport = """
+            module main {
+              yang-version 1.1;
+              namespace "urn:example:main";
+              prefix m;
+              import absent { prefix a; revision-date 2024-01-02; }
+            }
+            """;
+        var missingModuleRun = YangGeneratorTestHost.Run("Example.Generated", ("main.yang", missingModuleImport));
+        Assert.Contains(missingModuleRun.GeneratorDiagnostics, d => d.Id == "YANG021");
+
+        var invalidRevisionImport = """
+            module main {
+              yang-version 1.1;
+              namespace "urn:example:main";
+              prefix m;
+              import common { prefix c; revision-date not-a-date; }
+            }
+            """;
+        var invalidRevisionRun = YangGeneratorTestHost.Run(
+            "Example.Generated",
+            ("common.yang", common),
+            ("main.yang", invalidRevisionImport)
+        );
+        Assert.Contains(invalidRevisionRun.GeneratorDiagnostics, d => d.Id == "YANG021");
+
+        var unrevisionedImport = """
+            module unrevisioned {
+              yang-version 1.1;
+              namespace "urn:example:unrevisioned";
+              prefix u;
+            }
+            """;
+        var unrevisionedMain = """
+            module main {
+              yang-version 1.1;
+              namespace "urn:example:main";
+              prefix m;
+              import unrevisioned { prefix u; revision-date 2024-01-02; }
+            }
+            """;
+        var unrevisionedRun = YangGeneratorTestHost.Run(
+            "Example.Generated",
+            ("unrevisioned.yang", unrevisionedImport),
+            ("main.yang", unrevisionedMain)
+        );
+        Assert.Contains(unrevisionedRun.GeneratorDiagnostics, d => d.Id == "YANG021");
+    }
+
+    [Fact]
+    public void Generate_SharedSubmoduleIncludedFromMultiplePaths_IsProcessedOnceAndStillDetectsCycles()
+    {
+        var shared = """
+            submodule shared {
+              yang-version 1.1;
+              belongs-to parent { prefix p; }
+              include missing;
+            }
+            """;
+        var subA = """
+            submodule sub-a {
+              yang-version 1.1;
+              belongs-to parent { prefix p; }
+              include shared;
+            }
+            """;
+        var subB = """
+            submodule sub-b {
+              yang-version 1.1;
+              belongs-to parent { prefix p; }
+              include shared;
+            }
+            """;
+        var parent = """
+            module parent {
+              yang-version 1.1;
+              namespace "urn:example:parent";
+              prefix p;
+              include sub-a;
+              include sub-b;
+            }
+            """;
+        var run = YangGeneratorTestHost.Run(
+            "Example.Generated",
+            ("parent.yang", parent),
+            ("shared.yang", shared),
+            ("sub-a.yang", subA),
+            ("sub-b.yang", subB)
+        );
+        var missingDiagnostic = Assert.Single(run.GeneratorDiagnostics, d => d.Id == "YANG005");
+        Assert.Contains("missing", missingDiagnostic.GetMessage());
+
+        var cycleModule = """
+            module cycle-parent {
+              yang-version 1.1;
+              namespace "urn:example:cycle";
+              prefix p;
+              include cycle-a;
+            }
+            """;
+        var cycleA = """
+            submodule cycle-a {
+              yang-version 1.1;
+              belongs-to cycle-parent { prefix p; }
+              include cycle-b;
+            }
+            """;
+        var cycleB = """
+            submodule cycle-b {
+              yang-version 1.1;
+              belongs-to cycle-parent { prefix p; }
+              include cycle-a;
+            }
+            """;
+        var cycleRun = YangGeneratorTestHost.Run(
+            "Example.Generated",
+            ("cycle-parent.yang", cycleModule),
+            ("cycle-a.yang", cycleA),
+            ("cycle-b.yang", cycleB)
+        );
+        Assert.Contains(cycleRun.GeneratorDiagnostics, d => d.Id == "YANG017" && d.GetMessage().Contains("Circular include"));
+    }
+
+    [Fact]
+    public void Generate_ExponentialMetadataOnlyGroupingExpansion_ReportsLimit()
+    {
+        var body = new System.Text.StringBuilder();
+        body.AppendLine("module example { yang-version 1.1; namespace \"urn:example:test\"; prefix ex;");
+        body.AppendLine("grouping g0 { description \"metadata only\"; }");
+        for (var i = 1; i <= 17; i++)
+        {
+            var previous = "g" + (i - 1);
+            body.AppendLine("grouping g" + i + " { uses " + previous + "; uses " + previous + "; }");
+        }
+        body.AppendLine("container root { uses g17; } }");
+
+        var run = YangGeneratorTestHost.Run("Example.Generated", ("example.yang", body.ToString()));
+
+        Assert.Contains(run.GeneratorDiagnostics, diagnostic => diagnostic.Id == "YANG003");
+        Assert.Contains(run.GeneratorDiagnostics, diagnostic => diagnostic.GetMessage().Contains("50000"));
+    }
+
+    [Fact]
     public void Generate_ExponentialGroupingExpansion_ReportsLimitInsteadOfExhaustingMemory()
     {
         var body = new System.Text.StringBuilder();
