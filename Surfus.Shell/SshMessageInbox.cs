@@ -25,7 +25,24 @@ namespace Surfus.Shell
             );
         }
 
-        internal Func<IClientMessage, CancellationToken, Task>? OnSend { get; set; }
+        private Func<IClientMessage, CancellationToken, Task>? _onSend;
+        private Func<IClientMessage, CancellationToken, CancellationToken, Task>? _onSendWithWriteCancellation;
+
+        internal Func<IClientMessage, CancellationToken, Task>? OnSend
+        {
+            get => _onSend;
+            set
+            {
+                _onSend = value;
+                _onSendWithWriteCancellation = null;
+            }
+        }
+
+        internal Func<IClientMessage, CancellationToken, CancellationToken, Task>? OnSendWithWriteCancellation
+        {
+            get => _onSendWithWriteCancellation;
+            set => _onSendWithWriteCancellation = value;
+        }
 
         internal async ValueTask<bool> DeliverAsync(MessageEvent message, CancellationToken cancellationToken = default)
         {
@@ -111,13 +128,24 @@ namespace Surfus.Shell
             return msg;
         }
 
-        internal Task SendAsync(IClientMessage message, CancellationToken cancellationToken)
+        internal Task SendAsync(IClientMessage message, CancellationToken cancellationToken) =>
+            SendAsync(message, cancellationToken, cancellationToken);
+
+        internal Task SendAsync(
+            IClientMessage message,
+            CancellationToken cancellationToken,
+            CancellationToken writeCancellationToken
+        )
         {
-            if (OnSend == null)
+            if (_onSendWithWriteCancellation != null)
+            {
+                return _onSendWithWriteCancellation(message, cancellationToken, writeCancellationToken);
+            }
+            if (_onSend == null)
             {
                 throw new InvalidOperationException("No send handler registered on this inbox.");
             }
-            return OnSend(message, cancellationToken);
+            return _onSend(message, cancellationToken);
         }
 
         internal void Drain()

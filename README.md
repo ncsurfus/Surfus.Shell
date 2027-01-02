@@ -7,7 +7,7 @@ Surfus.Shell is an asynchronous SSH client library for .NET. Use it to connect t
 - Interactive terminal sessions with configurable terminal modes and window size
 - Command execution with stdout, stderr, and exit codes
 - SCP file transfers (upload and download, files or streams)
-- Local port forwarding and direct TCP/IP channels
+- Local port forwarding, dynamic SOCKS5 port forwarding, and direct TCP/IP channels
 - Password, private-key, SSH-agent, and keyboard-interactive authentication
 - Host-key verification with OpenSSH `known_hosts` support
 - Low-level channel API for custom SSH extensions
@@ -101,7 +101,19 @@ await scp.DownloadAsync("/remote/file.txt", "/local/file.txt", ct);
 await client.ForwardLocalPortAsync(8080, "remote-db", 5432, ct);
 ```
 
-The listener binds to `127.0.0.1` by default. Passing a different `localAddress` exposes the forwarded service to other hosts, so use it only deliberately with appropriate access controls. Use `CreateDirectTcpIpChannelAsync` for a single forwarded connection.
+The listener binds to `127.0.0.1` by default. Passing a different `localAddress` exposes the forwarded service to other hosts, so use it only deliberately with appropriate access controls. Cancellation closes local sockets and returns promptly while remaining channel cleanup settles in the background without cancelling committed shared SSH writes. Use `CreateDirectTcpIpChannelAsync` for a single forwarded connection.
+
+### Dynamic Port Forwarding (SOCKS5)
+
+```csharp
+// Start a loopback SOCKS5 proxy on an ephemeral port through the authenticated SSH session.
+// Disposing the handle stops the listener and aborts active connections; if passing a token,
+// use a long-lived proxy lifetime token rather than a short connect/authentication timeout.
+await using var proxy = client.ForwardDynamicPort(0);
+Console.WriteLine(proxy.LocalEndPoint);
+```
+
+The proxy supports SOCKS5 TCP `CONNECT` with no authentication, IPv4, IPv6, and domain destinations (resolved by the SSH server). It binds to `127.0.0.1` by default and rejects unsupported commands, address types, and complete malformed requests with standard SOCKS5 failure replies; truncated requests close without a reply. Successful replies use placeholder bind address `0.0.0.0:0` because SSH `direct-tcpip` confirmation does not report the outbound bind endpoint. `Socks5ForwardingOptions.HandshakeTimeout` bounds the greeting, request, and SSH channel-open handshake (positive, at most 4,294,967,294 ms), and `MaxConcurrentConnections` caps pending handshakes, established relays, and detached unsettled SSH opens until confirmation, denial, or SSH shutdown (128 by default; shared tracking across forwarders on one client is capped at 1024). SOCKS deadlines and disposal close local sockets and return promptly without waiting for committed shared SSH writes. See [docs/socks5-forwarding.md](docs/socks5-forwarding.md) for full behavior and security notes.
 
 ### Keepalives and Dead Connection Detection
 
