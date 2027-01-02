@@ -9,8 +9,7 @@ public class ScpTests
     private const string User = "testuser";
     private const string Pass = "testpass";
 
-    private static CancellationToken Timeout(int seconds = 10) =>
-        new CancellationTokenSource(TimeSpan.FromSeconds(seconds)).Token;
+    private static CancellationToken Timeout(int seconds = 10) => new CancellationTokenSource(TimeSpan.FromSeconds(seconds)).Token;
 
     [Fact]
     public async Task Upload_And_Download_RoundTrip()
@@ -58,7 +57,8 @@ public class ScpTests
     [InlineData("0755")]
     public async Task Upload_AcceptsThreeAndFourDigitOctalPermissions(string permissions)
     {
-        await using var server = await SshTestServer.StartAsync();
+        var (server, shimDir) = await StartServerWithUmaskAsync("022");
+        await using var _ = server;
         await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
@@ -81,6 +81,9 @@ public class ScpTests
                 await cmd.StandardOutput.CopyToAsync(ms, Timeout());
                 Assert.Equal(content, Encoding.UTF8.GetString(ms.ToArray()));
             }
+
+            var expectedMode = permissions.Length == 3 ? permissions : permissions.Substring(1);
+            Assert.Equal(expectedMode, await GetRemoteFileModeAsync(client, remotePath));
         }
         finally
         {
@@ -90,6 +93,72 @@ public class ScpTests
                 await cleanup.StartAsync($"rm -f '{remotePath}'", Timeout());
                 await cleanup.StandardOutput.CopyToAsync(Stream.Null, Timeout());
             }
+            Directory.Delete(shimDir, recursive: true);
+        }
+    }
+
+    private static string FindSystemScp()
+    {
+        var path = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        foreach (var directory in path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var candidate = Path.Combine(directory, "scp");
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+        throw new InvalidOperationException("No scp binary was found on PATH to act as the server-side scp.");
+    }
+
+    private static async Task<(SshTestServer Server, string ShimDir)> StartServerWithUmaskAsync(string umask)
+    {
+        var shimDir = Path.Combine(Path.GetTempPath(), $"surfus-scp-umask-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(shimDir);
+        var scpPath = Path.Combine(shimDir, "scp");
+        await File.WriteAllTextAsync(
+            scpPath,
+            $$"""
+            #!/bin/sh
+            umask {{umask}}
+            exec '{{FindSystemScp()}}' "$@"
+            """
+        );
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(
+                scpPath,
+                UnixFileMode.UserRead
+                    | UnixFileMode.UserWrite
+                    | UnixFileMode.UserExecute
+                    | UnixFileMode.GroupRead
+                    | UnixFileMode.GroupExecute
+                    | UnixFileMode.OtherRead
+                    | UnixFileMode.OtherExecute
+            );
+        }
+
+        var originalPath = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        Environment.SetEnvironmentVariable("PATH", shimDir + Path.PathSeparator + originalPath);
+        try
+        {
+            return (await SshTestServer.StartAsync(), shimDir);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PATH", originalPath);
+        }
+    }
+
+    private static async Task<string> GetRemoteFileModeAsync(SshClient client, string remotePath)
+    {
+        var cmd = await client.CreateCommandAsync(Timeout());
+        await using (cmd)
+        {
+            await cmd.StartAsync($"stat -c %a '{remotePath}' 2>/dev/null || stat -f %Lp '{remotePath}'", Timeout());
+            var output = new MemoryStream();
+            await cmd.StandardOutput.CopyToAsync(output, Timeout());
+            return Encoding.UTF8.GetString(output.ToArray()).Trim();
         }
     }
 

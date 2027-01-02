@@ -39,10 +39,7 @@ public class MiscFixRegressionTests
         var raw = Encoding.UTF8.GetBytes(
             "Wel\u001b[31mcome\rEvil\0\u0007\u007f!\r\n\u001b]0;title\u0007done\r\nC1:\u009b31mred\u009d\r\nSSH-2.0-Server\r\n"
         );
-        using var stream = new SshVersionExchangeTests.DuplexMemoryStream(
-            new MemoryStream(raw),
-            new MemoryStream()
-        );
+        using var stream = new SshVersionExchangeTests.DuplexMemoryStream(new MemoryStream(raw), new MemoryStream());
 
         var result = await SshVersionExchange.ExchangeAsync(stream, "SSH-2.0-Surfus-1.00", CancellationToken.None);
 
@@ -76,6 +73,10 @@ public class MiscFixRegressionTests
     [InlineData("scp: invalid option: O", false)]
     [InlineData("scp: invalid option -- 'O'", true)]
     [InlineData("scp: illegal option -- 'O'", true)]
+    [InlineData("scp: unrecognized option: O", true)]
+    [InlineData("scp: unrecognized option: o", false)]
+    [InlineData("scp: unrecognized option 'O'", true)]
+    [InlineData("scp: unrecognized option: Open", false)]
     public void ScpClient_IsLegacyFlagRejection_OnlyMatchesActualOptionErrors(string stderr, bool expected)
     {
         var method = typeof(ScpClient).GetMethod("IsLegacyFlagRejection", BindingFlags.NonPublic | BindingFlags.Static)!;
@@ -91,8 +92,7 @@ public class MiscFixRegressionTests
         private const string User = "testuser";
         private const string Pass = "testpass";
 
-        private static CancellationToken Timeout(int seconds = 15) =>
-            new CancellationTokenSource(TimeSpan.FromSeconds(seconds)).Token;
+        private static CancellationToken Timeout(int seconds = 15) => new CancellationTokenSource(TimeSpan.FromSeconds(seconds)).Token;
 
         private static string FindSystemScp()
         {
@@ -116,10 +116,7 @@ public class MiscFixRegressionTests
             var logPath = Path.Combine(shimDir, "invocations.log");
             var scpShim = Path.Combine(shimDir, "scp");
             Directory.CreateDirectory(shimDir);
-            await File.WriteAllTextAsync(
-                scpShim,
-                $"#!/bin/sh\necho \"$@\" >> '{logPath}'\nexec '{realScp}' \"$@\"\n"
-            );
+            await File.WriteAllTextAsync(scpShim, $"#!/bin/sh\necho \"$@\" >> '{logPath}'\nexec '{realScp}' \"$@\"\n");
             SetExecutable(scpShim);
 
             var remoteFile = "-scp-dash-" + Guid.NewGuid().ToString("N");
@@ -214,9 +211,13 @@ public class MiscFixRegressionTests
             {
                 File.SetUnixFileMode(
                     path,
-                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
-                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
-                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute
+                    UnixFileMode.UserRead
+                        | UnixFileMode.UserWrite
+                        | UnixFileMode.UserExecute
+                        | UnixFileMode.GroupRead
+                        | UnixFileMode.GroupExecute
+                        | UnixFileMode.OtherRead
+                        | UnixFileMode.OtherExecute
                 );
             }
         }

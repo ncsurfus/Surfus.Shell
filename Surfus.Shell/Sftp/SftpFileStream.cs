@@ -16,6 +16,7 @@ internal sealed class SftpFileStream : Stream
     private readonly bool _canWrite;
     private long _position;
     private int _disposed;
+    private int _failed;
 
     internal SftpFileStream(SftpClient client, byte[] handle, bool canRead, bool canWrite)
     {
@@ -73,15 +74,23 @@ internal sealed class SftpFileStream : Stream
 
     private async Task WriteCoreAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
     {
-        var offset = 0;
-        while (offset < buffer.Length)
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var count = Math.Min(buffer.Length - offset, SftpSession.MaxDataChunk);
-            var chunk = buffer.Slice(offset, count);
-            await _client.WriteFileAsync(_handle, _position, chunk, cancellationToken).ConfigureAwait(false);
-            _position += count;
-            offset += count;
+            var offset = 0;
+            while (offset < buffer.Length)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var count = Math.Min(buffer.Length - offset, SftpSession.MaxDataChunk);
+                var chunk = buffer.Slice(offset, count);
+                await _client.WriteFileAsync(_handle, _position, chunk, cancellationToken).ConfigureAwait(false);
+                _position += count;
+                offset += count;
+            }
+        }
+        catch
+        {
+            Volatile.Write(ref _failed, 1);
+            throw;
         }
     }
 
@@ -103,7 +112,19 @@ internal sealed class SftpFileStream : Stream
         {
             return;
         }
-        await _client.CloseHandleBestEffortAsync(_handle).ConfigureAwait(false);
+        if (!_canWrite)
+        {
+            await _client.CloseHandleBestEffortAsync(_handle).ConfigureAwait(false);
+            return;
+        }
+        try
+        {
+            await _client.CloseHandleAsync(_handle).ConfigureAwait(false);
+        }
+        catch when (Volatile.Read(ref _failed) != 0)
+        {
+            // Preserve the error from the failed write when close also reports a problem.
+        }
     }
 
     protected override void Dispose(bool disposing)

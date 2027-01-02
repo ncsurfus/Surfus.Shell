@@ -39,7 +39,12 @@ namespace Surfus.Shell
         /// <param name="remotePath">Remote destination path.</param>
         /// <param name="permissions">Unix file permissions (default 0644).</param>
         /// <param name="cancellationToken">Cancellation token.</param>
-        public async Task UploadAsync(string localPath, string remotePath, string permissions = "0644", CancellationToken cancellationToken = default)
+        public async Task UploadAsync(
+            string localPath,
+            string remotePath,
+            string permissions = "0644",
+            CancellationToken cancellationToken = default
+        )
         {
             await using var stream = File.OpenRead(localPath);
             var fileName = Path.GetFileName(remotePath);
@@ -57,7 +62,14 @@ namespace Surfus.Shell
         /// <param name="fileName">File name on the remote side.</param>
         /// <param name="permissions">Unix file permissions (default 0644).</param>
         /// <param name="cancellationToken">Cancellation token.</param>
-        public async Task UploadAsync(Stream source, long length, string remotePath, string? fileName = null, string permissions = "0644", CancellationToken cancellationToken = default)
+        public async Task UploadAsync(
+            Stream source,
+            long length,
+            string remotePath,
+            string? fileName = null,
+            string permissions = "0644",
+            CancellationToken cancellationToken = default
+        )
         {
             ArgumentNullException.ThrowIfNull(source);
             ArgumentNullException.ThrowIfNull(remotePath);
@@ -130,11 +142,43 @@ namespace Surfus.Shell
             // Download into a temp file beside the destination and move it into place only once the transfer succeeds,
             // so a failed, cancelled, or truncated download never truncates or overwrites an existing local file.
             var tempPath = Path.Combine(directory, $".{Path.GetFileName(localPath)}.{Guid.NewGuid():N}.tmp");
+            UnixFileMode? existingMode = null;
+            if (!OperatingSystem.IsWindows() && File.Exists(localPath))
+            {
+                try
+                {
+                    if (new FileInfo(localPath).LinkTarget is null)
+                    {
+                        existingMode = File.GetUnixFileMode(localPath);
+                    }
+                }
+                catch { }
+            }
             try
             {
-                await using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, useAsync: true))
+                var options = new FileStreamOptions
+                {
+                    Mode = FileMode.CreateNew,
+                    Access = FileAccess.Write,
+                    Share = FileShare.None,
+                    BufferSize = 4096,
+                    Options = FileOptions.Asynchronous,
+                };
+                if (!OperatingSystem.IsWindows())
+                {
+                    options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+                }
+                await using (var stream = new FileStream(tempPath, options))
                 {
                     await DownloadAsync(remotePath, stream, cancellationToken).ConfigureAwait(false);
+                    if (!OperatingSystem.IsWindows())
+                    {
+                        try
+                        {
+                            File.SetUnixFileMode(stream.SafeFileHandle, existingMode ?? (UnixFileMode.UserRead | UnixFileMode.UserWrite));
+                        }
+                        catch { }
+                    }
                 }
 
                 File.Move(tempPath, localPath, overwrite: true);
@@ -225,7 +269,7 @@ namespace Surfus.Shell
                                 throw new SshException($"SCP error: {ServerText.Sanitize(msg)}");
                             }
 
-                            await SendAckAsync(command.StandardInput, cancellationToken).ConfigureAwait(false);
+                            await SendFinalAckAsync(command.StandardInput, cancellationToken).ConfigureAwait(false);
                         },
                         cancellationToken
                     )
@@ -267,20 +311,17 @@ namespace Surfus.Shell
         {
             if (!UseLegacyProtocolFlag)
             {
-                await ExecuteScpOnceAsync(modeFlag, useLegacyFlag: false, remotePath, transfer, cancellationToken)
-                    .ConfigureAwait(false);
+                await ExecuteScpOnceAsync(modeFlag, useLegacyFlag: false, remotePath, transfer, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
             try
             {
-                await ExecuteScpOnceAsync(modeFlag, useLegacyFlag: true, remotePath, transfer, cancellationToken)
-                    .ConfigureAwait(false);
+                await ExecuteScpOnceAsync(modeFlag, useLegacyFlag: true, remotePath, transfer, cancellationToken).ConfigureAwait(false);
             }
             catch (LegacyFlagRejectedException)
             {
-                await ExecuteScpOnceAsync(modeFlag, useLegacyFlag: false, remotePath, transfer, cancellationToken)
-                    .ConfigureAwait(false);
+                await ExecuteScpOnceAsync(modeFlag, useLegacyFlag: false, remotePath, transfer, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -362,9 +403,13 @@ namespace Surfus.Shell
                 await standardInput.WriteAsync(new byte[] { 0 }, cancellationToken).ConfigureAwait(false);
                 await standardInput.FlushAsync(cancellationToken).ConfigureAwait(false);
             }
-            catch (SshException)
-            {
-            }
+            catch (SshException) { }
+        }
+
+        private static async Task SendFinalAckAsync(Stream standardInput, CancellationToken cancellationToken)
+        {
+            await standardInput.WriteAsync(new byte[] { 0 }, cancellationToken).ConfigureAwait(false);
+            await standardInput.FlushAsync(cancellationToken).ConfigureAwait(false);
         }
 
         private static bool IsLegacyFlagRejection(string stderr)
@@ -373,6 +418,10 @@ namespace Surfus.Shell
             {
                 // Require an explicit option-error message naming uppercase O (or -O), not text about lowercase -o.
                 if (Regex.IsMatch(line, @"(?i:\b(?:invalid|illegal|unknown|unsupported)\s+option\b).*?(?:['""]O['""]|\s--?\s*O\b)"))
+                {
+                    return true;
+                }
+                if (Regex.IsMatch(line, @"(?i:\bunrecognized\s+option\b)\s*[:=]?\s*['""]?-?O['""]?(?![A-Za-z0-9_])"))
                 {
                     return true;
                 }
@@ -563,9 +612,7 @@ namespace Surfus.Shell
         private static void ValidatePermissions(string permissions)
         {
             var valid =
-                !string.IsNullOrEmpty(permissions)
-                && permissions.Length is 3 or 4
-                && permissions.All(ch => ch is >= '0' and <= '7');
+                !string.IsNullOrEmpty(permissions) && permissions.Length is 3 or 4 && permissions.All(ch => ch is >= '0' and <= '7');
             if (!valid)
             {
                 throw new ArgumentException("Permissions must be a 3 or 4 digit octal string such as '0644'.", nameof(permissions));

@@ -337,6 +337,7 @@ internal sealed class FakeSftpServer : IAsyncDisposable
 
     private sealed class OpenHandle
     {
+        public int Id { get; init; }
         public required byte[] Bytes { get; init; }
         public Entry? File { get; init; }
         public bool CanRead { get; init; }
@@ -352,9 +353,11 @@ internal sealed class FakeSftpServer : IAsyncDisposable
     private readonly object _fsLock = new();
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
     private readonly Dictionary<string, OpenHandle> _handles = new(StringComparer.Ordinal);
+    private readonly Stack<int> _freeHandleIds = new();
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private int _nextHandleId;
     private int _closeCount;
+    private int _recycledHandleCount;
 
     public int ServerVersion { get; init; } = 3;
     public int MaxReadChunk { get; set; } = int.MaxValue;
@@ -366,6 +369,7 @@ internal sealed class FakeSftpServer : IAsyncDisposable
     public uint? CloseStatus { get; set; }
     public int InitVersion { get; private set; }
     public int CloseCount => Volatile.Read(ref _closeCount);
+    public int RecycledHandleCount => Volatile.Read(ref _recycledHandleCount);
     public int OpenHandleCount
     {
         get
@@ -754,7 +758,11 @@ internal sealed class FakeSftpServer : IAsyncDisposable
         bool removed;
         lock (_fsLock)
         {
-            removed = _handles.Remove(HandleKey(handle));
+            removed = _handles.Remove(HandleKey(handle), out var existing);
+            if (removed)
+            {
+                _freeHandleIds.Push(existing!.Id);
+            }
         }
         if (removed)
         {
@@ -1280,11 +1288,24 @@ internal sealed class FakeSftpServer : IAsyncDisposable
 
     private byte[] NewHandle(OpenHandle handle)
     {
-        var id = Interlocked.Increment(ref _nextHandleId);
+        int id;
+        lock (_fsLock)
+        {
+            if (_freeHandleIds.Count > 0)
+            {
+                id = _freeHandleIds.Pop();
+                Interlocked.Increment(ref _recycledHandleCount);
+            }
+            else
+            {
+                id = Interlocked.Increment(ref _nextHandleId);
+            }
+        }
         var bytes = new byte[4];
         BinaryPrimitives.WriteUInt32BigEndian(bytes, (uint)id);
         var stored = new OpenHandle
         {
+            Id = id,
             Bytes = bytes,
             File = handle.File,
             CanRead = handle.CanRead,
@@ -1292,7 +1313,10 @@ internal sealed class FakeSftpServer : IAsyncDisposable
             DirectoryEntries = handle.DirectoryEntries,
             DirectoryIndex = handle.DirectoryIndex,
         };
-        _handles[HandleKey(bytes)] = stored;
+        lock (_fsLock)
+        {
+            _handles[HandleKey(bytes)] = stored;
+        }
         return bytes;
     }
 
