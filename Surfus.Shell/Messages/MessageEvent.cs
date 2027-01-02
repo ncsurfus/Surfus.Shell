@@ -8,6 +8,8 @@ namespace Surfus.Shell.Messages
     /// Holds the packet buffer and message type. Implements IDisposable to return the buffer to the pool.
     /// The consumer that claims this message is responsible for disposing it.
     /// If unclaimed, the read loop disposes it.
+    /// Packet-backed views are only valid until this event is disposed; callers that retain data
+    /// beyond that point must make an owned copy with <see cref="CopyRawMessage"/>.
     /// </summary>
     public sealed class MessageEvent : IDisposable
     {
@@ -50,10 +52,17 @@ namespace Surfus.Shell.Messages
         }
 
         /// <summary>
-        /// Gets the raw message bytes (type byte + payload) as a Memory.
-        /// Suitable for capturing data that needs to outlive the event (e.g., exchange hash).
+        /// Gets the raw message bytes (type byte + payload) as a view over the pooled packet buffer.
+        /// This view is only valid until the event is disposed or its buffer is reused; callers that
+        /// retain the message must use <see cref="CopyRawMessage"/>.
         /// </summary>
         public ReadOnlyMemory<byte> RawMessage => Packet.Reader.Bytes.Slice(Packet.Reader.Position - 1);
+
+        /// <summary>
+        /// Copies the raw message bytes (type byte + payload) into a new owned buffer that remains
+        /// valid after this event is disposed.
+        /// </summary>
+        public ReadOnlyMemory<byte> CopyRawMessage() => Packet.Reader.Bytes.Slice(Packet.Reader.Position - 1).ToArray();
 
         /// <summary>
         /// Returns the packet buffer to the pool. Safe to call multiple times.
