@@ -58,7 +58,7 @@ namespace Surfus.Shell
             }
 
             await _channel
-                .WriteDataAsync(new ReadOnlyMemory<byte>(buffer, offset, count), cancellationToken, cancellationToken, _observeWrite)
+                .WriteDataAsync(new ReadOnlyMemory<byte>(buffer, offset, count), cancellationToken, CancellationToken.None, _observeWrite)
                 .ConfigureAwait(false);
         }
 
@@ -73,7 +73,7 @@ namespace Surfus.Shell
                 return;
             }
 
-            await _channel.WriteDataAsync(buffer, cancellationToken, cancellationToken, _observeWrite).ConfigureAwait(false);
+            await _channel.WriteDataAsync(buffer, cancellationToken, CancellationToken.None, _observeWrite).ConfigureAwait(false);
         }
 
         internal Task WriteWithWriteCancellationAsync(

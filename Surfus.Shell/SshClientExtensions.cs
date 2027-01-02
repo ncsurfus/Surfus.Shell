@@ -422,12 +422,37 @@ namespace Surfus.Shell
             CancellationToken cancellationToken)
         {
             SshChannel? channel = null;
+            using var localAbort = cancellationToken.Register(static state =>
+            {
+                try
+                {
+                    ((TcpClient)state!).Dispose();
+                }
+                catch { }
+            }, tcpClient);
             try
             {
                 var (originatorAddress, originatorPort) = GetOriginatorEndpoint(tcpClient);
-                channel = await client
-                    .CreateDirectTcpIpChannelAsync(remoteHost, remotePort, cancellationToken, originatorAddress, originatorPort)
-                    .ConfigureAwait(false);
+                var openTask = client.CreateDirectTcpIpChannelAsync(
+                    remoteHost,
+                    remotePort,
+                    cancellationToken,
+                    originatorAddress,
+                    originatorPort,
+                    CancellationToken.None);
+                try
+                {
+                    channel = await openTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    _ = CleanupLateOpenAsync(openTask);
+                    return;
+                }
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return;
+                }
                 await RelayConnectionAsync(tcpClient, channel, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception)
@@ -441,6 +466,19 @@ namespace Surfus.Shell
                 {
                     await channel.DisposeWithSafeCloseAsync().ConfigureAwait(false);
                 }
+            }
+        }
+
+        private static async Task CleanupLateOpenAsync(Task<SshChannel> openTask)
+        {
+            try
+            {
+                var channel = await openTask.ConfigureAwait(false);
+                await channel.DisposeWithSafeCloseAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                // Cancellation or connection loss already settled the abandoned open.
             }
         }
 
@@ -557,7 +595,7 @@ namespace Surfus.Shell
             NetworkStream networkStream,
             SshChannel channel,
             CancellationToken cancellationToken) =>
-            CopyLocalToRemoteWithTokensAsync(networkStream, channel, cancellationToken, cancellationToken);
+            CopyLocalToRemoteWithTokensAsync(networkStream, channel, cancellationToken, CancellationToken.None);
 
         private static async Task CopyLocalToRemoteWithTokensAsync(
             NetworkStream networkStream,
@@ -651,7 +689,7 @@ namespace Surfus.Shell
                 // client sees EOF without truncating data it has already sent.
                 try
                 {
-                    tcpClient.Client.Shutdown(SocketShutdown.Send);
+                    tcpClient.Client?.Shutdown(SocketShutdown.Send);
                 }
                 catch (SocketException) { }
                 catch (ObjectDisposedException) { }
