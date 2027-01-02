@@ -31,6 +31,7 @@ public sealed class OpenSshTestServer : IAsyncDisposable
     public int Port { get; }
     public string User { get; } = "testuser";
     public string Password { get; } = "testpass";
+    public string HostKeyPath { get; }
     public string PrivateKeyPath { get; }
     public string RsaPrivateKeyPath { get; }
     public string Stderr => _stderr.Text;
@@ -39,6 +40,7 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         Process process,
         string tempDir,
         int port,
+        string hostKeyPath,
         string privateKeyPath,
         string rsaPrivateKeyPath,
         StderrSink stderr,
@@ -48,6 +50,7 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         _process = process;
         _tempDir = tempDir;
         Port = port;
+        HostKeyPath = hostKeyPath;
         PrivateKeyPath = privateKeyPath;
         RsaPrivateKeyPath = rsaPrivateKeyPath;
         _stderr = stderr;
@@ -151,6 +154,7 @@ public sealed class OpenSshTestServer : IAsyncDisposable
                         process,
                         tempDir,
                         startup.Port > 0 ? startup.Port : port,
+                        hostKeyPath,
                         userKeyPath,
                         rsaKeyPath,
                         sink,
