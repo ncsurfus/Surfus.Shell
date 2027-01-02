@@ -78,6 +78,8 @@ namespace Surfus.Shell
         private int _pendingOpenCanceled; // 1 while an abandoned open stays registered for a late confirmation.
         private int _closed; // 0 = open, 1 = closed. Used with Interlocked for atomic close.
         private int _closeSent; // 0 = CHANNEL_CLOSE not sent, 1 = sent. Ensures at most one close is sent.
+        private readonly object _closeCleanupLock = new();
+        private Task? _closeCleanupTask;
 
         /// <summary>
         /// Number of consumed bytes that triggers sending a window adjust to the server.
@@ -108,8 +110,16 @@ namespace Surfus.Shell
 
         /// <summary>
         /// The exit code returned by the remote process, or null if not yet received.
+        /// For an exit-signal reply this is 128 plus the signal number in the fixed POSIX/Linux
+        /// numbering (for example USR1 10 becomes 138), or 255 for an unknown signal name.
         /// </summary>
         public int? ExitCode { get; private set; }
+
+        /// <summary>
+        /// The remote exit-signal name as reported by the server (normally without the SIG prefix,
+        /// for example "USR1"), or null if the server did not send exit-signal.
+        /// </summary>
+        public string? ExitSignal { get; private set; }
 
         /// <summary>
         /// When true, stderr data is interleaved into StandardOutput.
@@ -255,28 +265,21 @@ namespace Surfus.Shell
         public async ValueTask DisposeAsync()
         {
             CloseState(error: null, releaseBuffered: true);
-            using var cts = new CancellationTokenSource(CloseSendTimeout);
+            var closeTask = SendCloseInBackgroundAsync();
             try
             {
-                await SendCloseOnceAsync(cts.Token).ConfigureAwait(false);
+                await closeTask.WaitAsync(CloseSendTimeout).ConfigureAwait(false);
             }
             catch
             {
-                // Best-effort: the connection may already be gone.
+                // Cleanup stays owned by the background task after the bounded wait.
             }
         }
 
         internal async ValueTask DisposeWithSafeCloseAsync()
         {
             CloseState(error: null, releaseBuffered: true);
-            try
-            {
-                await SendCloseOnceAsync(CancellationToken.None, CancellationToken.None).ConfigureAwait(false);
-            }
-            catch
-            {
-                // The client may have shut down while the reciprocal close was pending.
-            }
+            await SendCloseInBackgroundAsync().ConfigureAwait(false);
         }
 
         internal bool PendingOpenCanceled => Volatile.Read(ref _pendingOpenCanceled) != 0;
@@ -343,7 +346,24 @@ namespace Surfus.Shell
             _ = SendCloseInBackgroundAsync();
         }
 
-        private async Task SendCloseInBackgroundAsync()
+        private Task SendCloseInBackgroundAsync()
+        {
+            lock (_closeCleanupLock)
+            {
+                if (_closeCleanupTask is { IsCompleted: false })
+                {
+                    return _closeCleanupTask;
+                }
+                if (Volatile.Read(ref _closeSent) != 0)
+                {
+                    return Task.CompletedTask;
+                }
+                _closeCleanupTask = SendCloseCleanupAsync();
+                return _closeCleanupTask;
+            }
+        }
+
+        private async Task SendCloseCleanupAsync()
         {
             try
             {
@@ -881,7 +901,9 @@ namespace Surfus.Shell
                         }
                         else if (req.RequestType.Is("exit-signal"u8))
                         {
-                            ExitCode = TryMapSignalToExitCode(req.ExitSignalName, out var exitCode) ? exitCode : 255;
+                            var signalName = req.ExitSignalName;
+                            ExitSignal = signalName;
+                            ExitCode = TryMapSignalToExitCode(signalName, out var exitCode) ? exitCode : 255;
                             handled = true;
                         }
                     }
@@ -1082,15 +1104,14 @@ namespace Surfus.Shell
         private static bool TryMapSignalToExitCode(string signalName, out int exitCode)
         {
             var name = signalName.StartsWith("SIG", StringComparison.OrdinalIgnoreCase) ? signalName[3..] : signalName;
-            var number = PosixSignalNumber(name.ToUpperInvariant());
+            var number = DocumentedSignalNumber(name.ToUpperInvariant());
             exitCode = number == 0 ? 0 : 128 + number;
             return number != 0;
         }
 
-        // Names use POSIX signal numbering; macOS/BSD diverge from Linux for several signals.
-        private static int PosixSignalNumber(string name)
-        {
-            var common = name switch
+        // Fixed POSIX/Linux numbering keeps synthesized exit codes identical on every client OS.
+        private static int DocumentedSignalNumber(string name) =>
+            name switch
             {
                 "HUP" => 1,
                 "INT" => 2,
@@ -1098,65 +1119,32 @@ namespace Surfus.Shell
                 "ILL" => 4,
                 "TRAP" => 5,
                 "ABRT" or "IOT" => 6,
+                "BUS" => 7,
                 "FPE" => 8,
                 "KILL" => 9,
+                "USR1" => 10,
                 "SEGV" => 11,
+                "USR2" => 12,
                 "PIPE" => 13,
                 "ALRM" => 14,
                 "TERM" => 15,
+                "STKFLT" => 16,
+                "CHLD" or "CLD" => 17,
+                "CONT" => 18,
+                "STOP" => 19,
+                "TSTP" => 20,
+                "TTIN" => 21,
+                "TTOU" => 22,
+                "URG" => 23,
                 "XCPU" => 24,
                 "XFSZ" => 25,
                 "VTALRM" => 26,
                 "PROF" => 27,
                 "WINCH" => 28,
+                "IO" or "POLL" => 29,
+                "PWR" => 30,
+                "SYS" => 31,
                 _ => 0,
             };
-            if (common != 0)
-            {
-                return common;
-            }
-
-            var isBsd =
-                OperatingSystem.IsMacOS()
-                || OperatingSystem.IsFreeBSD()
-                || OperatingSystem.IsIOS()
-                || OperatingSystem.IsTvOS()
-                || OperatingSystem.IsMacCatalyst();
-            return isBsd
-                ? name switch
-                {
-                    "BUS" => 10,
-                    "USR1" => 30,
-                    "USR2" => 31,
-                    "CHLD" or "CLD" => 20,
-                    "CONT" => 19,
-                    "STOP" => 17,
-                    "TSTP" => 18,
-                    "TTIN" => 21,
-                    "TTOU" => 22,
-                    "URG" => 16,
-                    "SYS" => 12,
-                    "IO" or "POLL" => 23,
-                    _ => 0,
-                }
-                : name switch
-                {
-                    "BUS" => 7,
-                    "USR1" => 10,
-                    "USR2" => 12,
-                    "STKFLT" => 16,
-                    "CHLD" or "CLD" => 17,
-                    "CONT" => 18,
-                    "STOP" => 19,
-                    "TSTP" => 20,
-                    "TTIN" => 21,
-                    "TTOU" => 22,
-                    "URG" => 23,
-                    "IO" or "POLL" => 29,
-                    "PWR" => 30,
-                    "SYS" => 31,
-                    _ => 0,
-                };
-        }
     }
 }

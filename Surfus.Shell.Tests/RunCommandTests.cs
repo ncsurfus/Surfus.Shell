@@ -64,6 +64,18 @@ public class RunCommandTests
         Assert.Equal(7, result.ExitCode);
     }
 
+    [UnixFact]
+    public async Task RunCommandAsync_ExitSignal_PreservesSignalNameAndStableExitCode()
+    {
+        await using var server = await SshTestServer.StartAsync();
+        await using var client = await ConnectAsync(server);
+
+        var result = await client.RunCommandAsync("kill -USR1 $$", Timeout());
+
+        Assert.Equal("USR1", result.ExitSignal);
+        Assert.Equal(138, result.ExitCode);
+    }
+
     [Fact]
     public async Task RunCommandAsync_ClosesStandardInput()
     {

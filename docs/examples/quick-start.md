@@ -40,4 +40,6 @@ Console.WriteLine($"Exit code: {result.ExitCode?.ToString() ?? "(not provided)"}
 
 `RunCommandAsync` closes standard input, reads both output streams concurrently, and waits for the command to finish. It buffers up to 16 MiB of combined output by default (configurable with `maxOutputBytes`), so use `CreateCommandAsync` and read its streams directly for interactive or long-running commands.
 
+When the remote process ends because of a signal, `result.ExitSignal` holds the signal name reported by the server (for example `"USR1"`), and `result.ExitCode` is a synthesized value that is the same on every client platform: 128 plus the signal number in the fixed POSIX/Linux numbering (`HUP` 1, `INT` 2, `KILL` 9, `USR1` 10, `TERM` 15, and so on), or 255 when the signal name is unknown. Use `ExitSignal` to identify the termination reason without depending on a numeric mapping.
+
 The remaining examples assume the connected and authenticated `client` from above and a `ct` token for ongoing application work.

@@ -172,7 +172,8 @@ namespace Surfus.Shell
                 result = new SshCommandResult(
                     await stdoutTask.ConfigureAwait(false),
                     await stderrTask.ConfigureAwait(false),
-                    sshCommand.ExitCode
+                    sshCommand.ExitCode,
+                    sshCommand.ExitSignal
                 );
             }
             catch (Exception ex)
