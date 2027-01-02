@@ -7,7 +7,7 @@ Surfus.Shell is an asynchronous SSH client library for .NET. Use it to connect t
 - Interactive terminal sessions with configurable terminal modes and window size
 - Command execution with stdout, stderr, and exit codes
 - SCP file transfers (upload and download, files or streams)
-- Local port forwarding, dynamic SOCKS5 port forwarding, and direct TCP/IP channels
+- Local and reverse port forwarding, dynamic SOCKS5 port forwarding, and direct TCP/IP channels
 - Password, private-key, SSH-agent, and keyboard-interactive authentication
 - Host-key verification with OpenSSH `known_hosts` support
 - Low-level channel API for custom SSH extensions
@@ -118,6 +118,21 @@ await client.ForwardLocalPortAsync(8080, "remote-db", 5432, ct);
 ```
 
 The listener binds to `127.0.0.1` by default. Passing a different `localAddress` exposes the forwarded service to other hosts, so use it only deliberately with appropriate access controls. Cancellation closes local sockets and returns promptly while remaining channel cleanup settles in the background without cancelling committed shared SSH writes. Use `CreateDirectTcpIpChannelAsync` for a single forwarded connection.
+
+### Reverse Port Forwarding
+
+```csharp
+// Ask the SSH server to listen on 127.0.0.1:8080 and relay each accepted connection
+// back to localhost:3000 on this machine. Port 0 requests a server-assigned port.
+await using var forward = await client.ForwardRemotePortAsync(
+    remotePort: 8080,
+    localHost: "127.0.0.1",
+    localPort: (uint)3000,
+    cancellationToken: ct);
+Console.WriteLine($"Remote listener: {forward.RemoteAddress}:{forward.RemotePort}");
+```
+
+The client sends an SSH `tcpip-forward` global request and accepts matching `forwarded-tcpip` channels, relaying them with the same half-close behavior as local forwarding. Disposing the handle, cancelling the token, or closing the client sends `cancel-tcpip-forward` and closes active forwarded connections; disposal is bounded when the connection or a write is stalled. If the server rejects the request or returns a malformed success reply, the method throws an `SshException` without leaving a handler registered. Server-initiated channels that do not match an active forward are rejected. Remote forwarding also works alongside `KeepAlive`: global request replies are matched in wire order across both features.
 
 ### Dynamic Port Forwarding (SOCKS5)
 

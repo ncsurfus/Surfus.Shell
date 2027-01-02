@@ -18,6 +18,8 @@ namespace Surfus.Shell
     public class SshChannel : IMessageHandler, IAsyncDisposable
     {
         private const int MaxPacketData = 32768;
+        internal const uint AcceptedInitialWindowSize = 35000;
+        internal const uint AcceptedMaximumPacketSize = 32000;
 
         // Peer's max CHANNEL_DATA payload, capped at MaxPacketData.
         private int _maxPacketData = MaxPacketData;
@@ -50,6 +52,9 @@ namespace Surfus.Shell
         private readonly SemaphoreSlim _stdinWriteLock = new(1, 1);
         private bool _eofSent;
 
+        // True for a server-opened channel before our OPEN_CONFIRMATION has been sent.
+        private volatile bool _incomingAccepted;
+
         // Completed by the read loop on CHANNEL_OPEN_CONFIRMATION (or failure/close) before OpenAsync resumes.
         private readonly TaskCompletionSource _openTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _closedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -81,6 +86,8 @@ namespace Surfus.Shell
         /// Whether the channel is still open.
         /// </summary>
         public bool IsOpen => _closed == 0 && _opened;
+
+        internal bool IsClosed => Volatile.Read(ref _closed) != 0;
 
         /// <summary>
         /// Completes when the channel closes, whether or not the server provided an exit status.
@@ -415,6 +422,59 @@ namespace Surfus.Shell
             }
         }
 
+        internal void InitializeIncoming(uint serverChannelId, uint initialWindowSize, uint maximumPacketSize)
+        {
+            ServerId = serverChannelId;
+            Interlocked.Exchange(ref _sendWindow, initialWindowSize);
+            _maxPacketData = (int)Math.Clamp(maximumPacketSize, 1u, (uint)MaxPacketData);
+            WindowRefill = (int)Math.Clamp((long)AcceptedInitialWindowSize / 2, 1L, int.MaxValue);
+            _incomingAccepted = true;
+        }
+
+        internal async Task<bool> SendOpenConfirmationAsync(CancellationToken cancellationToken)
+        {
+            await _sendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (Volatile.Read(ref _closed) != 0)
+                {
+                    return false;
+                }
+
+                try
+                {
+                    await Inbox
+                        .SendAsync(
+                            new ChannelOpenConfirmation(ServerId, ClientId, AcceptedInitialWindowSize, AcceptedMaximumPacketSize),
+                            cancellationToken,
+                            CancellationToken.None
+                        )
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    return false;
+                }
+
+                lock (_openLock)
+                {
+                    _opened = true;
+                    _openTcs.TrySetResult();
+                }
+
+                if (Volatile.Read(ref _closed) != 0)
+                {
+                    // Closed while the confirmation was being sent: still close the server's channel.
+                    _ = SendCloseInBackgroundAsync();
+                }
+                return true;
+            }
+            finally
+            {
+                _sendGate.Release();
+            }
+        }
+
         internal Task WriteDataAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken) =>
             WriteDataAsync(buffer, cancellationToken, cancellationToken);
 
@@ -555,7 +615,7 @@ namespace Surfus.Shell
             if (recipientChannel != ClientId)
                 return ValueTask.FromResult(false);
 
-            if (!_opened)
+            if (!_opened && !_incomingAccepted)
             {
                 switch (messageEvent.Type)
                 {

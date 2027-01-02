@@ -78,6 +78,30 @@ namespace Surfus.Shell
 
         private readonly RequestReplyDispatcher _requestReplies;
 
+        // Serializes global request enqueue+write so FIFO replies match wire order.
+        private readonly SemaphoreSlim _globalRequestGate = new(1, 1);
+        private readonly object _pendingGlobalRequestsLock = new();
+        private readonly LinkedList<PendingGlobalRequest> _pendingGlobalRequests = new();
+
+        private sealed class PendingGlobalRequest
+        {
+            public PendingGlobalRequest(
+                TaskCompletionSource<GlobalRequestReply>? reply,
+                SshKeepAlive? keepAlive,
+                Action<GlobalRequestReply>? onReply
+            )
+            {
+                Reply = reply;
+                KeepAlive = keepAlive;
+                OnReply = onReply;
+            }
+
+            public TaskCompletionSource<GlobalRequestReply>? Reply { get; }
+            public SshKeepAlive? KeepAlive { get; }
+            public Action<GlobalRequestReply>? OnReply { get; }
+            public LinkedListNode<PendingGlobalRequest>? Node { get; set; }
+        }
+
         private volatile SshKeepAlive? _keepAlive;
         private Task? _keepAliveTask;
 
@@ -419,6 +443,7 @@ namespace Surfus.Shell
             var notification = ReserveHandlerError(error);
             FailWriteGate(error);
             _closeCts.Cancel();
+            FailPendingGlobalRequests(error);
             InvokeHandlerError(notification);
         }
 
@@ -452,6 +477,7 @@ namespace Surfus.Shell
                     ? ReserveHandlerError(error)
                     : null;
             _closeCts.Cancel();
+            FailPendingGlobalRequests(error);
             try
             {
                 _stream?.Dispose();
@@ -801,6 +827,7 @@ namespace Surfus.Shell
                 var notification = ReserveHandlerError(loopError);
                 FailWriteGate(loopError ?? new SshException("Connection closed."));
                 _closeCts.Cancel();
+                FailPendingGlobalRequests(loopError ?? new SshException("Connection closed."));
                 DisposeKeyExchanger();
                 lock (_lifecycleLock)
                 {
@@ -1033,9 +1060,10 @@ namespace Surfus.Shell
                     return;
                 }
 
-                var keepAlive = new SshKeepAlive(
+                SshKeepAlive? keepAlive = null;
+                keepAlive = new SshKeepAlive(
                     options,
-                    (message, stopToken) => WriteKeepAliveMessageAsync(message, stopToken),
+                    (message, stopToken) => SendGlobalRequestCoreAsync((GlobalRequest)message, stopToken, keepAlive, onReply: null),
                     PoisonConnection,
                     _closeCts.Token
                 );
@@ -1071,8 +1099,122 @@ namespace Surfus.Shell
             }
         }
 
-        private Task WriteKeepAliveMessageAsync(IClientMessage message, CancellationToken stopToken) =>
-            WriteMessageCoreAsync(message, stopToken, _closeCts.Token);
+        // Sends one managed global request. Cancellation only stops waiting for a reply; callers that
+        // cancel after send use WaitAsync and keep the pending queue entry to consume the late reply.
+        internal Task<GlobalRequestReply> SendGlobalRequestAsync(
+            GlobalRequest request,
+            CancellationToken cancellationToken,
+            Action<GlobalRequestReply>? onReply = null
+        ) => SendGlobalRequestCoreAsync(request, cancellationToken, keepAlive: null, onReply);
+
+        private async Task<GlobalRequestReply> SendGlobalRequestCoreAsync(
+            GlobalRequest request,
+            CancellationToken cancellationToken,
+            SshKeepAlive? keepAlive,
+            Action<GlobalRequestReply>? onReply
+        )
+        {
+            if (!IsAuthenticated)
+            {
+                ThrowOnInvalidState();
+            }
+
+            await _globalRequestGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            PendingGlobalRequest entry;
+            try
+            {
+                ThrowIfWriteUnavailable();
+                cancellationToken.ThrowIfCancellationRequested();
+                var reply =
+                    keepAlive == null
+                        ? new TaskCompletionSource<GlobalRequestReply>(TaskCreationOptions.RunContinuationsAsynchronously)
+                        : null;
+                entry = new PendingGlobalRequest(reply, keepAlive, onReply);
+                lock (_pendingGlobalRequestsLock)
+                {
+                    entry.Node = _pendingGlobalRequests.AddLast(entry);
+                }
+
+                try
+                {
+                    // Caller cancellation stops pre-write checks but never aborts a committed shared write.
+                    await WriteMessageCoreAsync(request, cancellationToken, _closeCts.Token).ConfigureAwait(false);
+                }
+                catch
+                {
+                    RemovePendingGlobalRequest(entry);
+                    throw;
+                }
+            }
+            finally
+            {
+                _globalRequestGate.Release();
+            }
+
+            if (entry.Reply == null)
+            {
+                return default;
+            }
+            return await entry.Reply.Task.ConfigureAwait(false);
+        }
+
+        private void RemovePendingGlobalRequest(PendingGlobalRequest entry)
+        {
+            lock (_pendingGlobalRequestsLock)
+            {
+                if (entry.Node?.List != null)
+                {
+                    _pendingGlobalRequests.Remove(entry.Node);
+                }
+            }
+        }
+
+        private void HandleGlobalRequestReply(MessageType type, ReadOnlySpan<byte> payload)
+        {
+            PendingGlobalRequest? entry = null;
+            lock (_pendingGlobalRequestsLock)
+            {
+                if (_pendingGlobalRequests.First != null)
+                {
+                    entry = _pendingGlobalRequests.First.Value;
+                    _pendingGlobalRequests.RemoveFirst();
+                }
+            }
+            if (entry == null)
+            {
+                return;
+            }
+            if (entry.KeepAlive != null)
+            {
+                entry.KeepAlive.OnReply();
+                return;
+            }
+
+            var reply = new GlobalRequestReply(type == MessageType.SSH_MSG_REQUEST_SUCCESS, payload.ToArray());
+            try
+            {
+                entry.OnReply?.Invoke(reply);
+            }
+            catch { }
+            entry.Reply?.TrySetResult(reply);
+        }
+
+        private void FailPendingGlobalRequests(Exception error)
+        {
+            var entries = new List<PendingGlobalRequest>();
+            lock (_pendingGlobalRequestsLock)
+            {
+                while (_pendingGlobalRequests.First != null)
+                {
+                    entries.Add(_pendingGlobalRequests.First.Value);
+                    _pendingGlobalRequests.RemoveFirst();
+                }
+            }
+            foreach (var entry in entries)
+            {
+                entry.Reply?.TrySetException(error);
+            }
+        }
 
         /// <summary>
         /// Opens an SSH channel with the specified open message.
@@ -1120,6 +1262,61 @@ namespace Surfus.Shell
                 registration.Dispose();
                 throw;
             }
+        }
+
+        internal SshChannel? TryAcceptIncomingChannel(uint serverChannelId, uint initialWindowSize, uint maximumPacketSize)
+        {
+            if (!IsAuthenticated)
+            {
+                return null;
+            }
+
+            var channel = new SshChannel((uint)Interlocked.Increment(ref _channelCounter));
+            channel.InitializeIncoming(serverChannelId, initialWindowSize, maximumPacketSize);
+            var registration = RegisterMessageHandler(channel, channel);
+            channel.Registration = registration;
+            if (channel.IsClosed || Volatile.Read(ref _isDisposed) != 0 || !IsAuthenticated)
+            {
+                registration.Dispose();
+                channel.Registration = null;
+                _ = channel.DisposeAsync().AsTask();
+                return null;
+            }
+            return channel;
+        }
+
+        internal void RejectIncomingChannel(uint serverChannelId, uint reasonCode, string description)
+        {
+            if (Volatile.Read(ref _isDisposed) != 0 || !IsAuthenticated)
+            {
+                return;
+            }
+
+            var failure = new ChannelOpenFailure(serverChannelId, reasonCode, description);
+            if (!_requestReplies.TryEnqueue(ct => WriteMessageAsync(failure, ct)))
+            {
+                throw new SshException("Too many pending request replies.");
+            }
+        }
+
+        private void RejectUnhandledChannelOpen(ReadOnlySpan<byte> payload)
+        {
+            string channelType;
+            uint senderChannel;
+            try
+            {
+                var reader = new SpanReader(payload);
+                channelType = reader.ReadAsciiString();
+                senderChannel = reader.ReadUInt32();
+            }
+            catch (Exception ex) when (ex is SshException or ArgumentException or IndexOutOfRangeException)
+            {
+                return;
+            }
+
+            var reason =
+                channelType == "forwarded-tcpip" ? ChannelOpenFailure.AdministrativelyProhibited : ChannelOpenFailure.UnknownChannelType;
+            RejectIncomingChannel(senderChannel, reason, "Channel open is not accepted.");
         }
 
         /// <summary>
@@ -1214,13 +1411,10 @@ namespace Surfus.Shell
                     }
                 }
 
-                // Replies have no request id and arrive in wire order; settle the oldest probe before handlers can claim it.
-                if (
-                    messageEvent.Type == MessageType.SSH_MSG_REQUEST_SUCCESS
-                    || messageEvent.Type == MessageType.SSH_MSG_REQUEST_FAILURE
-                )
+                // Replies have no request id and arrive in wire order; settle the oldest request before handlers can claim it.
+                if (messageEvent.Type == MessageType.SSH_MSG_REQUEST_SUCCESS || messageEvent.Type == MessageType.SSH_MSG_REQUEST_FAILURE)
                 {
-                    _keepAlive?.OnReply();
+                    HandleGlobalRequestReply(messageEvent.Type, messageEvent.Payload);
                 }
 
                 // Deliver to registered message handlers. Short-circuit if a handler claims the message.
@@ -1265,6 +1459,10 @@ namespace Surfus.Shell
                                 throw new SshException("Too many pending request replies.");
                             }
                         }
+                    }
+                    else if (messageEvent.Type == MessageType.SSH_MSG_CHANNEL_OPEN)
+                    {
+                        RejectUnhandledChannelOpen(messageEvent.Payload);
                     }
                     messageEvent.Dispose();
                 }
@@ -1453,7 +1651,9 @@ namespace Surfus.Shell
             StopKeepAlive();
             var notification = ReserveHandlerError(null);
             _closeCts.Cancel();
-            FailWriteGate(new SshException("The client has been closed."));
+            var closedError = new SshException("The client has been closed.");
+            FailWriteGate(closedError);
+            FailPendingGlobalRequests(closedError);
 
             try
             {
@@ -1623,7 +1823,9 @@ namespace Surfus.Shell
                 }
                 var notification = ReserveHandlerError(null);
                 _closeCts.Cancel();
-                FailWriteGate(new SshException("The client is closing."));
+                var closingError = new SshException("The client is closing.");
+                FailWriteGate(closingError);
+                FailPendingGlobalRequests(closingError);
 
                 // Stop in-flight I/O first: disposing the stream aborts reads and writes that ignore
                 // cancellation, so tracked resources finish disposing instead of waiting on them.
@@ -1683,6 +1885,7 @@ namespace Surfus.Shell
                 if (drained)
                 {
                     _writeSemaphore.Dispose();
+                    _globalRequestGate.Dispose();
                 }
                 // _closeCts stays alive: background key exchange work may still observe its token.
                 completion.TrySetResult();

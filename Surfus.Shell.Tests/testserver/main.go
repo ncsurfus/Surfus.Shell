@@ -19,6 +19,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -44,6 +45,8 @@ func main() {
 	originatorLog := flag.String("originator-log", "", "path to append direct-tcpip originator address and port")
 	keepAliveMode := flag.String("keepalive-mode", "reply", "global keepalive handling: reply or ignore")
 	directTcpIpGateDir := flag.String("direct-tcpip-gate-dir", "", "directory used to gate direct-tcpip channel acceptance")
+	tcpipForwardMode := flag.String("tcpip-forward-mode", "reply", "tcpip-forward handling: reply, reject, malformed, ignore, or reject-cancel")
+	tcpipForwardLog := flag.String("tcpip-forward-log", "", "path to append tcpip-forward request and forwarded channel events")
 	flag.Parse()
 
 	signer := generateHostKey(*hostKeyType)
@@ -159,11 +162,11 @@ func main() {
 				continue
 			}
 		}
-		go handleConn(conn, config, *shellMode, *originatorLog, *keepAliveMode, *directTcpIpGateDir)
+		go handleConn(conn, config, *shellMode, *originatorLog, *keepAliveMode, *directTcpIpGateDir, *tcpipForwardMode, *tcpipForwardLog)
 	}
 }
 
-func handleConn(conn net.Conn, config *ssh.ServerConfig, shellMode string, originatorLog string, keepAliveMode string, directTcpIpGateDir string) {
+func handleConn(conn net.Conn, config *ssh.ServerConfig, shellMode string, originatorLog string, keepAliveMode string, directTcpIpGateDir string, tcpipForwardMode string, tcpipForwardLog string) {
 	defer conn.Close()
 
 	sshConn, chans, reqs, err := ssh.NewServerConn(conn, config)
@@ -173,7 +176,9 @@ func handleConn(conn net.Conn, config *ssh.ServerConfig, shellMode string, origi
 	}
 	defer sshConn.Close()
 
-	go handleGlobalRequests(reqs, keepAliveMode)
+	forwards := newTcpIpForwardManager(sshConn, keepAliveMode, tcpipForwardMode, tcpipForwardLog)
+	defer forwards.closeAll()
+	go forwards.handleGlobalRequests(reqs)
 
 	for newChannel := range chans {
 		switch newChannel.ChannelType() {
@@ -191,10 +196,54 @@ func handleConn(conn net.Conn, config *ssh.ServerConfig, shellMode string, origi
 	}
 }
 
-func handleGlobalRequests(reqs <-chan *ssh.Request, keepAliveMode string) {
+type tcpipForwardListener struct {
+	listener net.Listener
+	address  string
+	port     uint32
+}
+
+type tcpipForwardManager struct {
+	sshConn          *ssh.ServerConn
+	keepAliveMode    string
+	tcpipForwardMode string
+	logPath          string
+	mu               sync.Mutex
+	logMu            sync.Mutex
+	listeners        map[string]*tcpipForwardListener
+	closed           bool
+}
+
+func newTcpIpForwardManager(sshConn *ssh.ServerConn, keepAliveMode string, tcpipForwardMode string, logPath string) *tcpipForwardManager {
+	return &tcpipForwardManager{
+		sshConn:          sshConn,
+		keepAliveMode:    keepAliveMode,
+		tcpipForwardMode: tcpipForwardMode,
+		logPath:          logPath,
+		listeners:        make(map[string]*tcpipForwardListener),
+	}
+}
+
+func (m *tcpipForwardManager) logf(format string, args ...any) {
+	if m.logPath == "" {
+		return
+	}
+	m.logMu.Lock()
+	defer m.logMu.Unlock()
+	if f, err := os.OpenFile(m.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644); err == nil {
+		fmt.Fprintf(f, format, args...)
+		f.Close()
+	}
+}
+
+func tcpipListenerKey(address string, port uint32) string {
+	return net.JoinHostPort(address, strconv.FormatUint(uint64(port), 10))
+}
+
+func (m *tcpipForwardManager) handleGlobalRequests(reqs <-chan *ssh.Request) {
 	for req := range reqs {
-		if req.Type == "keepalive@openssh.com" {
-			if keepAliveMode == "ignore" {
+		switch req.Type {
+		case "keepalive@openssh.com":
+			if m.keepAliveMode == "ignore" {
 				log.Printf("KEEPALIVE:ignored wantReply=%v", req.WantReply)
 				continue
 			}
@@ -202,12 +251,210 @@ func handleGlobalRequests(reqs <-chan *ssh.Request, keepAliveMode string) {
 			if req.WantReply {
 				req.Reply(false, nil)
 			}
-			continue
+		case "tcpip-forward":
+			m.handleTcpIpForward(req)
+		case "cancel-tcpip-forward":
+			m.handleCancelTcpIpForward(req)
+		default:
+			if req.WantReply {
+				req.Reply(false, nil)
+			}
 		}
+	}
+}
+
+func (m *tcpipForwardManager) handleTcpIpForward(req *ssh.Request) {
+	type tcpipForwardMsg struct {
+		BindAddress string
+		BindPort    uint32
+	}
+	var msg tcpipForwardMsg
+	if err := ssh.Unmarshal(req.Payload, &msg); err != nil {
+		m.logf("TCPIP_FORWARD_MALFORMED\n")
 		if req.WantReply {
 			req.Reply(false, nil)
 		}
+		return
 	}
+	m.logf("TCPIP_FORWARD:%s:%d\n", msg.BindAddress, msg.BindPort)
+	switch m.tcpipForwardMode {
+	case "reject":
+		if req.WantReply {
+			req.Reply(false, nil)
+		}
+		return
+	case "ignore":
+		return
+	case "malformed":
+		if req.WantReply {
+			req.Reply(true, []byte{0, 0})
+		}
+		return
+	}
+
+	address := msg.BindAddress
+	if address == "" {
+		address = "0.0.0.0"
+	}
+	listener, err := net.Listen("tcp", net.JoinHostPort(address, strconv.FormatUint(uint64(msg.BindPort), 10)))
+	if err != nil {
+		m.logf("TCPIP_FORWARD_REJECT:%s:%d\n", msg.BindAddress, msg.BindPort)
+		if req.WantReply {
+			req.Reply(false, nil)
+		}
+		return
+	}
+	port := uint32(listener.Addr().(*net.TCPAddr).Port)
+	entry := &tcpipForwardListener{listener: listener, address: msg.BindAddress, port: port}
+	key := tcpipListenerKey(msg.BindAddress, port)
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		listener.Close()
+		if req.WantReply {
+			req.Reply(false, nil)
+		}
+		return
+	}
+	m.listeners[key] = entry
+	if msg.BindPort != 0 && msg.BindPort != port {
+		m.listeners[tcpipListenerKey(msg.BindAddress, msg.BindPort)] = entry
+	}
+	m.mu.Unlock()
+
+	if m.tcpipForwardMode == "delayed-reply" {
+		time.Sleep(300 * time.Millisecond)
+	}
+	m.logf("TCPIP_FORWARD_OK:%s:%d\n", msg.BindAddress, port)
+	if req.WantReply {
+		if msg.BindPort == 0 {
+			req.Reply(true, ssh.Marshal(struct{ Port uint32 }{port}))
+		} else {
+			req.Reply(true, nil)
+		}
+	}
+	go m.acceptForwardedConnections(entry)
+}
+
+func (m *tcpipForwardManager) handleCancelTcpIpForward(req *ssh.Request) {
+	type tcpipForwardMsg struct {
+		BindAddress string
+		BindPort    uint32
+	}
+	var msg tcpipForwardMsg
+	if err := ssh.Unmarshal(req.Payload, &msg); err != nil {
+		m.logf("CANCEL_TCPIP_FORWARD_MALFORMED\n")
+		if req.WantReply {
+			req.Reply(false, nil)
+		}
+		return
+	}
+	m.logf("CANCEL_TCPIP_FORWARD:%s:%d\n", msg.BindAddress, msg.BindPort)
+	if m.tcpipForwardMode == "reject-cancel" {
+		if req.WantReply {
+			req.Reply(false, nil)
+		}
+		return
+	}
+	key := tcpipListenerKey(msg.BindAddress, msg.BindPort)
+	m.mu.Lock()
+	entry, ok := m.listeners[key]
+	if ok {
+		delete(m.listeners, key)
+		if entry.port != msg.BindPort {
+			delete(m.listeners, tcpipListenerKey(msg.BindAddress, entry.port))
+		}
+	}
+	m.mu.Unlock()
+	if !ok {
+		if req.WantReply {
+			req.Reply(false, nil)
+		}
+		return
+	}
+	entry.listener.Close()
+	m.logf("CANCEL_TCPIP_FORWARD_OK:%s:%d\n", msg.BindAddress, entry.port)
+	if req.WantReply {
+		req.Reply(true, nil)
+	}
+}
+
+func (m *tcpipForwardManager) closeAll() {
+	m.mu.Lock()
+	m.closed = true
+	listeners := make([]*tcpipForwardListener, 0, len(m.listeners))
+	seen := make(map[*tcpipForwardListener]bool)
+	for key, entry := range m.listeners {
+		delete(m.listeners, key)
+		if !seen[entry] {
+			seen[entry] = true
+			listeners = append(listeners, entry)
+		}
+	}
+	m.mu.Unlock()
+	for _, entry := range listeners {
+		entry.listener.Close()
+	}
+}
+
+func (m *tcpipForwardManager) acceptForwardedConnections(entry *tcpipForwardListener) {
+	for {
+		conn, err := entry.listener.Accept()
+		if err != nil {
+			return
+		}
+		go m.handleForwardedConnection(conn, entry)
+	}
+}
+
+func (m *tcpipForwardManager) handleForwardedConnection(conn net.Conn, entry *tcpipForwardListener) {
+	defer conn.Close()
+	tcpAddr, ok := conn.RemoteAddr().(*net.TCPAddr)
+	originatorAddress := "127.0.0.1"
+	originatorPort := uint32(0)
+	if ok {
+		originatorAddress = tcpAddr.IP.String()
+		originatorPort = uint32(tcpAddr.Port)
+	}
+	type forwardedTcpIpMsg struct {
+		AddressConnected  string
+		PortConnected     uint32
+		OriginatorAddress string
+		OriginatorPort    uint32
+	}
+	portConnected := entry.port
+	if m.tcpipForwardMode == "wrong-port" {
+		portConnected++
+	}
+	payload := ssh.Marshal(forwardedTcpIpMsg{
+		AddressConnected:  entry.address,
+		PortConnected:     portConnected,
+		OriginatorAddress: originatorAddress,
+		OriginatorPort:    originatorPort,
+	})
+	channel, requests, err := m.sshConn.OpenChannel("forwarded-tcpip", payload)
+	if err != nil {
+		return
+	}
+	go ssh.DiscardRequests(requests)
+	m.logf("FORWARDED_CHANNEL:%s:%d:%s:%d\n", entry.address, entry.port, originatorAddress, originatorPort)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		io.Copy(conn, channel)
+		if tc, ok := conn.(*net.TCPConn); ok {
+			tc.CloseWrite()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		io.Copy(channel, conn)
+		channel.CloseWrite()
+	}()
+	wg.Wait()
+	channel.Close()
 }
 
 // serializedChannel serializes writes because x/crypto/ssh's WriteExtended
