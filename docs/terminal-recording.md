@@ -30,7 +30,9 @@ await recording.SaveAsync(file, ct);
 
 `StartRecording` is an extension method for `SshTerminal` that returns a `TerminalRecorder`; `Stop` detaches
 from the terminal and returns an immutable `TerminalRecording` with the `TerminalType`, `Columns`, and `Rows`
-in effect when recording started, the total `Duration`, and events in non-decreasing offset order. Calling
+in effect when recording started (0 means unspecified; values above 65,535 are recorded as 0), the total
+`Duration`, and events in non-decreasing offset order. If recording starts before the PTY request completes,
+metadata uses the request snapshot. Calling
 `Stop` again returns the same recording. `IsRecording` reports whether the recorder is still attached. Disposing
 the terminal finalizes an active recorder automatically. Disposing the recorder stops and finalizes recording;
 the result remains available from `Stop`, so call `Stop` explicitly when you need it. Starting recording after
@@ -66,9 +68,10 @@ delays.
 `TerminalRecording.LoadAsync` validates format, version, metadata, event type, payload, dimensions, and event
 ordering, and rejects invalid data with `InvalidDataException`. Records are parsed as a stream: the event count,
 base64 payload size, and timestamps are checked as each event is read, so limits bound work before the next event
-is decoded. Loading is bounded by `maxSerializedBytes` (32 MiB by default, at most 256 MiB), `maxEvents` (100,000
-by default), `maxDecodedBytes` (16 MiB by default), and `maxDuration` (24 hours by default). No external
-serialization package is used.
+is decoded. Initial `Columns` and `Rows` may be 0 for unspecified geometry or 1 to 65,535; resize events require
+1 to 65,535. Terminal types are limited to 256 characters. Loading is bounded by `maxSerializedBytes` (32 MiB by
+default, at most 256 MiB), `maxEvents` (100,000 by default), `maxDecodedBytes` (16 MiB by default), and
+`maxDuration` (24 hours by default). No external serialization package is used.
 
 ```csharp
 await using var saved = File.OpenRead("session.surrec");
@@ -82,7 +85,7 @@ Adjust the load limits when reading recordings saved with higher capture limits 
 `TerminalRecordingPlayer` replays events using their recorded offsets and a `TimeProvider` for delays. If a
 target falls behind, already-due events are delivered immediately so replay catches up without accumulating
 extra delay. Replay waits until the recording's total `Duration` before returning so trailing idle periods are
-preserved. Delays longer than `Task.Delay`'s per-call limit are split and rechecked against the clock.
+preserved. Delays longer than the timer's per-call limit are split and rechecked against the clock.
 Cancellation stops before the next event or while waiting for a delay. Recorded timing is attacker-controlled
 when loading untrusted files, so pass a timeout or cancellation token and only replay trusted recordings.
 

@@ -60,6 +60,67 @@ public class TerminalRecordingPlayerTests
     }
 
     [Fact]
+    public async Task PlayAsync_SubMillisecondDelay_WaitsForClockAdvance()
+    {
+        var clock = new SyntheticTimeProvider();
+        var offset = TimeSpan.FromMicroseconds(500);
+        var recording = new TerminalRecording("xterm", 80, 24, [TerminalRecordingEvent.Output(offset, "A"u8)], offset);
+        var target = new ReplayTarget(clock);
+        var player = new TerminalRecordingPlayer(recording, clock);
+
+        var playTask = player.PlayAsync(target);
+        await clock.WaitForTimerCountAsync(1);
+        Assert.False(playTask.IsCompleted);
+        Assert.Empty(target.Invocations);
+
+        clock.Advance(offset);
+
+        await playTask.WaitAsync(TimeSpan.FromSeconds(5));
+        var invocation = Assert.Single(target.Invocations);
+        Assert.Equal(offset.Ticks, invocation.Timestamp);
+    }
+
+    [Fact]
+    public async Task PlayAsync_TruncatingTimers_ClampsSubMillisecondWaits()
+    {
+        var clock = new SyntheticTimeProvider(truncateToMilliseconds: true, fireZeroTimersImmediately: true);
+        var firstOffset = TimeSpan.FromMicroseconds(900);
+        var secondOffset = TimeSpan.FromMicroseconds(1800);
+        var recording = new TerminalRecording(
+            "xterm",
+            80,
+            24,
+            [
+                TerminalRecordingEvent.Output(TimeSpan.Zero, "A"u8),
+                TerminalRecordingEvent.Output(firstOffset, "B"u8),
+                TerminalRecordingEvent.Output(secondOffset, "C"u8),
+            ],
+            secondOffset
+        );
+        var target = new ReplayTarget(clock);
+        var player = new TerminalRecordingPlayer(recording, clock);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        var playTask = player.PlayAsync(target, timeout.Token);
+        _ = await target.NextAsync();
+        await clock.WaitForTimerCountAsync(2);
+        Assert.False(playTask.IsCompleted);
+        Assert.True(clock.RequestedDelays[^1] >= TimeSpan.FromMilliseconds(1));
+
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        var second = await target.NextAsync();
+        Assert.Equal("B", Encoding.UTF8.GetString(second.Data));
+        await clock.WaitForTimerCountAsync(3);
+        Assert.False(playTask.IsCompleted);
+
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        var third = await target.NextAsync();
+        Assert.Equal("C", Encoding.UTF8.GetString(third.Data));
+        await playTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.All(clock.RequestedDelays.Skip(1), delay => Assert.True(delay >= TimeSpan.FromMilliseconds(1)));
+    }
+
+    [Fact]
     public async Task PlayAsync_LongDelay_ChunksWithoutArgumentOutOfRange()
     {
         var clock = new SyntheticTimeProvider();
@@ -177,12 +238,12 @@ public class TerminalRecordingPlayerTests
 
     private sealed class ReplayTarget : ITerminalReplayTarget
     {
-        private readonly SyntheticTimeProvider _clock;
+        private readonly TimeProvider _clock;
         private readonly object _gate = new();
         private readonly List<ReplayInvocation> _invocations = new();
         private readonly Channel<ReplayInvocation> _notifications = Channel.CreateUnbounded<ReplayInvocation>();
 
-        internal ReplayTarget(SyntheticTimeProvider clock) => _clock = clock;
+        internal ReplayTarget(TimeProvider clock) => _clock = clock;
 
         internal IReadOnlyList<ReplayInvocation> Invocations
         {

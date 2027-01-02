@@ -13,10 +13,10 @@ namespace Surfus.Shell
     {
         private readonly SshChannel _channel;
         private readonly TerminalOptions _options;
-        private readonly string _terminalType;
         private readonly object _recordingLock = new();
         private readonly SemaphoreSlim _windowChangeLock = new(1, 1);
         private ITerminalEventSink? _eventSink;
+        private string _terminalType;
         private uint _columns;
         private uint _rows;
         private bool _disposed;
@@ -90,21 +90,37 @@ namespace Surfus.Shell
 
             _terminalState = State.Errored;
 
+            var terminalType = _options.TerminalType ?? string.Empty;
+            var columns = _options.Columns;
+            var rows = _options.Rows;
+            var widthPixels = _options.WidthPixels;
+            var heightPixels = _options.HeightPixels;
+            var terminalModes = _options.BuildTerminalModes();
+
+            lock (_recordingLock)
+            {
+                _terminalType = terminalType;
+                _columns = columns;
+                _rows = rows;
+                _eventSink?.Initialize(terminalType, columns, rows);
+            }
+
             await _channel
                 .RequestAsync(
                     new ChannelRequestPseudoTerminal(
                         _channel.ServerId,
                         true,
-                        _terminalType,
-                        _columns,
-                        _rows,
-                        _options.WidthPixels,
-                        _options.HeightPixels,
-                        _options.BuildTerminalModes()
+                        terminalType,
+                        columns,
+                        rows,
+                        widthPixels,
+                        heightPixels,
+                        terminalModes
                     ),
                     cancellationToken
                 )
                 .ConfigureAwait(false);
+
             await _channel.RequestAsync(new ChannelRequestShell(_channel.ServerId, true), cancellationToken).ConfigureAwait(false);
 
             _terminalState = State.Opened;
@@ -123,25 +139,21 @@ namespace Surfus.Shell
             await _windowChangeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                ITerminalEventSink? sink;
-                lock (_recordingLock)
-                {
-                    sink = _eventSink;
-                }
-
                 await _channel
                     .SendMessageWithPostSendAsync(
                         new ChannelRequestWindowChange(_channel.ServerId, columns, rows),
                         cancellationToken,
                         () =>
                         {
-                            if (TerminalRecordingEvent.IsValidDimension(columns) && TerminalRecordingEvent.IsValidDimension(rows))
+                            ITerminalEventSink? sink;
+                            lock (_recordingLock)
                             {
-                                lock (_recordingLock)
+                                if (TerminalRecordingEvent.IsValidDimension(columns) && TerminalRecordingEvent.IsValidDimension(rows))
                                 {
                                     _columns = columns;
                                     _rows = rows;
                                 }
+                                sink = _eventSink;
                             }
                             sink?.OnResize(columns, rows);
                         }

@@ -63,6 +63,8 @@ public sealed class TerminalRecordingEvent
 
     internal static bool IsValidDimension(uint value) => value is > 0 and <= MaxDimension;
 
+    internal static bool IsValidInitialDimension(uint value) => value <= MaxDimension;
+
     /// <summary>
     /// Creates a standard output event.
     /// </summary>

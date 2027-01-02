@@ -39,6 +39,8 @@ public sealed class TerminalRecording
 
     private const string FormatName = "surfus-shell-terminal-recording";
     private const int FormatVersion = 1;
+
+    internal const int MaxTerminalTypeLength = 256;
     private static readonly JsonSerializerOptions SerializerOptions = new()
     {
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
@@ -50,9 +52,9 @@ public sealed class TerminalRecording
     /// <summary>
     /// Creates a recording from captured or synthesized events.
     /// </summary>
-    /// <param name="terminalType">Terminal type requested for the session.</param>
-    /// <param name="columns">Initial terminal width in columns.</param>
-    /// <param name="rows">Initial terminal height in rows.</param>
+    /// <param name="terminalType">Terminal type requested for the session, at most 256 characters.</param>
+    /// <param name="columns">Initial terminal width in columns, from 0 (unspecified) to 65535.</param>
+    /// <param name="rows">Initial terminal height in rows, from 0 (unspecified) to 65535.</param>
     /// <param name="events">Events in non-decreasing offset order.</param>
     /// <param name="duration">Total recording duration, or the last event offset when omitted.</param>
     /// <param name="isTruncated">Whether capture ended early, such as at a limit or because the clock failed.</param>
@@ -67,6 +69,27 @@ public sealed class TerminalRecording
     {
         ArgumentNullException.ThrowIfNull(terminalType);
         ArgumentNullException.ThrowIfNull(events);
+        if (terminalType.Length > MaxTerminalTypeLength)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(terminalType),
+                $"Terminal type must not exceed {MaxTerminalTypeLength} characters."
+            );
+        }
+        if (!TerminalRecordingEvent.IsValidInitialDimension(columns))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(columns),
+                $"Initial columns must be between 0 and {TerminalRecordingEvent.MaxDimension}."
+            );
+        }
+        if (!TerminalRecordingEvent.IsValidInitialDimension(rows))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(rows),
+                $"Initial rows must be between 0 and {TerminalRecordingEvent.MaxDimension}."
+            );
+        }
 
         var copied = new List<TerminalRecordingEvent>();
         var lastOffset = TimeSpan.Zero;
@@ -100,17 +123,17 @@ public sealed class TerminalRecording
     }
 
     /// <summary>
-    /// Terminal type requested when the session was opened.
+    /// Terminal type requested when the session was opened, at most 256 characters.
     /// </summary>
     public string TerminalType { get; }
 
     /// <summary>
-    /// Initial terminal width in columns.
+    /// Initial terminal width in columns, from 0 (unspecified) to 65535.
     /// </summary>
     public uint Columns { get; }
 
     /// <summary>
-    /// Initial terminal height in rows.
+    /// Initial terminal height in rows, from 0 (unspecified) to 65535.
     /// </summary>
     public uint Rows { get; }
 
@@ -209,35 +232,10 @@ public sealed class TerminalRecording
             throw new ArgumentOutOfRangeException(nameof(maxDuration), "maxDuration must be positive.");
         }
 
-        var buffer = new byte[81920];
-        using var collected = new MemoryStream();
-        long total = 0;
-        while (true)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var allowed = maxSerializedBytes - total;
-            var toRead = (int)Math.Min(buffer.Length, allowed + 1);
-            var read = await source.ReadAsync(buffer.AsMemory(0, toRead), cancellationToken).ConfigureAwait(false);
-            if (read == 0)
-            {
-                break;
-            }
-            total += read;
-            if (total > maxSerializedBytes)
-            {
-                throw new InvalidDataException($"Terminal recording exceeds the maximum allowed size of {maxSerializedBytes} bytes.");
-            }
-            collected.Write(buffer, 0, read);
-        }
-
         try
         {
-            return ParseRecording(
-                new ReadOnlySpan<byte>(collected.GetBuffer(), 0, checked((int)collected.Length)),
-                maxEvents,
-                maxDecodedBytes,
-                effectiveMaxDuration
-            );
+            return await LoadCoreAsync(source, cancellationToken, maxSerializedBytes, maxEvents, maxDecodedBytes, effectiveMaxDuration)
+                .ConfigureAwait(false);
         }
         catch (InvalidDataException)
         {
@@ -249,205 +247,416 @@ public sealed class TerminalRecording
         }
     }
 
-    private static TerminalRecording ParseRecording(ReadOnlySpan<byte> json, int maxEvents, long maxDecodedBytes, TimeSpan maxDuration)
+    private static async Task<TerminalRecording> LoadCoreAsync(
+        Stream source,
+        CancellationToken cancellationToken,
+        long maxSerializedBytes,
+        int maxEvents,
+        long maxDecodedBytes,
+        TimeSpan maxDuration
+    )
     {
-        var reader = new Utf8JsonReader(json);
-        if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
-        {
-            throw InvalidRecording("Terminal recording must be a JSON object.");
-        }
+        // JsonSerializer reads ahead before a converter can reject maxEvents, so consume the stream directly.
+        var parser = new RecordingParser(maxEvents, maxDecodedBytes, maxDuration);
+        var buffer = new byte[81920];
+        var count = 0;
+        var parseOffset = 0;
+        var safeEnd = 0;
+        var scanState = JsonScanState.BetweenTokens;
+        long totalRead = 0;
+        var state = default(JsonReaderState);
+        var finalBlock = false;
 
-        string? format = null;
-        int? version = null;
-        string? terminalType = null;
-        uint? columns = null;
-        uint? rows = null;
-        long? durationTicks = null;
-        bool? truncated = null;
-        List<TerminalRecordingEvent>? events = null;
-        long decodedBytes = 0;
-        var rootEnded = false;
-
-        while (reader.Read())
+        while (true)
         {
-            if (reader.TokenType == JsonTokenType.EndObject)
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (safeEnd > parseOffset)
             {
-                rootEnded = true;
+                var sliceLength = safeEnd - parseOffset;
+                var reader = new Utf8JsonReader(buffer.AsSpan(parseOffset, sliceLength), finalBlock, state);
+                while (reader.Read())
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    parser.ProcessToken(ref reader);
+                }
+                state = reader.CurrentState;
+                var consumed = checked((int)reader.BytesConsumed);
+                if (consumed != sliceLength)
+                {
+                    throw InvalidRecording("Terminal recording contains an incomplete JSON token.");
+                }
+                parseOffset = safeEnd;
+            }
+
+            if (finalBlock)
+            {
                 break;
             }
-            if (reader.TokenType != JsonTokenType.PropertyName)
+
+            if (parseOffset > 0)
             {
-                throw InvalidRecording("Terminal recording contains an invalid root property.");
+                count -= parseOffset;
+                if (count > 0)
+                {
+                    Buffer.BlockCopy(buffer, parseOffset, buffer, 0, count);
+                }
+                parseOffset = 0;
+                safeEnd = 0;
             }
 
-            var property = reader.GetString() ?? throw InvalidRecording("Terminal recording contains an empty property name.");
-            if (!reader.Read())
+            if (count == buffer.Length)
+            {
+                var maxBufferLength = checked((int)maxSerializedBytes + 1);
+                var nextLength = (int)Math.Min((long)buffer.Length * 2, maxBufferLength);
+                if (nextLength <= buffer.Length)
+                {
+                    throw new InvalidDataException($"Terminal recording exceeds the maximum allowed size of {maxSerializedBytes} bytes.");
+                }
+                Array.Resize(ref buffer, nextLength);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            var remainingAllowed = maxSerializedBytes - totalRead;
+            var toRead = (int)Math.Min(buffer.Length - count, remainingAllowed + 1);
+            var oldCount = count;
+            var read = await source.ReadAsync(buffer.AsMemory(count, toRead), cancellationToken).ConfigureAwait(false);
+            if (read == 0)
+            {
+                finalBlock = true;
+                safeEnd = count;
+                continue;
+            }
+            totalRead += read;
+            if (totalRead > maxSerializedBytes)
+            {
+                throw new InvalidDataException($"Terminal recording exceeds the maximum allowed size of {maxSerializedBytes} bytes.");
+            }
+            count += read;
+            ScanJsonTokens(buffer, oldCount, count, ref scanState, ref safeEnd);
+        }
+
+        return parser.Finish();
+    }
+
+    // Utf8JsonReader rescans an incomplete token whenever the buffer is refilled, even over a ReadOnlySequence.
+    // Tracking token boundaries lets each byte be scanned and parsed once while exposing only complete tokens.
+    private static void ScanJsonTokens(byte[] buffer, int start, int end, ref JsonScanState state, ref int safeEnd)
+    {
+        for (var i = start; i < end; i++)
+        {
+            var value = buffer[i];
+            switch (state)
+            {
+                case JsonScanState.BetweenTokens:
+                    if (IsJsonWhitespace(value))
+                    {
+                        break;
+                    }
+                    if (value == (byte)'"')
+                    {
+                        state = JsonScanState.InString;
+                    }
+                    else if (IsJsonStructural(value))
+                    {
+                        if (value != (byte)',')
+                        {
+                            safeEnd = i + 1;
+                        }
+                    }
+                    else
+                    {
+                        state = JsonScanState.InScalar;
+                    }
+                    break;
+                case JsonScanState.InString:
+                    if (value == (byte)'\\')
+                    {
+                        state = JsonScanState.InStringEscape;
+                    }
+                    else if (value == (byte)'"')
+                    {
+                        state = JsonScanState.StringComplete;
+                    }
+                    break;
+                case JsonScanState.InStringEscape:
+                    state = JsonScanState.InString;
+                    break;
+                case JsonScanState.StringComplete:
+                    if (IsJsonWhitespace(value))
+                    {
+                        break;
+                    }
+                    if (IsJsonStructural(value))
+                    {
+                        state = JsonScanState.BetweenTokens;
+                        if (value != (byte)',')
+                        {
+                            safeEnd = i + 1;
+                        }
+                    }
+                    else
+                    {
+                        state = JsonScanState.InScalar;
+                    }
+                    break;
+                case JsonScanState.InScalar:
+                    if (IsJsonWhitespace(value))
+                    {
+                        state = JsonScanState.BetweenTokens;
+                        safeEnd = i + 1;
+                    }
+                    else if (IsJsonStructural(value))
+                    {
+                        state = JsonScanState.BetweenTokens;
+                        if (value != (byte)',')
+                        {
+                            safeEnd = i + 1;
+                        }
+                    }
+                    break;
+            }
+        }
+    }
+
+    private static bool IsJsonWhitespace(byte value) => value is (byte)' ' or (byte)'\t' or (byte)'\n' or (byte)'\r';
+
+    private static bool IsJsonStructural(byte value) => value is (byte)'{' or (byte)'}' or (byte)'[' or (byte)']' or (byte)':' or (byte)',';
+
+    private enum JsonScanState
+    {
+        BetweenTokens,
+        InString,
+        InStringEscape,
+        StringComplete,
+        InScalar,
+    }
+
+    private sealed class RecordingParser
+    {
+        private readonly int _maxEvents;
+        private readonly long _maxDecodedBytes;
+        private readonly TimeSpan _maxDuration;
+
+        private ParsePhase _phase = ParsePhase.ExpectRootStart;
+        private string? _rootProperty;
+        private string? _eventProperty;
+
+        private string? _format;
+        private int? _version;
+        private string? _terminalType;
+        private uint? _columns;
+        private uint? _rows;
+        private long? _durationTicks;
+        private bool? _truncated;
+        private List<TerminalRecordingEvent>? _events;
+
+        private long _decodedBytes;
+        private long _lastOffsetTicks;
+        private bool _offsetSet;
+        private long _offsetTicks;
+        private string? _eventType;
+        private byte[]? _eventData;
+        private uint? _eventColumns;
+        private uint? _eventRows;
+
+        internal RecordingParser(int maxEvents, long maxDecodedBytes, TimeSpan maxDuration)
+        {
+            _maxEvents = maxEvents;
+            _maxDecodedBytes = maxDecodedBytes;
+            _maxDuration = maxDuration;
+        }
+
+        internal void ProcessToken(ref Utf8JsonReader reader)
+        {
+            switch (_phase)
+            {
+                case ParsePhase.ExpectRootStart:
+                    if (reader.TokenType != JsonTokenType.StartObject)
+                    {
+                        throw InvalidRecording("Terminal recording must be a JSON object.");
+                    }
+                    _phase = ParsePhase.RootObject;
+                    break;
+                case ParsePhase.RootObject:
+                    if (reader.TokenType == JsonTokenType.EndObject)
+                    {
+                        _phase = ParsePhase.Done;
+                    }
+                    else if (reader.TokenType == JsonTokenType.PropertyName)
+                    {
+                        _rootProperty = ReadPropertyName(ref reader, "Terminal recording contains an empty property name.");
+                        _phase = ParsePhase.RootPropertyValue;
+                    }
+                    else
+                    {
+                        throw InvalidRecording("Terminal recording contains an invalid root property.");
+                    }
+                    break;
+                case ParsePhase.RootPropertyValue:
+                    ReadRootPropertyValue(ref reader);
+                    break;
+                case ParsePhase.EventsArray:
+                    if (reader.TokenType == JsonTokenType.EndArray)
+                    {
+                        _phase = ParsePhase.RootObject;
+                    }
+                    else if (reader.TokenType == JsonTokenType.StartObject)
+                    {
+                        if (_events!.Count >= _maxEvents)
+                        {
+                            throw InvalidRecording($"Terminal recording exceeds the maximum allowed event count of {_maxEvents}.");
+                        }
+                        ResetEventBuilder();
+                        _phase = ParsePhase.EventObject;
+                    }
+                    else
+                    {
+                        throw InvalidRecording("Terminal recording contains an invalid event.");
+                    }
+                    break;
+                case ParsePhase.EventObject:
+                    if (reader.TokenType == JsonTokenType.EndObject)
+                    {
+                        CompleteEvent();
+                        _phase = ParsePhase.EventsArray;
+                    }
+                    else if (reader.TokenType == JsonTokenType.PropertyName)
+                    {
+                        _eventProperty = ReadPropertyName(ref reader, "Terminal recording contains an empty event property.");
+                        _phase = ParsePhase.EventPropertyValue;
+                    }
+                    else
+                    {
+                        throw InvalidRecording("Terminal recording contains an invalid event property.");
+                    }
+                    break;
+                case ParsePhase.EventPropertyValue:
+                    ReadEventPropertyValue(ref reader);
+                    _phase = ParsePhase.EventObject;
+                    break;
+                case ParsePhase.Done:
+                    throw InvalidRecording("Terminal recording contains trailing content.");
+                default:
+                    throw InvalidRecording("Terminal recording is invalid.");
+            }
+        }
+
+        internal TerminalRecording Finish()
+        {
+            if (_phase == ParsePhase.ExpectRootStart)
+            {
+                throw InvalidRecording("Terminal recording must be a JSON object.");
+            }
+            if (_phase != ParsePhase.Done)
             {
                 throw InvalidRecording("Terminal recording is truncated.");
+            }
+            if (!string.Equals(_format, FormatName, StringComparison.Ordinal))
+            {
+                throw InvalidRecording("Stream is not a Surfus.Shell terminal recording.");
+            }
+            if (_version != FormatVersion)
+            {
+                throw InvalidRecording($"Unsupported terminal recording version {_version}.");
+            }
+            if (
+                _terminalType is null
+                || _columns is null
+                || _rows is null
+                || _durationTicks is null
+                || _truncated is null
+                || _events is null
+            )
+            {
+                throw InvalidRecording("Terminal recording metadata is incomplete.");
+            }
+            if (
+                !TerminalRecordingEvent.IsValidInitialDimension(_columns.Value)
+                || !TerminalRecordingEvent.IsValidInitialDimension(_rows.Value)
+            )
+            {
+                throw InvalidRecording("Terminal recording geometry is invalid.");
+            }
+            if (_durationTicks.Value < 0 || _durationTicks.Value > _maxDuration.Ticks)
+            {
+                throw InvalidRecording("Terminal recording duration exceeds the allowed maximum.");
+            }
+
+            var duration = TimeSpan.FromTicks(_durationTicks.Value);
+            var lastOffset = _events.Count == 0 ? TimeSpan.Zero : _events[^1].Offset;
+            if (duration < lastOffset)
+            {
+                throw InvalidRecording("Terminal recording duration precedes its last event.");
+            }
+
+            return new TerminalRecording(_terminalType, _columns.Value, _rows.Value, _events, duration, _truncated.Value);
+        }
+
+        private void ReadRootPropertyValue(ref Utf8JsonReader reader)
+        {
+            var property = _rootProperty!;
+            if (property == "events")
+            {
+                if (reader.TokenType != JsonTokenType.StartArray)
+                {
+                    throw InvalidRecording("Terminal recording events must be an array.");
+                }
+                _events = new List<TerminalRecordingEvent>();
+                _lastOffsetTicks = 0;
+                _phase = ParsePhase.EventsArray;
+                return;
             }
 
             switch (property)
             {
                 case "format":
-                    format = ReadString(ref reader, property);
+                    _format = ReadString(ref reader, property, FormatName.Length);
                     break;
                 case "version":
-                    version = ReadInt32(ref reader, property);
+                    _version = ReadInt32(ref reader, property);
                     break;
                 case "terminalType":
-                    terminalType = ReadString(ref reader, property);
+                    _terminalType = ReadString(ref reader, property, MaxTerminalTypeLength);
                     break;
                 case "columns":
-                    columns = ReadUInt32(ref reader, property);
+                    _columns = ReadUInt32(ref reader, property);
                     break;
                 case "rows":
-                    rows = ReadUInt32(ref reader, property);
+                    _rows = ReadUInt32(ref reader, property);
                     break;
                 case "durationTicks":
-                    durationTicks = ReadInt64(ref reader, property);
+                    _durationTicks = ReadInt64(ref reader, property);
                     break;
                 case "truncated":
-                    truncated = ReadBoolean(ref reader, property);
-                    break;
-                case "events":
-                    events = ReadEvents(ref reader, maxEvents, maxDecodedBytes, maxDuration, ref decodedBytes);
+                    _truncated = ReadBoolean(ref reader, property);
                     break;
                 default:
-                    throw InvalidRecording($"Terminal recording contains an unexpected property '{property}'.");
+                    throw InvalidRecording("Terminal recording contains an unexpected property.");
             }
+            _phase = ParsePhase.RootObject;
         }
 
-        if (!rootEnded)
+        private void ReadEventPropertyValue(ref Utf8JsonReader reader)
         {
-            throw InvalidRecording("Terminal recording is truncated.");
-        }
-        if (reader.Read())
-        {
-            throw InvalidRecording("Terminal recording contains trailing content.");
-        }
-        if (!string.Equals(format, FormatName, StringComparison.Ordinal))
-        {
-            throw InvalidRecording("Stream is not a Surfus.Shell terminal recording.");
-        }
-        if (version != FormatVersion)
-        {
-            throw InvalidRecording($"Unsupported terminal recording version {version}.");
-        }
-        if (terminalType is null || columns is null || rows is null || durationTicks is null || truncated is null || events is null)
-        {
-            throw InvalidRecording("Terminal recording metadata is incomplete.");
-        }
-        if (!TerminalRecordingEvent.IsValidDimension(columns.Value) || !TerminalRecordingEvent.IsValidDimension(rows.Value))
-        {
-            throw InvalidRecording("Terminal recording geometry is invalid.");
-        }
-        if (durationTicks.Value < 0 || durationTicks.Value > maxDuration.Ticks)
-        {
-            throw InvalidRecording("Terminal recording duration exceeds the allowed maximum.");
-        }
-
-        var duration = TimeSpan.FromTicks(durationTicks.Value);
-        var lastOffset = events.Count == 0 ? TimeSpan.Zero : events[^1].Offset;
-        if (duration < lastOffset)
-        {
-            throw InvalidRecording("Terminal recording duration precedes its last event.");
-        }
-
-        return new TerminalRecording(terminalType, columns.Value, rows.Value, events, duration, truncated.Value);
-    }
-
-    private static List<TerminalRecordingEvent> ReadEvents(
-        ref Utf8JsonReader reader,
-        int maxEvents,
-        long maxDecodedBytes,
-        TimeSpan maxDuration,
-        ref long decodedBytes
-    )
-    {
-        if (reader.TokenType != JsonTokenType.StartArray)
-        {
-            throw InvalidRecording("Terminal recording events must be an array.");
-        }
-
-        var events = new List<TerminalRecordingEvent>();
-        var lastOffsetTicks = 0L;
-        var ended = false;
-        while (reader.Read())
-        {
-            if (reader.TokenType == JsonTokenType.EndArray)
-            {
-                ended = true;
-                break;
-            }
-            if (reader.TokenType != JsonTokenType.StartObject)
-            {
-                throw InvalidRecording("Terminal recording contains an invalid event.");
-            }
-            if (events.Count >= maxEvents)
-            {
-                throw InvalidRecording($"Terminal recording exceeds the maximum allowed event count of {maxEvents}.");
-            }
-
-            events.Add(ReadEvent(ref reader, maxDecodedBytes, maxDuration, ref decodedBytes, ref lastOffsetTicks));
-        }
-        if (!ended)
-        {
-            throw InvalidRecording("Terminal recording events array is truncated.");
-        }
-        return events;
-    }
-
-    private static TerminalRecordingEvent ReadEvent(
-        ref Utf8JsonReader reader,
-        long maxDecodedBytes,
-        TimeSpan maxDuration,
-        ref long decodedBytes,
-        ref long lastOffsetTicks
-    )
-    {
-        var offsetSet = false;
-        var offsetTicks = 0L;
-        string? type = null;
-        byte[]? data = null;
-        uint? columns = null;
-        uint? rows = null;
-        var ended = false;
-
-        while (reader.Read())
-        {
-            if (reader.TokenType == JsonTokenType.EndObject)
-            {
-                ended = true;
-                break;
-            }
-            if (reader.TokenType != JsonTokenType.PropertyName)
-            {
-                throw InvalidRecording("Terminal recording contains an invalid event property.");
-            }
-
-            var property = reader.GetString() ?? throw InvalidRecording("Terminal recording contains an empty event property.");
-            if (!reader.Read())
-            {
-                throw InvalidRecording("Terminal recording event is truncated.");
-            }
-
+            var property = _eventProperty!;
             switch (property)
             {
                 case "offsetTicks":
-                    offsetTicks = ReadInt64(ref reader, property);
-                    offsetSet = true;
+                    _offsetTicks = ReadInt64(ref reader, property);
+                    _offsetSet = true;
                     break;
                 case "type":
-                    type = ReadString(ref reader, property);
+                    _eventType = ReadString(ref reader, property);
                     break;
                 case "data":
                     if (reader.TokenType == JsonTokenType.Null)
                     {
-                        data = null;
+                        _eventData = null;
                     }
                     else if (reader.TokenType == JsonTokenType.String)
                     {
-                        data = ReadBase64(ref reader, ref decodedBytes, maxDecodedBytes);
+                        _eventData = ReadBase64(ref reader, ref _decodedBytes, _maxDecodedBytes);
                     }
                     else
                     {
@@ -455,61 +664,85 @@ public sealed class TerminalRecording
                     }
                     break;
                 case "columns":
-                    columns = ReadUInt32(ref reader, property);
+                    _eventColumns = ReadUInt32(ref reader, property);
                     break;
                 case "rows":
-                    rows = ReadUInt32(ref reader, property);
+                    _eventRows = ReadUInt32(ref reader, property);
                     break;
                 default:
-                    throw InvalidRecording($"Terminal recording contains an unexpected event property '{property}'.");
+                    throw InvalidRecording("Terminal recording contains an unexpected event property.");
             }
         }
 
-        if (!ended)
+        private void ResetEventBuilder()
         {
-            throw InvalidRecording("Terminal recording event is truncated.");
-        }
-        if (!offsetSet || offsetTicks < 0)
-        {
-            throw InvalidRecording("Terminal recording event offset is invalid.");
-        }
-        if (offsetTicks > maxDuration.Ticks)
-        {
-            throw InvalidRecording("Terminal recording event offset exceeds the allowed maximum.");
-        }
-        if (offsetTicks < lastOffsetTicks)
-        {
-            throw InvalidRecording("Terminal recording events must be ordered by offset.");
-        }
-        lastOffsetTicks = offsetTicks;
-        if (type is null)
-        {
-            throw InvalidRecording("Terminal recording event type is missing.");
+            _offsetSet = false;
+            _offsetTicks = 0;
+            _eventType = null;
+            _eventData = null;
+            _eventColumns = null;
+            _eventRows = null;
         }
 
-        var offset = TimeSpan.FromTicks(offsetTicks);
-        switch (type)
+        private void CompleteEvent()
         {
-            case "output":
-                return CreateLoadedDataEvent(offset, TerminalRecordingEventType.StandardOutput, data, columns, rows);
-            case "error":
-                return CreateLoadedDataEvent(offset, TerminalRecordingEventType.StandardError, data, columns, rows);
-            case "input":
-                return CreateLoadedDataEvent(offset, TerminalRecordingEventType.StandardInput, data, columns, rows);
-            case "resize":
+            if (!_offsetSet || _offsetTicks < 0)
+            {
+                throw InvalidRecording("Terminal recording event offset is invalid.");
+            }
+            if (_offsetTicks > _maxDuration.Ticks)
+            {
+                throw InvalidRecording("Terminal recording event offset exceeds the allowed maximum.");
+            }
+            if (_offsetTicks < _lastOffsetTicks)
+            {
+                throw InvalidRecording("Terminal recording events must be ordered by offset.");
+            }
+            _lastOffsetTicks = _offsetTicks;
+            if (_eventType is null)
+            {
+                throw InvalidRecording("Terminal recording event type is missing.");
+            }
+
+            var offset = TimeSpan.FromTicks(_offsetTicks);
+            TerminalRecordingEvent recordingEvent;
+            if (_eventType == "resize")
+            {
                 if (
-                    data is not null
-                    || columns is null
-                    || rows is null
-                    || !TerminalRecordingEvent.IsValidDimension(columns.Value)
-                    || !TerminalRecordingEvent.IsValidDimension(rows.Value)
+                    _eventData is not null
+                    || _eventColumns is null
+                    || _eventRows is null
+                    || !TerminalRecordingEvent.IsValidDimension(_eventColumns.Value)
+                    || !TerminalRecordingEvent.IsValidDimension(_eventRows.Value)
                 )
                 {
                     throw InvalidRecording("Terminal recording contains an invalid resize event.");
                 }
-                return TerminalRecordingEvent.Resize(offset, columns.Value, rows.Value);
-            default:
-                throw InvalidRecording("Terminal recording contains an unknown event type.");
+                recordingEvent = TerminalRecordingEvent.Resize(offset, _eventColumns.Value, _eventRows.Value);
+            }
+            else
+            {
+                var type = _eventType switch
+                {
+                    "output" => TerminalRecordingEventType.StandardOutput,
+                    "error" => TerminalRecordingEventType.StandardError,
+                    "input" => TerminalRecordingEventType.StandardInput,
+                    _ => throw InvalidRecording("Terminal recording contains an unknown event type."),
+                };
+                recordingEvent = CreateLoadedDataEvent(offset, type, _eventData, _eventColumns, _eventRows);
+            }
+            _events!.Add(recordingEvent);
+        }
+
+        private enum ParsePhase
+        {
+            ExpectRootStart,
+            RootObject,
+            RootPropertyValue,
+            EventsArray,
+            EventObject,
+            EventPropertyValue,
+            Done,
         }
     }
 
@@ -532,7 +765,9 @@ public sealed class TerminalRecording
     {
         if (reader.ValueIsEscaped)
         {
-            var text = reader.GetString() ?? throw InvalidRecording("Terminal recording event data is invalid.");
+            var escapedMaxDecoded = GetMaximumDecodedBase64Length(reader.ValueSpan);
+            EnsureBase64PreBudget(escapedMaxDecoded, maxDecodedBytes - decodedBytes, maxDecodedBytes);
+            var text = ReadJsonString(ref reader, "Terminal recording event data is invalid.");
             var length = GetBase64DecodedLength(text);
             EnsureBase64Budget(length, ref decodedBytes, maxDecodedBytes);
             try
@@ -552,25 +787,59 @@ public sealed class TerminalRecording
         }
 
         var span = reader.ValueSpan;
-        var decodedLength = GetBase64DecodedLength(span);
-        EnsureBase64Budget(decodedLength, ref decodedBytes, maxDecodedBytes);
-        var result = new byte[decodedLength];
-
-        try
+        if (span.IsEmpty || span.Length % 4 != 0)
         {
-            var status = Base64.DecodeFromUtf8(span, result, out var consumed, out var written);
-            if (status != OperationStatus.Done || consumed != span.Length || written != decodedLength)
-            {
-                throw InvalidRecording("Terminal recording event data is not valid base64.");
-            }
+            throw InvalidRecording("Terminal recording event data must contain at least one byte.");
         }
-        catch (FormatException ex)
+        var maxLength = Base64.GetMaxDecodedFromUtf8Length(span.Length);
+        EnsureBase64PreBudget(maxLength, maxDecodedBytes - decodedBytes, maxDecodedBytes);
+        var result = new byte[Math.Max(0, maxLength)];
+        var status = Base64.DecodeFromUtf8(span, result, out var consumed, out var written);
+        if (status != OperationStatus.Done || consumed != span.Length)
         {
-            throw new InvalidDataException("Terminal recording event data is not valid base64.", ex);
+            throw InvalidRecording("Terminal recording event data is not valid base64.");
         }
-
-        decodedBytes += result.Length;
+        if (written == 0)
+        {
+            throw InvalidRecording("Terminal recording event data must contain at least one byte.");
+        }
+        if (written > maxDecodedBytes - decodedBytes)
+        {
+            throw InvalidRecording($"Terminal recording exceeds the maximum decoded size of {maxDecodedBytes} bytes.");
+        }
+        decodedBytes += written;
+        if (written != result.Length)
+        {
+            Array.Resize(ref result, written);
+        }
         return result;
+    }
+
+    private static int GetMaximumDecodedBase64Length(ReadOnlySpan<byte> escapedSpan)
+    {
+        var characterCount = 0;
+        for (var i = 0; i < escapedSpan.Length; i++)
+        {
+            if (escapedSpan[i] == (byte)'\\' && i + 1 < escapedSpan.Length)
+            {
+                i += escapedSpan[i + 1] == (byte)'u' ? 5 : 1;
+            }
+            characterCount++;
+        }
+        if (characterCount < 4)
+        {
+            return 0;
+        }
+        return Base64.GetMaxDecodedFromUtf8Length((characterCount / 4) * 4);
+    }
+
+    private static void EnsureBase64PreBudget(int maxDecodedLength, long remainingBytes, long maxDecodedBytes)
+    {
+        // Valid base64 decodes to at least max - 2 bytes once padding is removed.
+        if (maxDecodedLength - 2 > remainingBytes)
+        {
+            throw InvalidRecording($"Terminal recording exceeds the maximum decoded size of {maxDecodedBytes} bytes.");
+        }
     }
 
     private static void EnsureBase64Budget(int decodedLength, ref long decodedBytes, long maxDecodedBytes)
@@ -583,24 +852,6 @@ public sealed class TerminalRecording
         {
             throw InvalidRecording($"Terminal recording exceeds the maximum decoded size of {maxDecodedBytes} bytes.");
         }
-    }
-
-    private static int GetBase64DecodedLength(ReadOnlySpan<byte> span)
-    {
-        if (span.IsEmpty || span.Length % 4 != 0)
-        {
-            return -1;
-        }
-        var padding = 0;
-        if (span[^1] == (byte)'=')
-        {
-            padding++;
-            if (span[^2] == (byte)'=')
-            {
-                padding++;
-            }
-        }
-        return (span.Length / 4 * 3) - padding;
     }
 
     private static int GetBase64DecodedLength(string text)
@@ -621,13 +872,50 @@ public sealed class TerminalRecording
         return (text.Length / 4 * 3) - padding;
     }
 
-    private static string ReadString(ref Utf8JsonReader reader, string property)
+    private static string ReadPropertyName(ref Utf8JsonReader reader, string emptyMessage)
+    {
+        try
+        {
+            return reader.GetString() ?? throw InvalidRecording(emptyMessage);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new InvalidDataException("Terminal recording contains an invalid property name.", ex);
+        }
+    }
+
+    private static string ReadJsonString(ref Utf8JsonReader reader, string invalidMessage)
+    {
+        try
+        {
+            return reader.GetString() ?? throw InvalidRecording(invalidMessage);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new InvalidDataException("Terminal recording contains invalid UTF-8 text.", ex);
+        }
+    }
+
+    private static string ReadString(ref Utf8JsonReader reader, string property, int maxLength = int.MaxValue)
     {
         if (reader.TokenType != JsonTokenType.String)
         {
             throw InvalidRecording($"Terminal recording property '{property}' must be a string.");
         }
-        return reader.GetString() ?? throw InvalidRecording($"Terminal recording property '{property}' is invalid.");
+        if (maxLength != int.MaxValue && reader.ValueSpan.Length > maxLength * 6)
+        {
+            throw InvalidRecording(
+                $"Terminal recording property '{property}' exceeds the maximum allowed length of {maxLength} characters."
+            );
+        }
+        var value = ReadJsonString(ref reader, $"Terminal recording property '{property}' is invalid.");
+        if (value.Length > maxLength)
+        {
+            throw InvalidRecording(
+                $"Terminal recording property '{property}' exceeds the maximum allowed length of {maxLength} characters."
+            );
+        }
+        return value;
     }
 
     private static int ReadInt32(ref Utf8JsonReader reader, string property)
