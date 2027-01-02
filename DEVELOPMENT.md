@@ -43,7 +43,7 @@ On macOS, the OpenSSH-dependent tests require the sandbox-disabled fixture from 
 OpenSSH lookup order:
 
 1. `SURFUS_TEST_SSHD`, an absolute path to an executable `sshd`. Its directory or `PATH` must also provide executable `ssh-keygen`, `ssh-agent`, and `ssh-add`.
-2. `.tools/openssh/bin` when the directory exists. It must contain executable `sshd`, `ssh`, `ssh-keygen`, `ssh-agent`, and `ssh-add`; an incomplete directory fails with a rebuild message. This is required on macOS when `SURFUS_TEST_SSHD` is not set.
+2. `.tools/openssh/bin` when the directory exists. It must contain executable `sshd`, `ssh`, `ssh-keygen`, `ssh-agent`, and `ssh-add`, and the OpenSSH 10.5 `libexec/sshd-auth` and `libexec/sshd-session` helpers must be executable; an incomplete directory fails with a rebuild message. This is required on macOS when `SURFUS_TEST_SSHD` is not set.
 3. On non-macOS platforms, all runtime tools (`sshd`, `ssh-keygen`, `ssh-agent`, `ssh-add`) in one `PATH` directory, or `sshd` on `PATH` or `/usr/sbin/sshd` with the client tools on `PATH`. Mise-managed OpenSSH is used only when exposed on `PATH`.
 
 ## Benchmarks

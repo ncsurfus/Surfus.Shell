@@ -234,6 +234,30 @@ public class SshIntegrationTests
     }
 
     [Fact]
+    public async Task ShellChannel_ExecutesCarriageReturnWithoutClosingStdin()
+    {
+        await using var server = await SshTestServer.StartAsync(shellMode: "echo");
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
+        await client.ConnectAsync(Timeout());
+        await client.AuthenticateAsync(User, Pass, Timeout());
+        var terminal = await client.CreateTerminalAsync(Timeout());
+        await ReadUntilAsync(terminal.StandardOutput, "$ ", Timeout());
+
+        // A bare CR must execute the command while standard input stays open.
+        var first = Encoding.UTF8.GetBytes("first\r");
+        await terminal.StandardInput.WriteAsync(first, 0, first.Length, Timeout());
+        await terminal.StandardInput.FlushAsync(Timeout());
+        var firstOutput = await ReadUntilAsync(terminal.StandardOutput, "\r\n$ ", Timeout());
+        Assert.Contains("first", firstOutput);
+
+        var second = Encoding.UTF8.GetBytes("exit\r");
+        await terminal.StandardInput.WriteAsync(second, 0, second.Length, Timeout());
+        await terminal.StandardInput.FlushAsync(Timeout());
+        var rest = await ReadAllAsync(terminal.StandardOutput, Timeout());
+        Assert.Contains("bye", rest);
+    }
+
+    [Fact]
     public async Task ShellChannel_HandlesCrLfSplitAcrossChunks()
     {
         await using var server = await SshTestServer.StartAsync(shellMode: "echo");
@@ -243,16 +267,21 @@ public class SshIntegrationTests
         var terminal = await client.CreateTerminalAsync(Timeout());
         await ReadUntilAsync(terminal.StandardOutput, "$ ", Timeout());
 
-        // The CR ends one write and the LF starts the next; wait for the echo
-        // so the server has read the CR before the LF arrives.
-        var first = Encoding.UTF8.GetBytes("exit\r");
+        // The CR ends one write and the LF starts the next; wait for the command
+        // to execute before sending the LF so it arrives as a split CRLF pair.
+        var first = Encoding.UTF8.GetBytes("first\r");
         await terminal.StandardInput.WriteAsync(first, 0, first.Length, Timeout());
         await terminal.StandardInput.FlushAsync(Timeout());
-        await ReadUntilAsync(terminal.StandardOutput, "exit\r", Timeout());
+        var firstOutput = await ReadUntilAsync(terminal.StandardOutput, "\r\n$ ", Timeout());
+        Assert.Contains("first", firstOutput);
         var second = Encoding.UTF8.GetBytes("\n");
         await terminal.StandardInput.WriteAsync(second, 0, second.Length, Timeout());
         await terminal.StandardInput.FlushAsync(Timeout());
+        var third = Encoding.UTF8.GetBytes("exit\r");
+        await terminal.StandardInput.WriteAsync(third, 0, third.Length, Timeout());
+        await terminal.StandardInput.FlushAsync(Timeout());
         var output = await ReadAllAsync(terminal.StandardOutput, Timeout());
+        Assert.DoesNotContain("$ ", output);
         Assert.Contains("bye", output);
     }
 

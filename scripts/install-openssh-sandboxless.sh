@@ -5,6 +5,7 @@ OPENSSH_VERSION="10.5p1"
 OPENSSH_SHA256="d44d28a839ea9daf969cc69150fde59910b2b39361dad81a3bd6cbd19218db11"
 OPENSSH_URL="https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-${OPENSSH_VERSION}.tar.gz"
 OPENSSH_BINARIES=(sshd ssh ssh-keygen ssh-agent ssh-add)
+OPENSSH_HELPERS=(sshd-auth sshd-session)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
@@ -27,9 +28,14 @@ cleanup() {
 trap cleanup EXIT
 
 all_binaries_present() {
-    local binary
+    local binary helper
     for binary in "${OPENSSH_BINARIES[@]}"; do
         if [ ! -x "$PREFIX/bin/$binary" ]; then
+            return 1
+        fi
+    done
+    for helper in "${OPENSSH_HELPERS[@]}"; do
+        if [ ! -x "$PREFIX/libexec/$helper" ]; then
             return 1
         fi
     done
@@ -137,7 +143,7 @@ echo "Configuring OpenSSH with sandbox disabled"
 
 if ! all_binaries_present; then
     rm -rf "$PREFIX"
-    echo "OpenSSH install is incomplete in $PREFIX/bin; expected: ${OPENSSH_BINARIES[*]}" >&2
+    echo "OpenSSH install is incomplete in $PREFIX; expected bin/: ${OPENSSH_BINARIES[*]} and libexec/: ${OPENSSH_HELPERS[*]}" >&2
     exit 1
 fi
 

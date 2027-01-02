@@ -7,6 +7,7 @@ namespace Surfus.Shell.Tests;
 public class OpenSshTestServerTests
 {
     private const string LocalBin = "/repo/.tools/openssh/bin";
+    private const string LocalLibexec = "/repo/.tools/openssh/libexec";
 
     private static bool Under(string path, string dir) => path.StartsWith(dir + "/", StringComparison.Ordinal);
 
@@ -18,7 +19,7 @@ public class OpenSshTestServerTests
             pathEnv: "/usr/local/bin:/usr/sbin",
             repoRoot: "/repo",
             OpenSshPlatform.MacOS,
-            isExecutable: path => Under(path, LocalBin) || path == "/usr/sbin/sshd" || path == "/usr/local/bin/sshd",
+            isExecutable: path => Under(path, LocalBin) || Under(path, LocalLibexec) || path == "/usr/sbin/sshd" || path == "/usr/local/bin/sshd",
             directoryExists: dir => dir == LocalBin);
 
         Assert.Equal(Path.Combine(LocalBin, "sshd"), tools.Sshd);
@@ -38,6 +39,24 @@ public class OpenSshTestServerTests
             isExecutable: path => Under(path, LocalBin) && !path.EndsWith("/ssh-keygen", StringComparison.Ordinal),
             directoryExists: dir => dir == LocalBin));
 
+        Assert.Contains("mise run install-openssh", ex.Message);
+    }
+
+    [Theory]
+    [InlineData("sshd-auth")]
+    [InlineData("sshd-session")]
+    public void ResolveTools_RejectsLocalInstallMissingHelper(string missingHelper)
+    {
+        var missingPath = Path.Combine(LocalLibexec, missingHelper);
+        var ex = Assert.Throws<InvalidOperationException>(() => OpenSshTestServer.ResolveTools(
+            overridePath: null,
+            pathEnv: "/usr/bin",
+            repoRoot: "/repo",
+            OpenSshPlatform.MacOS,
+            isExecutable: path => (Under(path, LocalBin) || Under(path, LocalLibexec)) && path != missingPath,
+            directoryExists: dir => dir == LocalBin));
+
+        Assert.Contains($"libexec/{missingHelper}", ex.Message);
         Assert.Contains("mise run install-openssh", ex.Message);
     }
 
@@ -140,6 +159,52 @@ public class OpenSshTestServerTests
         Assert.Equal("/usr/bin/ssh-keygen", tools.SshKeygen);
         Assert.Equal("/usr/bin/ssh-agent", tools.SshAgent);
         Assert.Equal("/usr/bin/ssh-add", tools.SshAdd);
+    }
+
+    [Theory]
+    [InlineData("sshd-auth")]
+    [InlineData("sshd-session")]
+    public async Task Installer_RerunRejectsPartialInstallMissingHelper(string missingHelper)
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"surfus-installer-{Guid.NewGuid():N}");
+        try
+        {
+            var script = CreateIsolatedInstaller(tempRoot, missingHelper);
+            var (exitCode, stdout, stderr) = await RunInstallerAsync(tempRoot, script);
+
+            Assert.NotEqual(0, exitCode);
+            Assert.DoesNotContain("already installed", stdout);
+            Assert.Contains("Missing macOS build toolchain", stderr);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task Installer_RerunSkipsCompleteInstall()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"surfus-installer-{Guid.NewGuid():N}");
+        try
+        {
+            var script = CreateIsolatedInstaller(tempRoot, missingHelper: null);
+            var (exitCode, stdout, stderr) = await RunInstallerAsync(tempRoot, script);
+
+            Assert.Equal(0, exitCode);
+            Assert.Contains("already installed", stdout);
+            Assert.Equal("", stderr);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
     }
 
     [Fact]
@@ -252,10 +317,66 @@ public class OpenSshTestServerTests
         }
     }
 
+    private static string CreateIsolatedInstaller(string tempRoot, string? missingHelper)
+    {
+        var scriptsDir = Path.Combine(tempRoot, "repo", "scripts");
+        Directory.CreateDirectory(scriptsDir);
+        var script = Path.Combine(scriptsDir, "install-openssh-sandboxless.sh");
+        File.Copy(FindInstallerScript(), script);
+
+        var prefix = Path.Combine(tempRoot, "repo", ".tools", "openssh");
+        Directory.CreateDirectory(Path.Combine(prefix, "bin"));
+        Directory.CreateDirectory(Path.Combine(prefix, "libexec"));
+        foreach (var tool in new[] { "sshd", "ssh", "ssh-keygen", "ssh-agent", "ssh-add" })
+            WriteScript(Path.Combine(prefix, "bin"), tool, "exit 0\n");
+        foreach (var helper in new[] { "sshd-auth", "sshd-session" })
+        {
+            if (helper != missingHelper)
+                WriteScript(Path.Combine(prefix, "libexec"), helper, "exit 0\n");
+        }
+        File.WriteAllText(Path.Combine(prefix, ".surfus-build"), "10.5p1 sandbox=no\n");
+        return script;
+    }
+
+    private static string FindInstallerScript()
+    {
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
+        {
+            var candidate = Path.Combine(dir.FullName, "scripts", "install-openssh-sandboxless.sh");
+            if (File.Exists(candidate))
+                return candidate;
+        }
+        throw new FileNotFoundException("Could not locate scripts/install-openssh-sandboxless.sh");
+    }
+
+    private static async Task<(int ExitCode, string Stdout, string Stderr)> RunInstallerAsync(string tempRoot, string script)
+    {
+        var stubBin = Path.Combine(tempRoot, "stub-bin");
+        WriteScript(stubBin, "uname", "echo Darwin\n");
+        WriteScript(stubBin, "dirname", "printf '%s\\n' \"${1%/*}\"\n");
+        WriteScript(stubBin, "rm", "exit 0\n");
+        WriteScript(stubBin, "cat", "exec /bin/cat \"$@\"\n");
+
+        var psi = new ProcessStartInfo("/bin/bash")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        psi.ArgumentList.Add(script);
+        psi.Environment["PATH"] = stubBin;
+        using var process = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start installer test process.");
+        var stdoutTask = process.StandardOutput.ReadToEndAsync();
+        var stderrTask = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        return (process.ExitCode, await stdoutTask, await stderrTask);
+    }
+
     private static string WriteScript(string dir, string name, string body)
     {
         if (OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException();
+        Directory.CreateDirectory(dir);
         var path = Path.Combine(dir, name);
         File.WriteAllText(path, "#!/bin/sh\n" + body);
         File.SetUnixFileMode(path,
