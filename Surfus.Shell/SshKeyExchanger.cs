@@ -153,7 +153,7 @@ namespace Surfus.Shell
 
                 var kexResult = new KexInitExchangeResult(
                     clientKexInit,
-                    serverMsg.RawMessage.Slice(0, 1 + serverView.BytesConsumed),
+                    serverMsg.CopyRawMessage().Slice(0, 1 + serverView.BytesConsumed),
                     keyExchangeAlgorithm: keyExchangeAlgorithm,
                     serverHostKeyAlgorithm: serverHostKeyAlgorithm,
                     encryptionClientToServer: encryptionClientToServer,

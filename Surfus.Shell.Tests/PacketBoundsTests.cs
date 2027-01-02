@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using Surfus.Shell.Exceptions;
 using Surfus.Shell.Messages;
@@ -37,6 +38,73 @@ public class PacketBoundsTests
         Assert.Equal(MessageType.SSH_MSG_CHANNEL_DATA, messageEvent.Type);
         Assert.Equal(payload, messageEvent.Payload.ToArray());
         Assert.Equal(new byte[] { (byte)MessageType.SSH_MSG_CHANNEL_DATA }.Concat(payload), messageEvent.RawMessage.ToArray());
+    }
+
+    [Fact]
+    public void CopyRawMessage_RemainsStableAfterDisposalAndBufferReuse()
+    {
+        byte[] payload = [0x31, 0x32, 0x33, 0x34];
+        var packetLengthField = 1 + 1 + payload.Length + 4;
+        var rented = ArrayPool<byte>.Shared.Rent(64);
+        try
+        {
+            BinaryPrimitives.WriteUInt32BigEndian(rented.AsSpan(4), (uint)packetLengthField);
+            rented[8] = 4;
+            rented[9] = (byte)MessageType.SSH_MSG_CHANNEL_DATA;
+            payload.CopyTo(rented.AsSpan(10));
+            var packet = new SshPacket(rented, packetStart: 4, packetLength: 4 + packetLengthField, pooled: true);
+            var expected = new byte[] { (byte)MessageType.SSH_MSG_CHANNEL_DATA }
+                .Concat(payload)
+                .ToArray();
+
+            ReadOnlyMemory<byte> owned;
+            using (var messageEvent = new MessageEvent(packet))
+            {
+                owned = messageEvent.CopyRawMessage();
+                Assert.Equal(expected, owned.ToArray());
+            }
+
+            rented.AsSpan().Fill(0xEE);
+            Assert.Equal(expected, owned.ToArray());
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    [Fact]
+    public void RawMessageAndCopyRawMessage_AfterDisposal_ThrowObjectDisposedException()
+    {
+        var packet = CreatePacket(MessageType.SSH_MSG_IGNORE, [0x01], paddingLength: 4, pooled: false);
+        var messageEvent = new MessageEvent(packet);
+        messageEvent.Dispose();
+
+        Assert.Throws<ObjectDisposedException>(() =>
+        {
+            _ = messageEvent.RawMessage;
+        });
+        Assert.Throws<ObjectDisposedException>(() => messageEvent.CopyRawMessage());
+    }
+
+    [Fact]
+    public void RawMessageView_AliasesPacketBufferWhileOwnedCopyDoesNot()
+    {
+        byte[] payload = [0x51, 0x52, 0x53];
+        var packet = CreatePacket(MessageType.SSH_MSG_IGNORE, payload, paddingLength: 4, pooled: false);
+        using var messageEvent = new MessageEvent(packet);
+        var expected = new byte[] { (byte)MessageType.SSH_MSG_IGNORE }
+            .Concat(payload)
+            .ToArray();
+        var owned = messageEvent.CopyRawMessage();
+
+        Assert.Equal(expected, messageEvent.RawMessage.ToArray());
+        Assert.Equal(expected, owned.ToArray());
+
+        packet.Buffer.AsSpan(10).Fill(0xAA);
+
+        Assert.NotEqual(expected, messageEvent.RawMessage.ToArray());
+        Assert.Equal(expected, owned.ToArray());
     }
 
     [Fact]

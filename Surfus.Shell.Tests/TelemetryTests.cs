@@ -648,41 +648,60 @@ public class TelemetryTests
     }
 
     [Fact]
-    public void InstrumentPublicationListenerFailure_IsBoundedAndDoesNotRetry()
+    public void CounterPublicationFailure_AttemptsEachInstrumentOnce_AndHealthyListenerReceivesDurations()
     {
         try
         {
             SshTelemetry.ResetForTests();
             var armed = false;
-            var published = 0;
-            using var listener = new MeterListener
+            var operationPublications = 0;
+            var durationPublications = 0;
+            using var throwingListener = new MeterListener
             {
                 InstrumentPublished = (instrument, _) =>
                 {
-                    if (
-                        armed
-                        && instrument.Meter.Name == MeterName
-                        && (instrument.Name == OperationsInstrument || instrument.Name == DurationInstrument)
-                    )
+                    if (!armed || instrument.Meter.Name != MeterName)
                     {
-                        Interlocked.Increment(ref published);
-                        throw new InvalidOperationException("synthetic instrument publication failure");
+                        return;
+                    }
+                    if (instrument.Name == OperationsInstrument)
+                    {
+                        Interlocked.Increment(ref operationPublications);
+                        throw new InvalidOperationException("synthetic counter publication failure");
+                    }
+                    if (instrument.Name == DurationInstrument)
+                    {
+                        Interlocked.Increment(ref durationPublications);
                     }
                 },
             };
-            listener.Start();
+            throwingListener.Start();
+            using var healthyListener = new TelemetryCollector(enableActivities: false);
             armed = true;
 
             using (var first = SshTelemetry.Start(SshOperation.Connect))
             {
-                Assert.False(first.IsEnabled);
+                Assert.True(first.IsEnabled);
                 first.Succeed();
             }
             using (var second = SshTelemetry.Start(SshOperation.Connect))
             {
-                Assert.False(second.IsEnabled);
+                Assert.True(second.IsEnabled);
+                second.Succeed();
             }
-            Assert.Equal(1, published);
+
+            Assert.Equal(1, operationPublications);
+            Assert.Equal(1, durationPublications);
+            var durations = healthyListener.MeasurementsFor(DurationInstrument);
+            Assert.Equal(2, durations.Count);
+            Assert.All(
+                durations,
+                duration =>
+                {
+                    Assert.Equal("connect", duration.Tags["ssh.operation"]);
+                    Assert.Equal("success", duration.Tags["ssh.outcome"]);
+                }
+            );
         }
         finally
         {

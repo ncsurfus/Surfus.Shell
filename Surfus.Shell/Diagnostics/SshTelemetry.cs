@@ -247,18 +247,15 @@ internal static class SshTelemetry
                     );
                 }
                 catch { }
-                if (_operations != null)
+                try
                 {
-                    try
-                    {
-                        _operationDuration = _meter.CreateHistogram<double>(
-                            DurationInstrumentName,
-                            unit: "s",
-                            description: "Duration of completed SSH client operations."
-                        );
-                    }
-                    catch { }
+                    _operationDuration = _meter.CreateHistogram<double>(
+                        DurationInstrumentName,
+                        unit: "s",
+                        description: "Duration of completed SSH client operations."
+                    );
                 }
+                catch { }
             }
             catch { }
         }
