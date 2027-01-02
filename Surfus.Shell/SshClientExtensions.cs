@@ -348,13 +348,12 @@ namespace Surfus.Shell
             listener.Start();
             using var stopCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var connectionToken = stopCts.Token;
-            var connections = new List<Task>();
+            var connections = new ConnectionTracker();
             try
             {
                 while (!connectionToken.IsCancellationRequested)
                 {
                     var tcpClient = await listener.AcceptTcpClientAsync(connectionToken).ConfigureAwait(false);
-                    PruneCompletedConnections(connections);
                     connections.Add(ForwardConnectionAsync(client, tcpClient, remoteHost, remotePort, connectionToken));
                 }
             }
@@ -363,55 +362,9 @@ namespace Surfus.Shell
             {
                 listener.Stop();
                 stopCts.Cancel();
-                await SettleConnectionsBoundedAsync(connections).ConfigureAwait(false);
-            }
-        }
-
-        private static async Task SettleConnectionsBoundedAsync(List<Task> connections)
-        {
-            if (connections.Count == 0)
-            {
-                return;
-            }
-
-            var settlement = Task.WhenAll(connections);
-            try
-            {
-                await settlement.WaitAsync(BackgroundSettlementTimeout).ConfigureAwait(false);
-            }
-            catch (TimeoutException)
-            {
-                _ = ObserveBackgroundSettlementAsync(settlement);
-            }
-        }
-
-        private static async Task ObserveBackgroundSettlementAsync(Task settlement)
-        {
-            try
-            {
-                await settlement.ConfigureAwait(false);
-            }
-            catch
-            {
-                // Per-connection failures are contained; observation prevents unobserved task faults.
-            }
-        }
-
-        private static void PruneCompletedConnections(List<Task> connections)
-        {
-            for (var i = connections.Count - 1; i >= 0; i--)
-            {
-                var task = connections[i];
-                if (!task.IsCompleted)
-                {
-                    continue;
-                }
-                // Faulted tasks must be observed before removal or they surface as unobserved task exceptions.
-                if (task.IsFaulted)
-                {
-                    _ = task.Exception;
-                }
-                connections.RemoveAt(i);
+                await TaskHelpers
+                    .WaitBoundedAsync(Task.WhenAll(connections.Snapshot()), BackgroundSettlementTimeout)
+                    .ConfigureAwait(false);
             }
         }
 

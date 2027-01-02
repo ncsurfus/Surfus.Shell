@@ -86,18 +86,18 @@ namespace Surfus.Shell
                     catch (TimeoutException) when (!stopToken.IsCancellationRequested)
                     {
                         _onTimeout(new SshTimeoutException(MessageType.SSH_MSG_GLOBAL_REQUEST));
-                        await ObserveAsync(sendTask).ConfigureAwait(false);
+                        await TaskHelpers.ObserveAsync(sendTask).ConfigureAwait(false);
                         return;
                     }
                     catch (OperationCanceledException) when (stopToken.IsCancellationRequested)
                     {
                         // Let an in-flight transport write finish (or fail on teardown); no new probes start.
-                        await ObserveAsync(sendTask).ConfigureAwait(false);
+                        await TaskHelpers.ObserveAsync(sendTask).ConfigureAwait(false);
                         return;
                     }
                     catch (Exception ex)
                     {
-                        await ObserveAsync(sendTask).ConfigureAwait(false);
+                        await TaskHelpers.ObserveAsync(sendTask).ConfigureAwait(false);
                         if (!stopToken.IsCancellationRequested)
                             _onTimeout(ex);
                         return;
@@ -120,15 +120,6 @@ namespace Surfus.Shell
                 _pendingReplies++;
                 return true;
             }
-        }
-
-        private static async Task ObserveAsync(Task task)
-        {
-            try
-            {
-                await task.ConfigureAwait(false);
-            }
-            catch { }
         }
 
         private static TimeSpan MultiplyClamped(TimeSpan interval, int countMax)

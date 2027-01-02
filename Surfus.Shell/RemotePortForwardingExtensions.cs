@@ -2,6 +2,7 @@ using System;
 using System.Threading;
 using System.Threading.Tasks;
 using Surfus.Shell.Exceptions;
+using Surfus.Shell.Messages;
 
 namespace Surfus.Shell
 {
@@ -42,39 +43,25 @@ namespace Surfus.Shell
             {
                 throw new ArgumentException("Local host must not be empty.", nameof(localHost));
             }
+            if (string.IsNullOrWhiteSpace(remoteAddress))
+            {
+                throw new ArgumentException("Remote address must not be empty.", nameof(remoteAddress));
+            }
             return ForwardRemotePortCoreAsync(client, remotePort, localHost, (int)localPort, cancellationToken, remoteAddress);
         }
 
-        /// <summary>
-        /// Requests that the SSH server listen on a TCP port and forward each accepted connection to
-        /// the specified local host and port. Returns a handle that cancels the remote listener when
-        /// disposed or when <paramref name="cancellationToken"/> is triggered.
-        /// </summary>
-        public static Task<RemotePortForwarder> ForwardRemotePortAsync(
-            this SshClient client,
-            int remotePort,
-            string localHost,
-            int localPort,
-            CancellationToken cancellationToken,
-            string remoteAddress = "127.0.0.1"
-        )
+        internal static GlobalRequest CreateForwardRequest(string address, uint port) => CreateRequest("tcpip-forward", address, port);
+
+        internal static GlobalRequest CreateCancelRequest(string address, uint port) =>
+            CreateRequest("cancel-tcpip-forward", address, port);
+
+        private static GlobalRequest CreateRequest(string requestType, string address, uint port)
         {
-            ArgumentNullException.ThrowIfNull(client);
-            ArgumentNullException.ThrowIfNull(localHost);
-            ArgumentNullException.ThrowIfNull(remoteAddress);
-            if (remotePort is < 0 or > 65535)
-            {
-                throw new ArgumentOutOfRangeException(nameof(remotePort), "Remote port must be between 0 and 65535.");
-            }
-            if (localPort is < 1 or > 65535)
-            {
-                throw new ArgumentOutOfRangeException(nameof(localPort), "Local port must be between 1 and 65535.");
-            }
-            if (string.IsNullOrWhiteSpace(localHost))
-            {
-                throw new ArgumentException("Local host must not be empty.", nameof(localHost));
-            }
-            return ForwardRemotePortCoreAsync(client, remotePort, localHost, localPort, cancellationToken, remoteAddress);
+            var payload = new byte[address.GetStringSize() + 4];
+            var writer = new SpanWriter(payload);
+            writer.WriteString(address);
+            writer.WriteUInt32(port);
+            return new GlobalRequest(requestType, true, payload);
         }
 
         private static async Task<RemotePortForwarder> ForwardRemotePortCoreAsync(
@@ -97,33 +84,28 @@ namespace Surfus.Shell
             var started = false;
             try
             {
-                var request = RemotePortForwarding.CreateForwardRequest(remoteAddress, (uint)remotePort);
-                var replyTask = client.SendGlobalRequestAsync(request, cancellationToken, forwarder.OnForwardReply);
-                GlobalRequestReply reply;
-                try
+                var request = CreateForwardRequest(remoteAddress, (uint)remotePort);
+                var reply = await client
+                    .SendGlobalRequestAsync(request, cancellationToken, forwarder.OnForwardReply, forwarder.OnAbandonedForwardReply)
+                    .ConfigureAwait(false);
+                var startup = forwarder.CompleteStartup(out var error);
+                if (startup == RemotePortForwarder.StartupResult.InvalidReply)
                 {
-                    reply = await replyTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    if (reply.Success)
+                    {
+                        await forwarder.CleanupInvalidSuccessReplyAsync(error!).ConfigureAwait(false);
+                    }
+                    throw new SshException(error!);
                 }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    _ = forwarder.CancelLateForwardRequestAsync(replyTask);
-                    throw;
-                }
-
-                if (!reply.Success)
-                {
-                    throw new SshException("Server refused the remote port forwarding request.");
-                }
-                if (!RemotePortForwarder.TryParseForwardReply(reply, (uint)remotePort, out var boundPort, out var error))
+                if (startup == RemotePortForwarder.StartupResult.Stopped)
                 {
                     throw new SshException(error!);
                 }
-
-                forwarder.CompleteStartup(boundPort);
                 started = true;
                 if (cancellationToken.IsCancellationRequested)
                 {
                     await forwarder.DisposeAsync().ConfigureAwait(false);
+                    started = false;
                     cancellationToken.ThrowIfCancellationRequested();
                 }
                 return forwarder;

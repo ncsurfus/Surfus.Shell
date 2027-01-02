@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -26,8 +25,7 @@ public sealed class Socks5Forwarder : IAsyncDisposable
     private readonly TcpListener _listener;
     private readonly CancellationTokenSource _stopCts;
     private readonly Task _acceptLoop;
-    private readonly object _connectionsLock = new();
-    private readonly List<Task> _connections = new();
+    private readonly ConnectionTracker _connections = new();
     private int _activeConnections;
 
     /// <summary>
@@ -134,7 +132,7 @@ public sealed class Socks5Forwarder : IAsyncDisposable
                 }
 
                 var lease = new AdmissionLease(this, _sessionTracker);
-                TrackConnection(HandleConnectionAsync(tcpClient, stopToken, lease));
+                _connections.Add(HandleConnectionAsync(tcpClient, stopToken, lease));
             }
         }
         catch (Exception ex)
@@ -159,41 +157,9 @@ public sealed class Socks5Forwarder : IAsyncDisposable
         }
     }
 
-    private void TrackConnection(Task task)
-    {
-        lock (_connectionsLock)
-        {
-            _connections.Add(task);
-        }
-
-        _ = task.ContinueWith(
-            static (completed, state) =>
-            {
-                var (forwarder, tracked) = ((Socks5Forwarder, Task))state!;
-                lock (forwarder._connectionsLock)
-                {
-                    forwarder._connections.Remove(tracked);
-                }
-                if (completed.IsFaulted)
-                {
-                    _ = completed.Exception;
-                }
-            },
-            (this, task),
-            CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default
-        );
-    }
-
     private async Task WaitForConnectionsAsync()
     {
-        Task[] active;
-        lock (_connectionsLock)
-        {
-            active = _connections.ToArray();
-        }
-
+        var active = _connections.Snapshot();
         try
         {
             await Task.WhenAll(active).ConfigureAwait(false);

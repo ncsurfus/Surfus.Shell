@@ -18,8 +18,8 @@ namespace Surfus.Shell
     public class SshChannel : IMessageHandler, IAsyncDisposable
     {
         private const int MaxPacketData = 32768;
-        internal const uint AcceptedInitialWindowSize = 35000;
-        internal const uint AcceptedMaximumPacketSize = 32000;
+        private const int MaxPendingPreConfirmationMessages = 64;
+        private const int MaxPendingPreConfirmationBytes = 64 * 1024;
 
         // Peer's max CHANNEL_DATA payload, capped at MaxPacketData.
         private int _maxPacketData = MaxPacketData;
@@ -52,8 +52,14 @@ namespace Surfus.Shell
         private readonly SemaphoreSlim _stdinWriteLock = new(1, 1);
         private bool _eofSent;
 
-        // True for a server-opened channel before our OPEN_CONFIRMATION has been sent.
+        // Marks a server-opened channel whose open confirmation is sent by the client.
         private volatile bool _incomingAccepted;
+        private Task? _openConfirmationTask;
+        private List<MessageEvent>? _pendingPreConfirmation;
+        private long _pendingPreConfirmationBytes;
+
+        // Forwarded-tcpip channels only carry TCP data; reject unexpected extended data.
+        internal bool RejectExtendedData { get; set; }
 
         // Completed by the read loop on CHANNEL_OPEN_CONFIRMATION (or failure/close) before OpenAsync resumes.
         private readonly TaskCompletionSource _openTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -283,9 +289,20 @@ namespace Surfus.Shell
             {
                 Interlocked.CompareExchange(ref _closeError, error, null);
             }
+            List<MessageEvent>? pendingPreConfirmation;
             lock (_openLock)
             {
                 Interlocked.Exchange(ref _closed, 1);
+                pendingPreConfirmation = _pendingPreConfirmation;
+                _pendingPreConfirmation = null;
+                _pendingPreConfirmationBytes = 0;
+            }
+            if (pendingPreConfirmation != null)
+            {
+                foreach (var pending in pendingPreConfirmation)
+                {
+                    pending.Dispose();
+                }
             }
             _closedTcs.TrySetResult();
             try
@@ -303,7 +320,14 @@ namespace Surfus.Shell
 
             _sendWindowSignal.Writer.TryComplete();
             FailPendingRequests(closeError);
-            _openTcs.TrySetException(closeError);
+            if (_incomingAccepted)
+            {
+                _openTcs.TrySetResult();
+            }
+            else
+            {
+                _openTcs.TrySetException(closeError);
+            }
             if (unregister)
             {
                 Interlocked.Exchange(ref _pendingOpenCanceled, 0);
@@ -439,7 +463,7 @@ namespace Surfus.Shell
             ServerId = serverChannelId;
             Interlocked.Exchange(ref _sendWindow, initialWindowSize);
             _maxPacketData = (int)Math.Clamp(maximumPacketSize, 1u, (uint)MaxPacketData);
-            WindowRefill = (int)Math.Clamp((long)AcceptedInitialWindowSize / 2, 1L, int.MaxValue);
+            WindowRefill = (int)(ChannelOpen.DefaultInitialWindowSize / 2);
             _incomingAccepted = true;
         }
 
@@ -448,20 +472,29 @@ namespace Surfus.Shell
             await _sendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                if (Volatile.Read(ref _closed) != 0)
+                Task sendTask;
+                lock (_openLock)
                 {
-                    return false;
+                    if (Volatile.Read(ref _closed) != 0)
+                    {
+                        return false;
+                    }
+                    sendTask = Inbox.SendAsync(
+                        new ChannelOpenConfirmation(
+                            ServerId,
+                            ClientId,
+                            ChannelOpen.DefaultInitialWindowSize,
+                            ChannelOpen.DefaultMaximumPacketSize
+                        ),
+                        cancellationToken,
+                        CancellationToken.None
+                    );
+                    _openConfirmationTask = sendTask;
                 }
 
                 try
                 {
-                    await Inbox
-                        .SendAsync(
-                            new ChannelOpenConfirmation(ServerId, ClientId, AcceptedInitialWindowSize, AcceptedMaximumPacketSize),
-                            cancellationToken,
-                            CancellationToken.None
-                        )
-                        .ConfigureAwait(false);
+                    await sendTask.ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -471,9 +504,8 @@ namespace Surfus.Shell
                 lock (_openLock)
                 {
                     _opened = true;
-                    _openTcs.TrySetResult();
+                    DrainPendingPreConfirmationLocked();
                 }
-
                 if (Volatile.Read(ref _closed) != 0)
                 {
                     // Closed while the confirmation was being sent: still close the server's channel.
@@ -643,7 +675,12 @@ namespace Surfus.Shell
             if (recipientChannel != ClientId)
                 return ValueTask.FromResult(false);
 
-            if (!_opened && !_incomingAccepted)
+            if (_incomingAccepted)
+            {
+                return ProcessIncomingMessage(messageEvent);
+            }
+
+            if (!_opened)
             {
                 switch (messageEvent.Type)
                 {
@@ -705,13 +742,105 @@ namespace Surfus.Shell
                 }
             }
 
+            return ValueTask.FromResult(ProcessOpenedMessage(messageEvent));
+        }
+
+        private ValueTask<bool> ProcessIncomingMessage(MessageEvent messageEvent)
+        {
+            var failed = false;
+            lock (_openLock)
+            {
+                if (Volatile.Read(ref _closed) != 0)
+                {
+                    messageEvent.Dispose();
+                    return ValueTask.FromResult(true);
+                }
+                if (!_opened)
+                {
+                    if (_openConfirmationTask is { IsCompletedSuccessfully: true })
+                    {
+                        _opened = true;
+                    }
+                    else if (_openConfirmationTask is { IsCompleted: false })
+                    {
+                        _pendingPreConfirmation ??= new List<MessageEvent>();
+                        var payloadLength = messageEvent.Payload.Length;
+                        if (
+                            _pendingPreConfirmation.Count >= MaxPendingPreConfirmationMessages
+                            || _pendingPreConfirmationBytes + payloadLength > MaxPendingPreConfirmationBytes
+                        )
+                        {
+                            failed = true;
+                        }
+                        else
+                        {
+                            _pendingPreConfirmation.Add(messageEvent);
+                            _pendingPreConfirmationBytes += payloadLength;
+                            return ValueTask.FromResult(true);
+                        }
+                    }
+                    else
+                    {
+                        failed = true;
+                    }
+                }
+
+                if (!failed)
+                {
+                    DrainPendingPreConfirmationLocked();
+                    if (Volatile.Read(ref _closed) != 0)
+                    {
+                        messageEvent.Dispose();
+                        return ValueTask.FromResult(true);
+                    }
+                    return ValueTask.FromResult(ProcessOpenedMessage(messageEvent));
+                }
+            }
+
+            messageEvent.Dispose();
+            FailChannel(new SshException("Channel message received before open confirmation."));
+            return ValueTask.FromResult(true);
+        }
+
+        private void DrainPendingPreConfirmationLocked()
+        {
+            while (_pendingPreConfirmation is { Count: > 0 } pending)
+            {
+                var message = pending[0];
+                pending.RemoveAt(0);
+                _pendingPreConfirmationBytes -= message.Payload.Length;
+                if (pending.Count == 0)
+                {
+                    _pendingPreConfirmation = null;
+                    _pendingPreConfirmationBytes = 0;
+                }
+                if (Volatile.Read(ref _closed) != 0)
+                {
+                    message.Dispose();
+                    continue;
+                }
+                if (!ProcessOpenedMessage(message))
+                {
+                    message.Dispose();
+                }
+            }
+        }
+
+        private bool ProcessOpenedMessage(MessageEvent messageEvent)
+        {
             switch (messageEvent.Type)
             {
                 case MessageType.SSH_MSG_CHANNEL_DATA:
-                    return ValueTask.FromResult(PushData(Stdout, messageEvent));
+                    return PushData(Stdout, messageEvent);
 
                 case MessageType.SSH_MSG_CHANNEL_EXTENDED_DATA:
-                    return ValueTask.FromResult(PushData(CombineStderr ? Stdout : Stderr, messageEvent));
+                    if (RejectExtendedData)
+                    {
+                        messageEvent.Dispose();
+                        FailChannel(new SshException("Channel received unsupported extended data."));
+                        return true;
+                    }
+                    return PushData(CombineStderr ? Stdout : Stderr, messageEvent);
 
                 case MessageType.SSH_MSG_CHANNEL_WINDOW_ADJUST:
                 {
@@ -724,16 +853,16 @@ namespace Surfus.Shell
                     {
                         FailChannel(ex as SshException ?? new SshException("Malformed channel window adjust.", ex));
                     }
-                    return ValueTask.FromResult(false);
+                    return false;
                 }
 
                 case MessageType.SSH_MSG_CHANNEL_SUCCESS:
                     DequeueRequest(true);
-                    return ValueTask.FromResult(false);
+                    return false;
 
                 case MessageType.SSH_MSG_CHANNEL_FAILURE:
                     DequeueRequest(false);
-                    return ValueTask.FromResult(false);
+                    return false;
 
                 case MessageType.SSH_MSG_CHANNEL_REQUEST:
                 {
@@ -759,7 +888,7 @@ namespace Surfus.Shell
                     catch (Exception ex) when (ex is SshException or ArgumentException or IndexOutOfRangeException)
                     {
                         FailChannel(ex as SshException ?? new SshException("Malformed channel request.", ex));
-                        return ValueTask.FromResult(false);
+                        return false;
                     }
 
                     if (wantReply)
@@ -767,21 +896,21 @@ namespace Surfus.Shell
                         IClientMessage reply = handled ? new ChannelSuccess(ServerId) : new ChannelFailure(ServerId);
                         EnqueueRequestReply(reply);
                     }
-                    return ValueTask.FromResult(false);
+                    return false;
                 }
 
                 case MessageType.SSH_MSG_CHANNEL_EOF:
                     Stdout.Complete();
                     Stderr.Complete();
-                    return ValueTask.FromResult(false);
+                    return false;
 
                 case MessageType.SSH_MSG_CHANNEL_CLOSE:
                     CloseState(error: null, releaseBuffered: false);
                     _ = SendCloseInBackgroundAsync();
-                    return ValueTask.FromResult(false);
+                    return false;
 
                 default:
-                    return ValueTask.FromResult(false);
+                    return false;
             }
         }
 

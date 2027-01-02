@@ -2,6 +2,9 @@ namespace Surfus.Shell.Messages.Channel
 {
     public record ChannelOpen : IClientMessage
     {
+        internal const uint DefaultInitialWindowSize = 35000;
+        internal const uint DefaultMaximumPacketSize = 32000;
+
         protected ChannelOpen(SshPacket packet, string channelType)
         {
             ChannelType = channelType;
@@ -10,7 +13,7 @@ namespace Surfus.Shell.Messages.Channel
             MaximumPacketSize = packet.Reader.ReadUInt32();
         }
 
-        public ChannelOpen(string channelType, uint senderChannel, uint initialWindowSize = 35000)
+        public ChannelOpen(string channelType, uint senderChannel, uint initialWindowSize = DefaultInitialWindowSize)
         {
             ChannelType = channelType;
             SenderChannel = senderChannel;
@@ -20,7 +23,7 @@ namespace Surfus.Shell.Messages.Channel
         public string ChannelType { get; }
         public uint SenderChannel { get; init; }
         public uint InitialWindowSize { get; }
-        public uint MaximumPacketSize { get; } = 32000;
+        public uint MaximumPacketSize { get; } = DefaultMaximumPacketSize;
 
         public MessageType Type { get; } = MessageType.SSH_MSG_CHANNEL_OPEN;
         public byte MessageId => (byte)Type;

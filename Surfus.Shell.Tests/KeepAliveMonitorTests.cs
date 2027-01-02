@@ -488,6 +488,39 @@ public class KeepAliveMonitorTests
         }
     }
 
+    [Fact]
+    public async Task CustomGlobalRequest_SerializesWithManagedGlobalRequests()
+    {
+        var stream = new ScriptedTransportStream();
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
+        SetField(client, "_stream", stream);
+        SetField(client, "_sshClientState", SshClient.State.Authenticated);
+        _ = StartReadLoop(client);
+        try
+        {
+            await client.WriteMessageAsync(new CustomGlobalRequest(), Timeout());
+            await WaitUntilAsync(() => stream.SnapshotWrites().Count == 1, TimeSpan.FromSeconds(2));
+
+            var managed = client.SendGlobalRequestAsync(
+                new GlobalRequest("tcpip-forward", true, new byte[] { 0, 0, 0, 0 }),
+                Timeout()
+            );
+            await WaitUntilAsync(() => stream.SnapshotWrites().Count == 2, TimeSpan.FromSeconds(2));
+
+            stream.Feed(TestPacketBuilder.BuildWirePacket(MessageType.SSH_MSG_REQUEST_FAILURE, Array.Empty<byte>()));
+            stream.Feed(TestPacketBuilder.BuildWirePacket(MessageType.SSH_MSG_REQUEST_SUCCESS, new byte[] { 0, 0, 0x1A, 0x85 }));
+
+            var reply = await managed.WaitAsync(Timeout());
+            Assert.True(reply.Success);
+            Assert.Equal(new byte[] { 0, 0, 0x1A, 0x85 }, reply.Payload);
+            Assert.True(client.IsConnected);
+        }
+        finally
+        {
+            await client.DisposeAsync().AsTask().WaitAsync(Timeout(6));
+        }
+    }
+
     private static SshClient CreateClient(Stream stream, TimeSpan interval, int countMax)
     {
         var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny, KeepAlive = new KeepAliveOptions(interval, countMax) };
