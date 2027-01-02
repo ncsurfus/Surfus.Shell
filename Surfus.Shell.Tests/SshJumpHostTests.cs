@@ -28,7 +28,8 @@ public class SshJumpHostTests
         Action<ReadOnlyMemory<byte>>? observeKey = null,
         Action? onAuth = null,
         Func<SshClient, CancellationToken, Task>? authenticate = null,
-        string host = "127.0.0.1"
+        string host = "127.0.0.1",
+        SshAlgorithms? algorithms = null
     )
     {
         Func<ReadOnlyMemory<byte>, CancellationToken, Task<bool>> verifier = (keyBlob, _) =>
@@ -64,7 +65,7 @@ public class SshJumpHostTests
             }
         };
 
-        return new SshJumpHostEndpoint(host, port, verifier, auth);
+        return new SshJumpHostEndpoint(host, port, verifier, auth, algorithms);
     }
 
     [Fact]
@@ -930,6 +931,281 @@ public class SshJumpHostTests
     }
 
     [Fact]
+    public async Task ConnectAsync_CancellationDuringBastionAuthCallback_ClosesBastionBeforeCallbackResumes()
+    {
+        await using var bastion = await SshTestServer.StartAsync(hostKey: "rsa", user: BastionUser, pass: BastionPass);
+        await using var target = await SshTestServer.StartAsync(hostKey: "ecdsa256", user: TargetUser, pass: TargetPass);
+        await using var bastionProxy = new LoopbackTcpProxy("127.0.0.1", bastion.Port);
+        await using var targetProxy = new LoopbackTcpProxy("127.0.0.1", target.Port);
+        var callbackStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCallback = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callbackResumed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var closedAtResume = false;
+        var targetCalls = 0;
+        var bastionEndpoint = CreateEndpoint(
+            bastionProxy.Port,
+            bastion.HostKeyFingerprint,
+            BastionUser,
+            BastionPass,
+            authenticate: async (client, _) =>
+            {
+                callbackStarted.TrySetResult();
+                await releaseCallback.Task.ConfigureAwait(false);
+                closedAtResume = !client.IsConnected;
+                callbackResumed.TrySetResult();
+            }
+        );
+        var targetEndpoint = new SshJumpHostEndpoint(
+            "127.0.0.1",
+            targetProxy.Port,
+            (keyBlob, ct) =>
+            {
+                Interlocked.Increment(ref targetCalls);
+                return Task.FromResult(true);
+            },
+            (client, ct) =>
+            {
+                Interlocked.Increment(ref targetCalls);
+                return client.AuthenticateAsync(TargetUser, TargetPass, ct);
+            }
+        );
+
+        using var cts = new CancellationTokenSource();
+        var connectTask = SshJumpHost.ConnectAsync(bastionEndpoint, targetEndpoint, cts.Token);
+        await callbackStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.False(connectTask.IsCompleted);
+
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => connectTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        await bastionProxy.WaitForNoActiveAsync(TimeSpan.FromSeconds(5));
+        Assert.False(callbackResumed.Task.IsCompleted);
+
+        releaseCallback.TrySetResult();
+        await callbackResumed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(closedAtResume);
+        Assert.Equal(0, targetCalls);
+        Assert.Equal(0, targetProxy.AcceptedCount);
+    }
+
+    [Fact]
+    public async Task ConnectAsync_CancellationDuringTargetAuthCallback_ClosesChannelAndBastionBeforeCallbackResumes()
+    {
+        await using var bastion = await SshTestServer.StartAsync(hostKey: "rsa", user: BastionUser, pass: BastionPass);
+        await using var target = await SshTestServer.StartAsync(hostKey: "ecdsa256", user: TargetUser, pass: TargetPass);
+        await using var bastionProxy = new LoopbackTcpProxy("127.0.0.1", bastion.Port);
+        await using var targetProxy = new LoopbackTcpProxy("127.0.0.1", target.Port);
+        var callbackStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCallback = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callbackResumed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var closedAtResume = false;
+        var bastionEndpoint = CreateEndpoint(bastionProxy.Port, bastion.HostKeyFingerprint, BastionUser, BastionPass);
+        var targetEndpoint = new SshJumpHostEndpoint(
+            "127.0.0.1",
+            targetProxy.Port,
+            (keyBlob, ct) => Task.FromResult(SshJumpHostTestSupport.Fingerprint(keyBlob) == target.HostKeyFingerprint),
+            async (client, ct) =>
+            {
+                await client.AuthenticateAsync(TargetUser, TargetPass, ct).ConfigureAwait(false);
+                callbackStarted.TrySetResult();
+                await releaseCallback.Task.ConfigureAwait(false);
+                closedAtResume = !client.IsConnected;
+                callbackResumed.TrySetResult();
+            }
+        );
+
+        using var cts = new CancellationTokenSource();
+        var connectTask = SshJumpHost.ConnectAsync(bastionEndpoint, targetEndpoint, cts.Token);
+        await callbackStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.False(connectTask.IsCompleted);
+
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => connectTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        await bastionProxy.WaitForNoActiveAsync(TimeSpan.FromSeconds(5));
+        await targetProxy.WaitForNoActiveAsync(TimeSpan.FromSeconds(5));
+        Assert.False(callbackResumed.Task.IsCompleted);
+
+        releaseCallback.TrySetResult();
+        await callbackResumed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(closedAtResume);
+    }
+
+    [Fact]
+    public async Task ConnectAsync_LateFaultFromAbandonedBastionAuthCallback_IsObserved()
+    {
+        await using var bastion = await SshTestServer.StartAsync(hostKey: "rsa", user: BastionUser, pass: BastionPass);
+        await using var bastionProxy = new LoopbackTcpProxy("127.0.0.1", bastion.Port);
+        const string lateFaultMessage = "late jump-host bastion auth fault";
+        var callbackStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCallback = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var faultThrown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var unobservedLateFaults = 0;
+        EventHandler<UnobservedTaskExceptionEventArgs> observer = (_, args) =>
+        {
+            if (args.Exception.InnerExceptions.Any(e => e.Message == lateFaultMessage))
+            {
+                Interlocked.Increment(ref unobservedLateFaults);
+                args.SetObserved();
+            }
+        };
+        TaskScheduler.UnobservedTaskException += observer;
+        try
+        {
+            var bastionEndpoint = CreateEndpoint(
+                bastionProxy.Port,
+                bastion.HostKeyFingerprint,
+                BastionUser,
+                BastionPass,
+                authenticate: async (_, _) =>
+                {
+                    callbackStarted.TrySetResult();
+                    await releaseCallback.Task.ConfigureAwait(false);
+                    faultThrown.TrySetResult();
+                    throw new InvalidOperationException(lateFaultMessage);
+                }
+            );
+            var targetEndpoint = new SshJumpHostEndpoint(
+                "127.0.0.1",
+                22,
+                (keyBlob, ct) => Task.FromResult(true),
+                (client, ct) => Task.CompletedTask
+            );
+
+            await RunCancelledPausedBastionConnectAsync(bastionEndpoint, targetEndpoint, callbackStarted, bastionProxy);
+
+            releaseCallback.TrySetResult();
+            await faultThrown.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            for (var i = 0; i < 10; i++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                Thread.Sleep(10);
+            }
+            Assert.Equal(0, unobservedLateFaults);
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= observer;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task RunCancelledPausedBastionConnectAsync(
+        SshJumpHostEndpoint bastionEndpoint,
+        SshJumpHostEndpoint targetEndpoint,
+        TaskCompletionSource callbackStarted,
+        LoopbackTcpProxy bastionProxy
+    )
+    {
+        using var cts = new CancellationTokenSource();
+        var connectTask = SshJumpHost.ConnectAsync(bastionEndpoint, targetEndpoint, cts.Token);
+        await callbackStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => connectTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        await bastionProxy.WaitForNoActiveAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task ConnectAsync_LegacyOnlyBastion_FailsByDefaultAndSucceedsWithBastionAlgorithms()
+    {
+        await using var bastion = await SshTestServer.StartAsync(
+            hostKey: "rsa",
+            ciphers: "aes128-cbc",
+            macs: "hmac-sha2-256",
+            user: BastionUser,
+            pass: BastionPass
+        );
+        await using var target = await SshTestServer.StartAsync(hostKey: "ecdsa256", user: TargetUser, pass: TargetPass);
+        await using var bastionProxy = new LoopbackTcpProxy("127.0.0.1", bastion.Port);
+        await using var targetProxy = new LoopbackTcpProxy("127.0.0.1", target.Port);
+        var defaultBastion = CreateEndpoint(bastionProxy.Port, bastion.HostKeyFingerprint, BastionUser, BastionPass);
+        var defaultTarget = CreateEndpoint(targetProxy.Port, target.HostKeyFingerprint, TargetUser, TargetPass);
+        var legacyBastion = CreateEndpoint(
+            bastionProxy.Port,
+            bastion.HostKeyFingerprint,
+            BastionUser,
+            BastionPass,
+            algorithms: SshAlgorithms.CreateLegacyCompatible()
+        );
+        var legacyTarget = CreateEndpoint(
+            targetProxy.Port,
+            target.HostKeyFingerprint,
+            TargetUser,
+            TargetPass,
+            algorithms: SshAlgorithms.CreateLegacyCompatible()
+        );
+
+        Assert.DoesNotContain(defaultBastion.Algorithms.Encryption, d => d.Name == "aes128-cbc");
+        Assert.Contains(legacyBastion.Algorithms.Encryption, d => d.Name == "aes128-cbc");
+
+        // The wrong endpoint's compatibility configuration does not help the modern bastion.
+        await Assert.ThrowsAnyAsync<Exception>(() => SshJumpHost.ConnectAsync(defaultBastion, legacyTarget, Timeout()));
+        await Assert.ThrowsAnyAsync<Exception>(() => SshJumpHost.ConnectAsync(defaultBastion, defaultTarget, Timeout()));
+        await bastionProxy.WaitForNoActiveAsync(TimeSpan.FromSeconds(5));
+
+        var client = await SshJumpHost.ConnectAsync(legacyBastion, defaultTarget, Timeout());
+        try
+        {
+            var result = await client.RunCommandAsync("printf 'legacy-bastion'", Timeout());
+            Assert.Equal("legacy-bastion", result.StandardOutput);
+            Assert.Equal(0, result.ExitCode);
+        }
+        finally
+        {
+            await client.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task ConnectAsync_LegacyOnlyTarget_FailsByDefaultAndSucceedsWithTargetAlgorithms()
+    {
+        await using var bastion = await SshTestServer.StartAsync(hostKey: "rsa", user: BastionUser, pass: BastionPass);
+        await using var target = await SshTestServer.StartAsync(
+            hostKey: "ecdsa256",
+            ciphers: "aes128-cbc",
+            macs: "hmac-sha2-256",
+            user: TargetUser,
+            pass: TargetPass
+        );
+        await using var bastionProxy = new LoopbackTcpProxy("127.0.0.1", bastion.Port);
+        await using var targetProxy = new LoopbackTcpProxy("127.0.0.1", target.Port);
+        var defaultBastion = CreateEndpoint(bastionProxy.Port, bastion.HostKeyFingerprint, BastionUser, BastionPass);
+        var defaultTarget = CreateEndpoint(targetProxy.Port, target.HostKeyFingerprint, TargetUser, TargetPass);
+        var legacyBastion = CreateEndpoint(
+            bastionProxy.Port,
+            bastion.HostKeyFingerprint,
+            BastionUser,
+            BastionPass,
+            algorithms: SshAlgorithms.CreateLegacyCompatible()
+        );
+        var legacyTarget = CreateEndpoint(
+            targetProxy.Port,
+            target.HostKeyFingerprint,
+            TargetUser,
+            TargetPass,
+            algorithms: SshAlgorithms.CreateLegacyCompatible()
+        );
+
+        await Assert.ThrowsAnyAsync<Exception>(() => SshJumpHost.ConnectAsync(defaultBastion, defaultTarget, Timeout()));
+        // Configuring only the bastion leaves the target on modern defaults, so the legacy target still fails.
+        await Assert.ThrowsAnyAsync<Exception>(() => SshJumpHost.ConnectAsync(legacyBastion, defaultTarget, Timeout()));
+        await bastionProxy.WaitForNoActiveAsync(TimeSpan.FromSeconds(5));
+        await targetProxy.WaitForNoActiveAsync(TimeSpan.FromSeconds(5));
+
+        var client = await SshJumpHost.ConnectAsync(defaultBastion, legacyTarget, Timeout());
+        try
+        {
+            var result = await client.RunCommandAsync("printf 'legacy-target'", Timeout());
+            Assert.Equal("legacy-target", result.StandardOutput);
+            Assert.Equal(0, result.ExitCode);
+        }
+        finally
+        {
+            await client.DisposeAsync();
+        }
+    }
+
+    [Fact]
     public async Task Endpoint_ValidatesRequiredTrustAndCredentialInputs()
     {
         Func<ReadOnlyMemory<byte>, CancellationToken, Task<bool>> verifier = (_, _) => Task.FromResult(true);
@@ -942,6 +1218,9 @@ public class SshJumpHostTests
         Assert.Throws<ArgumentOutOfRangeException>(() => new SshJumpHostEndpoint("127.0.0.1", 65536, verifier, auth));
         Assert.Throws<ArgumentNullException>(() => new SshJumpHostEndpoint("127.0.0.1", 22, null!, auth));
         Assert.Throws<ArgumentNullException>(() => new SshJumpHostEndpoint("127.0.0.1", 22, verifier, null!));
+        Assert.Throws<ArgumentNullException>(() =>
+            new SshJumpHostEndpoint("127.0.0.1", 22, null!, auth, SshAlgorithms.CreateLegacyCompatible())
+        );
         await Assert.ThrowsAsync<ArgumentNullException>(() => SshJumpHost.ConnectAsync(null!, valid));
         await Assert.ThrowsAsync<ArgumentNullException>(() => SshJumpHost.ConnectAsync(valid, null!));
     }

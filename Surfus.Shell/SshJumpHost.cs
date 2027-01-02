@@ -29,11 +29,17 @@ namespace Surfus.Shell
         /// It must call an authentication method on that client and throw if authentication fails.
         /// The jump host factory verifies the client reached the authenticated state after it returns.
         /// </param>
+        /// <param name="algorithms">
+        /// Optional algorithm configuration for this endpoint. Defaults to modern algorithms; assign
+        /// <see cref="SshAlgorithms.CreateLegacyCompatible"/> only for endpoints that require legacy algorithms.
+        /// Host-key verification remains mandatory regardless of the configured algorithms.
+        /// </param>
         public SshJumpHostEndpoint(
             string host,
             int port,
             Func<ReadOnlyMemory<byte>, CancellationToken, Task<bool>> hostKeyVerifier,
-            Func<SshClient, CancellationToken, Task> authenticateAsync
+            Func<SshClient, CancellationToken, Task> authenticateAsync,
+            SshAlgorithms? algorithms = null
         )
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(host);
@@ -48,6 +54,7 @@ namespace Surfus.Shell
             Port = port;
             HostKeyVerifier = hostKeyVerifier;
             AuthenticateAsync = authenticateAsync;
+            Algorithms = algorithms ?? SshAlgorithms.CreateModern();
         }
 
         /// <summary>
@@ -69,6 +76,11 @@ namespace Surfus.Shell
         /// Authenticates the endpoint client after its host key has been verified.
         /// </summary>
         public Func<SshClient, CancellationToken, Task> AuthenticateAsync { get; }
+
+        /// <summary>
+        /// Algorithms offered for this endpoint's handshake. Defaults to modern algorithms.
+        /// </summary>
+        public SshAlgorithms Algorithms { get; }
     }
 
     /// <summary>
@@ -109,7 +121,7 @@ namespace Surfus.Shell
             {
                 await bastionClient.ConnectAsync(cancellationToken).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
-                await bastion.AuthenticateAsync(bastionClient, cancellationToken).ConfigureAwait(false);
+                await InvokeAuthenticateAsync(bastion, bastionClient, cancellationToken).ConfigureAwait(false);
                 EnsureAuthenticated(bastionClient, "bastion");
                 cancellationToken.ThrowIfCancellationRequested();
 
@@ -122,11 +134,12 @@ namespace Surfus.Shell
                 })
                 {
                     HostKeyCallback = target.HostKeyVerifier,
+                    Algorithms = target.Algorithms,
                 };
 
                 await targetClient.ConnectAsync(cancellationToken).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
-                await target.AuthenticateAsync(targetClient, cancellationToken).ConfigureAwait(false);
+                await InvokeAuthenticateAsync(target, targetClient, cancellationToken).ConfigureAwait(false);
                 EnsureAuthenticated(targetClient, "target");
                 EnsureHandoffState(bastionClient, "bastion");
                 EnsureHandoffState(targetClient, "target");
@@ -154,7 +167,35 @@ namespace Surfus.Shell
 
         private static SshClient CreateClient(SshJumpHostEndpoint endpoint)
         {
-            return new SshClient(endpoint.Host, (ushort)endpoint.Port) { HostKeyCallback = endpoint.HostKeyVerifier };
+            return new SshClient(endpoint.Host, (ushort)endpoint.Port)
+            {
+                HostKeyCallback = endpoint.HostKeyVerifier,
+                Algorithms = endpoint.Algorithms,
+            };
+        }
+
+        private static async Task InvokeAuthenticateAsync(
+            SshJumpHostEndpoint endpoint,
+            SshClient client,
+            CancellationToken cancellationToken
+        )
+        {
+            var callbackTask = endpoint.AuthenticateAsync(client, cancellationToken);
+            try
+            {
+                await callbackTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // A callback abandoned on cancellation may fault later; observe it so it cannot go unhandled.
+                _ = callbackTask.ContinueWith(
+                    static completed => _ = completed.Exception,
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default
+                );
+                throw;
+            }
         }
 
         private static void EnsureAuthenticated(SshClient client, string endpoint)
