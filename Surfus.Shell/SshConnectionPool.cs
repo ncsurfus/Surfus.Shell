@@ -14,10 +14,12 @@ namespace Surfus.Shell
     /// The pool enforces <see cref="SshConnectionPoolOptions.MaxConnections"/> across leased, idle, connecting,
     /// and retiring connections and bounds each acquisition with <see cref="SshConnectionPoolOptions.AcquireTimeout"/>
     /// and the caller's cancellation token. Releasing a lease returns a healthy authenticated connection with no
-    /// leftover channels or handlers for reuse and disposes failed, closed, or explicitly retired connections.
-    /// Disposing the pool closes all connections, their registered channels, and any pending acquisitions.
-    /// Host-key verification is required: the overload without a verifier uses strict
-    /// <see cref="KnownHosts.DefaultFilePath"/> verification without enrolling new hosts.
+    /// leftover channels, handlers, or active listeners for reuse and disposes failed, closed, or explicitly retired
+    /// connections. Disposing the pool closes all connections, their registered channels and listeners, and any
+    /// pending acquisitions. Host-key verification is required: the overload without a verifier uses strict
+    /// <see cref="KnownHosts.DefaultFilePath"/> verification without enrolling new hosts. One pool represents one
+    /// endpoint, one stable SSH principal, and one host-trust policy; use separate pools for different accounts or
+    /// trust policies even on the same endpoint, and replace the pool when either must change.
     /// </remarks>
     public sealed class SshConnectionPool : IAsyncDisposable
     {
@@ -79,15 +81,15 @@ namespace Surfus.Shell
             options ??= new SshConnectionPoolOptions();
             options.Validate();
 
-            _options = options;
+            _options = SnapshotOptions(options);
             _authenticateAsync = authenticateAsync;
             _clientFactory = () =>
             {
                 var client = new SshClient(host, (ushort)port)
                 {
                     HostKeyCallback = hostKeyVerifier,
-                    Algorithms = options.Algorithms,
-                    KeepAlive = options.KeepAlive,
+                    Algorithms = _options.Algorithms.Snapshot(),
+                    KeepAlive = _options.KeepAlive,
                 };
                 if (!options.AlgorithmsExplicitlyConfigured)
                 {
@@ -108,7 +110,7 @@ namespace Surfus.Shell
             options ??= new SshConnectionPoolOptions();
             options.Validate();
 
-            _options = options;
+            _options = SnapshotOptions(options);
             _clientFactory = clientFactory;
             _authenticateAsync = authenticateAsync;
         }
@@ -293,7 +295,9 @@ namespace Surfus.Shell
             }
             catch (Exception ex)
             {
-                await RetireClientAsync(client).ConfigureAwait(false);
+                // Retirement stays tracked and holds capacity until cleanup finishes, but it must not
+                // extend a timed-out or cancelled acquisition.
+                Observe(RetireClientAsync(client));
                 if (ex is OperationCanceledException oce && token.IsCancellationRequested)
                 {
                     throw TranslateAcquireCancellation(oce, callerToken, token);
@@ -373,6 +377,15 @@ namespace Surfus.Shell
                 throw;
             }
         }
+
+        private static SshConnectionPoolOptions SnapshotOptions(SshConnectionPoolOptions options) =>
+            new()
+            {
+                MaxConnections = options.MaxConnections,
+                AcquireTimeout = options.AcquireTimeout,
+                Algorithms = options.Algorithms.Snapshot(),
+                KeepAlive = options.KeepAlive,
+            };
 
         private static void Observe(Task task)
         {

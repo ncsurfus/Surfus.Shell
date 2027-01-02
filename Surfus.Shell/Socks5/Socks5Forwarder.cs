@@ -13,6 +13,8 @@ namespace Surfus.Shell;
 /// Runs a local SOCKS5 proxy that forwards TCP CONNECT requests through an authenticated <see cref="SshClient"/>.
 /// Binds to loopback by default. Supports IPv4, IPv6, and domain destinations; domain names are resolved
 /// by the SSH server through direct-tcpip. Only the no-authentication method and CONNECT are supported.
+/// Disposing the forwarder or closing the client stops the listener; a pooled client with an active
+/// listener is retired rather than reused.
 /// </summary>
 public sealed class Socks5Forwarder : IAsyncDisposable
 {
@@ -25,6 +27,7 @@ public sealed class Socks5Forwarder : IAsyncDisposable
     private readonly TcpListener _listener;
     private readonly CancellationTokenSource _stopCts;
     private readonly Task _acceptLoop;
+    private readonly IDisposable _listenerRegistration;
     private readonly ConnectionTracker _connections = new();
     private int _activeConnections;
 
@@ -66,13 +69,15 @@ public sealed class Socks5Forwarder : IAsyncDisposable
         }
 
         LocalEndPoint = (IPEndPoint)_listener.LocalEndpoint;
-        _stopCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _stopCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, client.ClosedToken);
         _acceptLoop = AcceptLoopAsync(_stopCts.Token);
+        _listenerRegistration = client.TrackListener(this);
     }
 
     /// <inheritdoc/>
     public async ValueTask DisposeAsync()
     {
+        _listenerRegistration.Dispose();
         CancelStop();
         StopListener();
         try
