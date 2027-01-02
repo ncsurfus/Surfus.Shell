@@ -1,0 +1,203 @@
+module example-network {
+  yang-version 1.1;
+  namespace "urn:example:network";
+  prefix net;
+
+  extension vendor-note {
+    argument text;
+  }
+
+  identity role;
+
+  typedef ip-version {
+    type enumeration {
+      enum ipv4 {
+        value 4;
+      }
+      enum ipv6 {
+        value 6;
+      }
+    }
+  }
+
+  typedef address {
+    type union {
+      type uint32;
+      type string;
+    }
+  }
+
+  typedef address-alias {
+    type address;
+  }
+
+  grouping endpoint {
+    leaf address {
+      type address;
+    }
+
+    leaf port {
+      type uint16;
+    }
+  }
+
+  container config {
+    presence "device configuration";
+    net:vendor-note "container extension";
+
+    list interface {
+      key "name";
+
+      leaf name {
+        type string;
+      }
+
+      leaf mtu {
+        type uint16;
+        default 1500;
+      }
+
+      leaf-list tag {
+        type string;
+      }
+
+      container ipv4 {
+        uses endpoint;
+
+        leaf enabled {
+          type boolean;
+          default true;
+        }
+      }
+
+      choice protocol {
+        case static {
+          leaf gateway {
+            type string;
+          }
+        }
+
+        case dynamic {
+          leaf dhcp {
+            type boolean;
+          }
+        }
+      }
+    }
+
+    leaf default-version {
+      type ip-version;
+    }
+
+    leaf generic {
+      type address-alias;
+    }
+
+    leaf binary-value {
+      type binary;
+    }
+
+    leaf empty-marker {
+      type empty;
+    }
+
+    leaf ref-name {
+      type leafref {
+        path "../interface/name";
+      }
+    }
+
+    leaf mtu-ref {
+      type leafref {
+        path "../interface/mtu";
+      }
+    }
+
+    leaf ratio {
+      type decimal64 {
+        fraction-digits 2;
+      }
+    }
+
+    leaf identity-value {
+      type identityref {
+        base net:role;
+      }
+    }
+
+    leaf identity-ref {
+      type leafref {
+        path "../identity-value";
+      }
+    }
+  }
+
+  container state {
+    config false;
+
+    list session {
+      leaf id {
+        type uint32;
+      }
+    }
+  }
+
+  container actions {
+    action reboot {
+      input {
+        leaf delay {
+          type uint32;
+        }
+      }
+
+      output {
+        leaf scheduled {
+          type boolean;
+        }
+      }
+    }
+
+    notification link-change {
+      leaf up {
+        type boolean;
+      }
+    }
+  }
+
+  container annotated {
+    net:vendor-note "container";
+
+    leaf value {
+      type string;
+      net:vendor-note "property";
+    }
+  }
+
+  rpc configure {
+    input {
+      container target {
+        leaf name {
+          type string;
+          mandatory true;
+        }
+      }
+
+      leaf dry-run {
+        type boolean;
+      }
+    }
+
+    output {
+      leaf accepted {
+        type boolean;
+        mandatory true;
+      }
+    }
+  }
+
+  notification system-event {
+    leaf message {
+      type string;
+    }
+  }
+}

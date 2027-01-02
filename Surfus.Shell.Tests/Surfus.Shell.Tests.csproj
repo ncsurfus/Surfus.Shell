@@ -17,7 +17,22 @@
     <ProjectReference Include="..\Surfus.Shell\Surfus.Shell.csproj" />
     <ProjectReference Include="..\Surfus.Shell.Cisco\Surfus.Shell.Cisco.csproj" />
     <ProjectReference Include="..\Surfus.Shell.Network\Surfus.Shell.Network.csproj" />
+    <ProjectReference Include="..\Surfus.Shell.Yang\Surfus.Shell.Yang.csproj" />
+    <ProjectReference
+      Include="..\Surfus.Shell.Yang.Generator\Surfus.Shell.Yang.Generator.csproj"
+      OutputItemType="Analyzer"
+      ReferenceOutputAssembly="false"
+    />
   </ItemGroup>
+
+  <ItemGroup>
+    <AdditionalFiles Include="Yang\Fixtures\*.yang" />
+    <CompilerVisibleProperty Include="YangRootNamespace" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <YangRootNamespace>Surfus.Shell.Tests.Yang.Generated</YangRootNamespace>
+  </PropertyGroup>
 
   <ItemGroup>
     <Using Include="Xunit" />

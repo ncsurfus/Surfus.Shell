@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>Surfus.Shell.Yang.Generator</RootNamespace>
+    <AssemblyName>Surfus.Shell.Yang.Generator</AssemblyName>
+    <IsPackable>false</IsPackable>
+    <!-- RS1032/RS2008 are analyzer-authoring diagnostics; this project is a source generator. -->
+    <NoWarn>$(NoWarn);RS1032;RS2008</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.1.0" PrivateAssets="all" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Surfus.Shell.Yang.Tests" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,135 @@
+module example-router {
+  yang-version 1.1;
+  namespace "urn:example:test";
+  prefix exr;
+
+  description
+    "Example router module used by the NETCONF integration tests.";
+
+  import example-common {
+    prefix common;
+  }
+
+  include example-router-system;
+
+  typedef router-mode {
+    type enumeration {
+      enum active;
+      enum standby {
+        value 5;
+      }
+    }
+  }
+
+  grouping labeled {
+    leaf label {
+      type string;
+      description "Optional operator label.";
+    }
+  }
+
+  container system {
+    description "System settings returned by the test NETCONF server.";
+    uses labeled;
+
+    leaf hostname {
+      type string;
+      mandatory true;
+    }
+
+    leaf mode {
+      type router-mode;
+      default active;
+    }
+
+    leaf enabled {
+      type boolean;
+      default true;
+    }
+
+    leaf-list dns-server {
+      type common:hostname;
+    }
+
+    uses audit;
+
+    list interface {
+      key "name";
+
+      leaf name {
+        type string;
+      }
+
+      leaf mtu {
+        type uint16;
+        units "bytes";
+      }
+
+      leaf role {
+        type enumeration {
+          enum uplink;
+          enum access;
+        }
+      }
+    }
+
+    choice management {
+      mandatory true;
+
+      case ssh {
+        leaf ssh-port {
+          type uint16;
+        }
+      }
+
+      case telnet {
+        leaf telnet-port {
+          type uint16 {
+            range "1..65535";
+          }
+        }
+      }
+    }
+
+    container state {
+      config false;
+
+      leaf uptime {
+        type uint32;
+      }
+    }
+  }
+
+  rpc echo {
+    input {
+      leaf message {
+        type string;
+        mandatory true;
+      }
+    }
+
+    output {
+      leaf reply {
+        type string;
+      }
+    }
+  }
+
+  rpc reset-system {
+    input {
+      leaf mode {
+        type router-mode;
+      }
+    }
+  }
+
+  notification alarm {
+    leaf severity {
+      type common:severity;
+    }
+
+    leaf text {
+      type string;
+    }
+  }
+}

@@ -1,0 +1,16 @@
+submodule example-router-system {
+  yang-version 1.1;
+  belongs-to example-router {
+    prefix exr;
+  }
+
+  typedef counter {
+    type uint64;
+  }
+
+  grouping audit {
+    leaf last-change {
+      type counter;
+    }
+  }
+}
