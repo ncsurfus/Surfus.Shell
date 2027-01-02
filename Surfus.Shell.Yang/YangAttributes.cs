@@ -37,6 +37,8 @@ namespace Surfus.Shell.Yang
         Empty,
         Enum,
         Union,
+        IdentityRef,
+        InstanceIdentifier,
     }
 
     /// <summary>
@@ -92,6 +94,11 @@ namespace Surfus.Shell.Yang
         /// The YANG version declared by the module.
         /// </summary>
         public string YangVersion { get; set; } = "1.0";
+
+        /// <summary>
+        /// Module namespace bindings in "prefix=namespace" form, including imports used by QName values.
+        /// </summary>
+        public string[] PrefixBindings { get; set; } = Array.Empty<string>();
     }
 
     /// <summary>
@@ -174,6 +181,11 @@ namespace Surfus.Shell.Yang
         public string? Default { get; set; }
 
         /// <summary>
+        /// The number of fractional digits for a decimal64 scalar.
+        /// </summary>
+        public int FractionDigits { get; set; }
+
+        /// <summary>
         /// The YANG units value, when declared.
         /// </summary>
         public string? Units { get; set; }
@@ -207,6 +219,11 @@ namespace Surfus.Shell.Yang
         /// An explicit XML namespace that overrides the module namespace.
         /// </summary>
         public string? Namespace { get; set; }
+
+        /// <summary>
+        /// Unit-scoped namespace bindings in "prefix=namespace" form for QName values on this node.
+        /// </summary>
+        public string[] PrefixBindings { get; set; } = Array.Empty<string>();
     }
 
     /// <summary>

@@ -353,6 +353,49 @@ namespace Surfus.Shell.Yang.Generator
 
             foreach (var module in _modules.Values)
             {
+                var prefixModules = new Dictionary<string, string>(StringComparer.Ordinal);
+                var ambiguousPrefixes = new HashSet<string>(StringComparer.Ordinal);
+                module.PrefixBindings.Clear();
+                if (!string.IsNullOrEmpty(module.Prefix) && !string.IsNullOrEmpty(module.Namespace))
+                {
+                    prefixModules[module.Prefix] = module.Name;
+                }
+                foreach (var unit in module.Units)
+                {
+                    foreach (var pair in unit.Prefixes.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+                    {
+                        if (prefixModules.TryGetValue(pair.Key, out var existingModule))
+                        {
+                            if (!string.Equals(existingModule, pair.Value, StringComparison.Ordinal))
+                            {
+                                ambiguousPrefixes.Add(pair.Key);
+                            }
+                            continue;
+                        }
+                        prefixModules[pair.Key] = pair.Value;
+                    }
+                }
+                if (!string.IsNullOrEmpty(module.Prefix) && !string.IsNullOrEmpty(module.Namespace))
+                {
+                    module.PrefixBindings.Add(new KeyValuePair<string, string>(module.Prefix, module.Namespace));
+                }
+                foreach (var pair in prefixModules.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+                {
+                    if (pair.Key == module.Prefix || ambiguousPrefixes.Contains(pair.Key))
+                    {
+                        continue;
+                    }
+                    var importedNamespace = GetModuleNamespace(pair.Value);
+                    if (importedNamespace is null)
+                    {
+                        continue;
+                    }
+                    module.PrefixBindings.Add(new KeyValuePair<string, string>(pair.Key, importedNamespace));
+                }
+            }
+
+            foreach (var module in _modules.Values)
+            {
                 foreach (var typedef in module.Scope.Typedefs.Values)
                 {
                     ValidateTypedefDeclaration(typedef);
@@ -1599,6 +1642,56 @@ namespace Surfus.Shell.Yang.Generator
             return true;
         }
 
+        private void PopulateNodePrefixBindings(YangSchemaNode node, Dictionary<string, string> prefixes)
+        {
+            node.PrefixBindings.Clear();
+            var usedPrefixes = new HashSet<string>(StringComparer.Ordinal);
+            var mappedNamespaces = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var pair in prefixes.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+            {
+                var importedNamespace = GetModuleNamespace(pair.Value);
+                if (importedNamespace is null || IsReservedXmlPrefix(pair.Key) || !usedPrefixes.Add(pair.Key))
+                {
+                    continue;
+                }
+                node.PrefixBindings.Add(new KeyValuePair<string, string>(pair.Key, importedNamespace));
+                mappedNamespaces.Add(importedNamespace);
+            }
+            if (
+                node.TargetModule is not null
+                && !string.IsNullOrEmpty(node.TargetModule.Namespace)
+                && !mappedNamespaces.Contains(node.TargetModule.Namespace)
+            )
+            {
+                var candidate = node.TargetModule.Prefix;
+                if (string.IsNullOrEmpty(candidate) || IsReservedXmlPrefix(candidate) || !usedPrefixes.Add(candidate))
+                {
+                    candidate = node.TargetModule.Name;
+                    if (string.IsNullOrEmpty(candidate) || IsReservedXmlPrefix(candidate) || !usedPrefixes.Add(candidate))
+                    {
+                        var suffix = 1;
+                        do
+                        {
+                            candidate = "p" + suffix.ToString(CultureInfo.InvariantCulture);
+                            suffix++;
+                        } while (!usedPrefixes.Add(candidate));
+                    }
+                }
+                node.PrefixBindings.Add(new KeyValuePair<string, string>(candidate, node.TargetModule.Namespace));
+            }
+        }
+
+        private string? GetModuleNamespace(string moduleName)
+        {
+            return _modules.TryGetValue(moduleName, out var module) ? module.Namespace : null;
+        }
+
+        private static bool IsReservedXmlPrefix(string prefix)
+        {
+            return string.Equals(prefix, "xml", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(prefix, "xmlns", StringComparison.OrdinalIgnoreCase);
+        }
+
         private void ReportExpansionLimit(Location location)
         {
             if (_expansionExceeded)
@@ -1649,6 +1742,7 @@ namespace Surfus.Shell.Yang.Generator
                 ChoiceDefault = context.ChoiceDefault,
                 Location = statement.Location,
             };
+            PopulateNodePrefixBindings(node, context.Prefixes);
 
             var childStatements = new List<YangStatement>();
             foreach (var child in statement.Children)
@@ -2483,6 +2577,7 @@ namespace Surfus.Shell.Yang.Generator
                 LeafRefPrefixes = source.LeafRefPrefixes,
                 TypeName = typeName,
                 Default = source.Default,
+                FractionDigits = source.FractionDigits,
                 IdentityBase = source.IdentityBase,
                 IdentityBases = source.IdentityBases,
             };
@@ -2620,7 +2715,7 @@ namespace Surfus.Shell.Yang.Generator
                     ValidateSimpleTypeRestrictions(typeStatement, typeInfo, false, false, false, false);
                     return true;
                 case "instance-identifier":
-                    typeInfo = CreateScalarType(typeName, YangValueKind.String, "string");
+                    typeInfo = CreateScalarType(typeName, YangValueKind.InstanceIdentifier, "string");
                     ValidateSimpleTypeRestrictions(typeStatement, typeInfo, false, false, false, true);
                     return true;
                 case "enumeration":
@@ -2783,6 +2878,10 @@ namespace Surfus.Shell.Yang.Generator
                                 "The fraction-digits statement requires an integer from 1 to 18 but found '{0}'.",
                                 argument ?? string.Empty
                             );
+                        }
+                        else
+                        {
+                            typeInfo.FractionDigits = digits;
                         }
                         break;
                     }
@@ -3222,6 +3321,36 @@ namespace Surfus.Shell.Yang.Generator
                     Error(YangDiagnostics.UnsupportedType, memberStatement.Location, "empty", "A union cannot contain the empty type.");
                     continue;
                 }
+                if (memberType.ValueKind == YangValueKind.Decimal)
+                {
+                    Error(
+                        YangDiagnostics.UnsupportedType,
+                        memberStatement.Location,
+                        "decimal64",
+                        "A union cannot contain a decimal64 alternative because per-type precision metadata would be lost; declare the target type directly."
+                    );
+                    continue;
+                }
+                if (memberType.ValueKind == YangValueKind.IdentityRef)
+                {
+                    Error(
+                        YangDiagnostics.UnsupportedType,
+                        memberStatement.Location,
+                        "identityref",
+                        "A union cannot contain an identityref alternative because namespace bindings would be lost; declare the target type directly."
+                    );
+                    continue;
+                }
+                if (memberType.ValueKind == YangValueKind.InstanceIdentifier)
+                {
+                    Error(
+                        YangDiagnostics.UnsupportedType,
+                        memberStatement.Location,
+                        "instance-identifier",
+                        "A union cannot contain an instance-identifier alternative because namespace bindings would be lost; declare the target type directly."
+                    );
+                    continue;
+                }
                 AddUnionAlternative(unionDefinition, memberType, moduleLevel);
             }
         }
@@ -3361,7 +3490,7 @@ namespace Surfus.Shell.Yang.Generator
             }
             var typeInfo = new YangTypeInfo
             {
-                ValueKind = YangValueKind.String,
+                ValueKind = YangValueKind.IdentityRef,
                 ScalarCSharpType = "string",
                 IdentityBase = baseNames.Count > 0 ? baseNames[0] : null,
                 IdentityBases = baseNames.Count > 0 ? baseNames : null,

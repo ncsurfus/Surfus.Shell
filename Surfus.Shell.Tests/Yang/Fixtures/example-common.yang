@@ -18,6 +18,12 @@ module example-common {
     }
   }
 
+  identity role;
+
+  identity operator {
+    base role;
+  }
+
   grouping flags {
     leaf verbose {
       type boolean;

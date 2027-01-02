@@ -2,6 +2,7 @@ using System.Text;
 using System.Xml.Linq;
 using Surfus.Shell.Tests.Yang.Generated.ExampleNetwork;
 using Surfus.Shell.Tests.Yang.Generated.ExampleRouter;
+using Surfus.Shell.Yang;
 
 namespace Surfus.Shell.Tests;
 
@@ -98,5 +99,41 @@ public class YangNetconfIntegrationTests
         var received = rawRpc.Descendants().Single(element => element.Name.LocalName == "message").Value;
         Assert.Equal(message, received);
         Assert.True(netconf.IsOpen);
+    }
+
+    [Fact]
+    public async Task TypedSubtreeSelection_ProjectsStateReplyAndCrossModuleIdentityReachesFixture()
+    {
+        var (server, client, netconf) = await ConnectAsync();
+        await using var serverScope = server;
+        await using var clientScope = client;
+        await using var netconfScope = netconf;
+
+        var filterModel = new ExampleRouterData
+        {
+            System = new SystemNode { Hostname = null!, State = new SystemNode.StateNode() },
+        };
+        var getState = new XElement(
+            XName.Get("get-config", NetconfNamespace),
+            new XElement(XName.Get("source", NetconfNamespace), new XElement(XName.Get("running", NetconfNamespace))),
+            filterModel.ToSubtreeFilter()
+        );
+        var filterElement = getState.Element(XName.Get("filter", NetconfNamespace))!;
+        var filterSystem = Assert.Single(filterElement.Elements());
+        Assert.Equal("state", Assert.Single(filterSystem.Elements()).Name.LocalName);
+
+        var stateReply = await netconf.SendRpcAsync(getState, Timeout());
+        var projected = ExampleRouterData.FromXmlProjected(stateReply.Content!);
+        Assert.Null(projected.System!.Hostname);
+        Assert.Equal(3600u, projected.System.State!.Uptime);
+        Assert.Throws<YangSerializationException>(() => ExampleRouterData.FromXml(stateReply.Content!));
+
+        var identityReply = await netconf.SendRpcAsync(new CheckOperatorRpc { OperatorIdentity = "common:operator" }.ToXml(), Timeout());
+        var receivedOperation = identityReply.Content!.Element(XName.Get("check-operator", "urn:example:test"));
+        Assert.NotNull(receivedOperation);
+        var receivedLeaf = receivedOperation.Element(XName.Get("operator-identity", "urn:example:test"));
+        Assert.NotNull(receivedLeaf);
+        Assert.Equal("common:operator", receivedLeaf.Value);
+        Assert.Equal("urn:example:common", receivedLeaf.Attribute(XNamespace.Xmlns + "common")!.Value);
     }
 }
