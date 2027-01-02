@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Version>1.0.0</Version>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Authors>Nathan Surfus</Authors>
+    <Description>Runtime metadata and XML serialization for C# models generated from YANG modules.</Description>
+    <PackageId>Surfus.Shell.Yang</PackageId>
+    <Owners>Nathan Surfus</Owners>
+    <PackageTags>C# NETCONF YANG Source Generator</PackageTags>
+    <Title>Surfus.Shell.Yang</Title>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageLicenseFile>LICENSE</PackageLicenseFile>
+    <PackageProjectUrl>https://github.com/ncsurfus/Surfus.Shell</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/ncsurfus/Surfus.Shell</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <Version Condition=" '$(Configuration)' == 'Debug' ">$(Version)-Debug</Version>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="/" />
+    <None Include="..\LICENSE" Pack="true" PackagePath="/" />
+    <None Include="buildTransitive\Surfus.Shell.Yang.props" Pack="true" PackagePath="buildTransitive/" />
+    <None
+      Include="..\Surfus.Shell.Yang.Generator\bin\$(Configuration)\netstandard2.0\Surfus.Shell.Yang.Generator.dll"
+      Pack="true"
+      PackagePath="analyzers/dotnet/cs/"
+      Visible="false"
+    />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference
+      Include="..\Surfus.Shell.Yang.Generator\Surfus.Shell.Yang.Generator.csproj"
+      ReferenceOutputAssembly="false"
+      PrivateAssets="all"
+    />
+  </ItemGroup>
+</Project>

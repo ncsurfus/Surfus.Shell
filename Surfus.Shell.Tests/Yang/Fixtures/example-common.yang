@@ -1,0 +1,26 @@
+module example-common {
+  yang-version 1.1;
+  namespace "urn:example:common";
+  prefix common;
+
+  typedef hostname {
+    type string {
+      length "1..253";
+      pattern ".+";
+    }
+  }
+
+  typedef severity {
+    type enumeration {
+      enum info;
+      enum warning;
+      enum critical;
+    }
+  }
+
+  grouping flags {
+    leaf verbose {
+      type boolean;
+    }
+  }
+}

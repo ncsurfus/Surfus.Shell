@@ -12,6 +12,7 @@ Surfus.Shell is an asynchronous SSH client library for .NET. Use it to connect t
 - NETCONF-over-SSH sessions with hello/capability negotiation, RPCs, and structured errors
 - Bounded authenticated SSH connection pooling with reusable operation leases
 - Network device profiles for Cisco IOS, Arista EOS, and Juniper Junos with privileged and configuration modes, paging suppression, and command error detection
+- YANG-to-C# source generator package (`Surfus.Shell.Yang`) with typed XML models and NETCONF metadata
 - Local and reverse port forwarding, dynamic SOCKS5 port forwarding, and direct TCP/IP channels
 - Password, private-key, OpenSSH user-certificate, SSH-agent, and keyboard-interactive authentication
 - Host-key verification with OpenSSH `known_hosts` entries, host certificates, and certificate authorities
@@ -172,6 +173,35 @@ catch (NetconfRpcException ex)
 ```
 
 `SendRpcAsync` assigns a fresh `message-id`, matches replies by id so concurrent RPCs can complete out of order, and returns the full `rpc-reply` (`Root`) plus the first child element other than `rpc-error` (`Content`). An `rpc-reply` containing an `rpc-error` with error severity or an unrecognized severity throws `NetconfRpcException` with the structured `Errors` list (`ErrorType`, `ErrorTag`, `Severity`, `AppTag`, `Path`, `Message`, `Info`); warning-only replies return normally. Outgoing RPCs that exceed `MaxMessageSize` or contain the end-of-message delimiter on a base:1.0 session are rejected without closing the session. Malformed framing, invalid hellos, unexpected message ids, or malformed or empty replies throw `NetconfProtocolException` and close only the NETCONF channel.
+
+### YANG Source Generator
+
+The `Surfus.Shell.Yang` package generates strongly typed C# models from `.yang` files declared as `AdditionalFiles`. The generator supports a documented YANG 1.0/1.1 subset (modules/submodules, imports/includes, typedefs, groupings/uses, containers, lists, leaves, leaf-lists, choices/cases, enums, unions, RPCs, YANG 1.1 actions/notifications, and preserved extension metadata) and provides XML serialization, subtree-filter building, list key metadata, and actionable diagnostics for unsupported constructs.
+
+```xml
+<ItemGroup>
+  <PackageReference Include="Surfus.Shell.Yang" Version="1.0.0" />
+  <AdditionalFiles Include="yang\**\*.yang" />
+</ItemGroup>
+```
+
+```csharp
+var query = new ExampleRouterData
+{
+    System = new SystemNode { Hostname = "router-1" },
+};
+var reply = await netconf.SendRpcAsync(
+    new XElement(
+        XName.Get("get-config", "urn:ietf:params:xml:ns:netconf:base:1.0"),
+        new XElement(XName.Get("source", "urn:ietf:params:xml:ns:netconf:base:1.0"),
+            new XElement(XName.Get("running", "urn:ietf:params:xml:ns:netconf:base:1.0"))),
+        query.ToSubtreeFilter()),
+    ct
+);
+var data = ExampleRouterData.FromXml(reply.Content!);
+```
+
+See [docs/yang-source-generator.md](docs/yang-source-generator.md) for the supported subset, generated API, metadata attributes, naming rules, extension model, and diagnostics.
 
 ### SFTP Client
 

@@ -59,10 +59,17 @@ CI runs this benchmark on pushes to `master` and `main`, then uploads `Surfus.Sh
 
 ## Packaging
 
-Build the NuGet package with:
+Build the NuGet packages with:
 
 ```sh
 dotnet pack Surfus.Shell -c Release
+dotnet pack Surfus.Shell.Yang -c Release
 ```
 
-The package includes `README.md` from the repository root as its package readme. CI workflows live in `.github/workflows`: `ci.yml` builds, tests, and collects coverage on pull requests and pushes, while `publish.yml` packs and publishes tagged releases.
+Emit the YANG source generator output for inspection with:
+
+```sh
+dotnet build -t:Rebuild -p:EmitCompilerGeneratedFiles=true -p:CompilerGeneratedFilesOutputPath=/tmp/yang-generated
+```
+
+The packages include their readme files. CI workflows live in `.github/workflows`: `ci.yml` builds, tests, and collects coverage on pull requests and pushes, while `publish.yml` packs and publishes tagged releases.
