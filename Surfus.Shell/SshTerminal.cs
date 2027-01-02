@@ -13,6 +13,13 @@ namespace Surfus.Shell
     {
         private readonly SshChannel _channel;
         private readonly TerminalOptions _options;
+        private readonly string _terminalType;
+        private readonly object _recordingLock = new();
+        private readonly SemaphoreSlim _windowChangeLock = new(1, 1);
+        private ITerminalEventSink? _eventSink;
+        private uint _columns;
+        private uint _rows;
+        private bool _disposed;
         private State _terminalState = State.Initial;
 
         /// <summary>
@@ -57,6 +64,9 @@ namespace Surfus.Shell
         {
             _channel = channel;
             _options = options ?? new TerminalOptions();
+            _terminalType = _options.TerminalType ?? string.Empty;
+            _columns = _options.Columns;
+            _rows = _options.Rows;
         }
 
         /// <summary>
@@ -77,9 +87,9 @@ namespace Surfus.Shell
                     new ChannelRequestPseudoTerminal(
                         _channel.ServerId,
                         true,
-                        _options.TerminalType,
-                        _options.Columns,
-                        _options.Rows,
+                        _terminalType,
+                        _columns,
+                        _rows,
                         _options.WidthPixels,
                         _options.HeightPixels,
                         _options.BuildTerminalModes()
@@ -102,9 +112,38 @@ namespace Surfus.Shell
                 throw new Exception("Terminal not opened.");
             }
 
-            await _channel
-                .SendMessageAsync(new ChannelRequestWindowChange(_channel.ServerId, columns, rows), cancellationToken)
-                .ConfigureAwait(false);
+            await _windowChangeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                ITerminalEventSink? sink;
+                lock (_recordingLock)
+                {
+                    sink = _eventSink;
+                }
+
+                await _channel
+                    .SendMessageWithPostSendAsync(
+                        new ChannelRequestWindowChange(_channel.ServerId, columns, rows),
+                        cancellationToken,
+                        () =>
+                        {
+                            if (TerminalRecordingEvent.IsValidDimension(columns) && TerminalRecordingEvent.IsValidDimension(rows))
+                            {
+                                lock (_recordingLock)
+                                {
+                                    _columns = columns;
+                                    _rows = rows;
+                                }
+                            }
+                            sink?.OnResize(columns, rows);
+                        }
+                    )
+                    .ConfigureAwait(false);
+            }
+            finally
+            {
+                _windowChangeLock.Release();
+            }
         }
 
         /// <summary>
@@ -113,8 +152,63 @@ namespace Surfus.Shell
         /// </summary>
         public async ValueTask DisposeAsync()
         {
+            ITerminalEventSink? sink;
+            lock (_recordingLock)
+            {
+                _disposed = true;
+                sink = _eventSink;
+                _eventSink = null;
+                _channel.Stdout.DataObserver = null;
+                _channel.Stderr.DataObserver = null;
+                _channel.Stdin.WriteObserver = null;
+            }
+            if (sink != null)
+            {
+                try
+                {
+                    sink.OnTerminalDisposed();
+                }
+                catch (Exception)
+                {
+                    // Finalizing a recording must not prevent channel cleanup.
+                }
+            }
+
             _terminalState = State.Closed;
             await _channel.DisposeAsync().ConfigureAwait(false);
+        }
+
+        internal bool TryAttachRecorder(ITerminalEventSink sink)
+        {
+            lock (_recordingLock)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (_eventSink != null)
+                {
+                    return false;
+                }
+                sink.Initialize(_terminalType, _columns, _rows);
+                _eventSink = sink;
+                _channel.Stdout.DataObserver = sink.OnOutput;
+                _channel.Stderr.DataObserver = sink.OnError;
+                _channel.Stdin.WriteObserver = sink.OnInput;
+                return true;
+            }
+        }
+
+        internal void DetachRecorder(ITerminalEventSink sink)
+        {
+            lock (_recordingLock)
+            {
+                if (!ReferenceEquals(_eventSink, sink))
+                {
+                    return;
+                }
+                _eventSink = null;
+                _channel.Stdout.DataObserver = null;
+                _channel.Stderr.DataObserver = null;
+                _channel.Stdin.WriteObserver = null;
+            }
         }
 
         internal enum State

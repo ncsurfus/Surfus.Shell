@@ -31,10 +31,21 @@ namespace Surfus.Shell
         // Serializes reads so concurrent readers cannot overwrite each other's partially consumed event.
         private readonly SemaphoreSlim _readLock = new(1, 1);
 
+        internal delegate void DataReadObserver(ReadOnlySpan<byte> data);
+
+        private DataReadObserver? _dataObserver;
+
         internal Func<int, CancellationToken, ValueTask>? OnConsumed { get; init; }
 
         // Runs before OnConsumed so callers can reject data before a stalled window adjustment blocks the read.
         internal Action<int>? OnRead { get; set; }
+
+        // Observes bytes handed to the consumer without replacing or buffering the stream.
+        internal DataReadObserver? DataObserver
+        {
+            get => Volatile.Read(ref _dataObserver);
+            set => Volatile.Write(ref _dataObserver, value);
+        }
 
         internal ChannelStream() { }
 
@@ -147,9 +158,7 @@ namespace Surfus.Shell
             _ = CreditDiscardedAsync(handler, (int)Math.Min(count, int.MaxValue));
         }
 
-        private static async Task CreditDiscardedAsync(
-            Func<int, CancellationToken, ValueTask> handler,
-            int count)
+        private static async Task CreditDiscardedAsync(Func<int, CancellationToken, ValueTask> handler, int count)
         {
             try
             {
@@ -207,6 +216,19 @@ namespace Surfus.Shell
                             _currentOffset = 0;
                             totalCopied = CopyLocked(buffer.Span);
                         }
+                    }
+                }
+
+                var dataObserver = DataObserver;
+                if (dataObserver != null)
+                {
+                    try
+                    {
+                        dataObserver(buffer.Span[..totalCopied]);
+                    }
+                    catch
+                    {
+                        // Observation must not fail a read after bytes were consumed from the stream.
                     }
                 }
 

@@ -16,9 +16,22 @@ namespace Surfus.Shell
         private readonly SshChannel _channel;
         private bool _closed;
 
+        internal delegate void DataWriteObserver(ReadOnlySpan<byte> data);
+
+        private DataWriteObserver? _writeObserver;
+        private readonly DataWriteObserver _observeWrite;
+
         internal ChannelInputStream(SshChannel channel)
         {
             _channel = channel;
+            _observeWrite = ObserveWrite;
+        }
+
+        // Observes bytes accepted by WriteAsync without replacing or buffering the stream.
+        internal DataWriteObserver? WriteObserver
+        {
+            get => Volatile.Read(ref _writeObserver);
+            set => Volatile.Write(ref _writeObserver, value);
         }
 
         public override bool CanRead => false;
@@ -44,7 +57,9 @@ namespace Surfus.Shell
                 return;
             }
 
-            await _channel.WriteDataAsync(new ReadOnlyMemory<byte>(buffer, offset, count), cancellationToken).ConfigureAwait(false);
+            await _channel
+                .WriteDataAsync(new ReadOnlyMemory<byte>(buffer, offset, count), cancellationToken, cancellationToken, _observeWrite)
+                .ConfigureAwait(false);
         }
 
         public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
@@ -58,7 +73,7 @@ namespace Surfus.Shell
                 return;
             }
 
-            await _channel.WriteDataAsync(buffer, cancellationToken).ConfigureAwait(false);
+            await _channel.WriteDataAsync(buffer, cancellationToken, cancellationToken, _observeWrite).ConfigureAwait(false);
         }
 
         internal Task WriteWithWriteCancellationAsync(
@@ -76,8 +91,10 @@ namespace Surfus.Shell
                 return Task.CompletedTask;
             }
 
-            return _channel.WriteDataAsync(buffer, cancellationToken, writeCancellationToken);
+            return _channel.WriteDataAsync(buffer, cancellationToken, writeCancellationToken, _observeWrite);
         }
+
+        private void ObserveWrite(ReadOnlySpan<byte> data) => WriteObserver?.Invoke(data);
 
         public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 

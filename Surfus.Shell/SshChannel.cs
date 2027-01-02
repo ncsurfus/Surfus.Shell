@@ -189,13 +189,19 @@ namespace Surfus.Shell
             await SendWhileOpenAsync(message, cancellationToken).ConfigureAwait(false);
         }
 
+        internal async Task SendMessageWithPostSendAsync(IClientMessage message, CancellationToken cancellationToken, Action afterSend)
+        {
+            await SendWhileOpenAsync(message, cancellationToken, cancellationToken, afterSend).ConfigureAwait(false);
+        }
+
         private Task SendWhileOpenAsync(IClientMessage message, CancellationToken cancellationToken) =>
             SendWhileOpenAsync(message, cancellationToken, cancellationToken);
 
         private async Task SendWhileOpenAsync(
             IClientMessage message,
             CancellationToken cancellationToken,
-            CancellationToken writeCancellationToken
+            CancellationToken writeCancellationToken,
+            Action? afterSend = null
         )
         {
             if (Volatile.Read(ref _closed) != 0)
@@ -211,9 +217,18 @@ namespace Surfus.Shell
                     throw new SshException("Channel closed.");
                 }
 
-                await Inbox
-                    .SendAsync(message, cancellationToken, writeCancellationToken)
-                    .ConfigureAwait(false);
+                await Inbox.SendAsync(message, cancellationToken, writeCancellationToken).ConfigureAwait(false);
+                if (afterSend != null)
+                {
+                    try
+                    {
+                        afterSend();
+                    }
+                    catch
+                    {
+                        // Observation must not fail an already-sent channel write.
+                    }
+                }
             }
             finally
             {
@@ -351,8 +366,7 @@ namespace Surfus.Shell
             ReleasePendingOpen();
         }
 
-        private Task SendCloseOnceAsync(CancellationToken cancellationToken) =>
-            SendCloseOnceAsync(cancellationToken, cancellationToken);
+        private Task SendCloseOnceAsync(CancellationToken cancellationToken) => SendCloseOnceAsync(cancellationToken, cancellationToken);
 
         private async Task SendCloseOnceAsync(CancellationToken cancellationToken, CancellationToken writeCancellationToken)
         {
@@ -369,9 +383,7 @@ namespace Surfus.Shell
                     return;
                 }
 
-                await Inbox
-                    .SendAsync(new ChannelClose(ServerId), cancellationToken, writeCancellationToken)
-                    .ConfigureAwait(false);
+                await Inbox.SendAsync(new ChannelClose(ServerId), cancellationToken, writeCancellationToken).ConfigureAwait(false);
                 Interlocked.Exchange(ref _closeSent, 1);
             }
             finally
@@ -487,7 +499,8 @@ namespace Surfus.Shell
         internal async Task WriteDataAsync(
             ReadOnlyMemory<byte> buffer,
             CancellationToken cancellationToken,
-            CancellationToken writeCancellationToken
+            CancellationToken writeCancellationToken,
+            ChannelInputStream.DataWriteObserver? inputObserver = null
         )
         {
             await _stdinWriteLock.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -544,7 +557,22 @@ namespace Surfus.Shell
                     try
                     {
                         var data = new ChannelData(ServerId, buffer.Slice(offset, claimed));
-                        await SendWhileOpenAsync(data, cancellationToken, writeCancellationToken).ConfigureAwait(false);
+                        var sentOffset = offset;
+                        Action? afterSend =
+                            inputObserver == null
+                                ? null
+                                : () =>
+                                {
+                                    try
+                                    {
+                                        inputObserver(buffer.Span.Slice(sentOffset, claimed));
+                                    }
+                                    catch
+                                    {
+                                        // Observation must not fail an already-sent channel write.
+                                    }
+                                };
+                        await SendWhileOpenAsync(data, cancellationToken, writeCancellationToken, afterSend).ConfigureAwait(false);
                     }
                     catch
                     {
