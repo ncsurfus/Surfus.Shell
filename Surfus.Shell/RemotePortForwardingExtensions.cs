@@ -18,7 +18,9 @@ namespace Surfus.Shell
         /// <param name="localHost">Local destination host for forwarded connections.</param>
         /// <param name="localPort">Local destination port for forwarded connections.</param>
         /// <param name="cancellationToken">Lifetime token for the forward.</param>
-        /// <param name="remoteAddress">Remote address to bind; defaults to loopback.</param>
+        /// <param name="remoteAddress">
+        /// Remote address to bind; defaults to loopback. An empty string binds all address families.
+        /// </param>
         public static Task<RemotePortForwarder> ForwardRemotePortAsync(
             this SshClient client,
             int remotePort,
@@ -43,9 +45,9 @@ namespace Surfus.Shell
             {
                 throw new ArgumentException("Local host must not be empty.", nameof(localHost));
             }
-            if (string.IsNullOrWhiteSpace(remoteAddress))
+            if (remoteAddress.Length > 0 && string.IsNullOrWhiteSpace(remoteAddress))
             {
-                throw new ArgumentException("Remote address must not be empty.", nameof(remoteAddress));
+                throw new ArgumentException("Remote address must be empty or a non-whitespace address.", nameof(remoteAddress));
             }
             return ForwardRemotePortCoreAsync(client, remotePort, localHost, (int)localPort, cancellationToken, remoteAddress);
         }

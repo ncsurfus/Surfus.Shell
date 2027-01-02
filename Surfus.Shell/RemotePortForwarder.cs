@@ -34,6 +34,14 @@ namespace Surfus.Shell
         private readonly object _connectionsLock = new();
         private readonly ConnectionTracker _trackedConnections = new();
         private IDisposable? _registration;
+
+        internal enum ForwardMatch
+        {
+            None,
+            Exact,
+            Fallback,
+        }
+
         private CancellationTokenRegistration _cancelRegistration;
         private int _state;
         private int _activeConnections;
@@ -301,7 +309,7 @@ namespace Surfus.Shell
                 return ValueTask.FromResult(true);
             }
 
-            if (!MatchesForward(addressConnected, connectedPort))
+            if (!ReferenceEquals(_client.ResolveRemoteForwardListener(addressConnected, connectedPort), this))
             {
                 return ValueTask.FromResult(false);
             }
@@ -320,25 +328,28 @@ namespace Surfus.Shell
             return ValueTask.FromResult(true);
         }
 
-        private bool MatchesForward(string addressConnected, uint portConnected)
+        internal ForwardMatch MatchForward(string addressConnected, uint portConnected)
         {
             if (State != ForwardState.Accepting || portConnected != Volatile.Read(ref _boundPort))
             {
-                return false;
+                return ForwardMatch.None;
             }
-            if (string.Equals(addressConnected, _requestedRemoteAddress, StringComparison.OrdinalIgnoreCase))
+            if (
+                string.Equals(addressConnected, _requestedRemoteAddress, StringComparison.OrdinalIgnoreCase)
+                || AddressesEqual(_requestedRemoteAddress, addressConnected)
+            )
             {
-                return true;
+                return ForwardMatch.Exact;
             }
             if (IsWildcardAddress(_requestedRemoteAddress))
             {
-                return MatchesWildcardFamily(_requestedRemoteAddress, addressConnected);
+                return MatchesWildcardFamily(_requestedRemoteAddress, addressConnected) ? ForwardMatch.Fallback : ForwardMatch.None;
             }
             if (_requestedRemoteAddress.Equals("localhost", StringComparison.OrdinalIgnoreCase))
             {
-                return IsLoopbackAddress(addressConnected);
+                return IsLoopbackAddress(addressConnected) ? ForwardMatch.Fallback : ForwardMatch.None;
             }
-            return AddressesEqual(_requestedRemoteAddress, addressConnected);
+            return ForwardMatch.None;
         }
 
         private static IPAddress? NormalizeAddress(string address)
@@ -352,6 +363,10 @@ namespace Surfus.Shell
 
         private static bool IsWildcardAddress(string address)
         {
+            if (address.Length == 0)
+            {
+                return true;
+            }
             var parsed = NormalizeAddress(address);
             return parsed != null && (parsed.Equals(IPAddress.Any) || parsed.Equals(IPAddress.IPv6Any));
         }
@@ -361,6 +376,10 @@ namespace Surfus.Shell
             if (!IPAddress.TryParse(connected, out var parsed))
             {
                 return false;
+            }
+            if (requested.Length == 0)
+            {
+                return true;
             }
             if (NormalizeAddress(requested)?.Equals(IPAddress.Any) == true)
             {
@@ -425,6 +444,7 @@ namespace Surfus.Shell
                         return;
                     }
 
+                    using var socketCleanup = token.Register(static state => ((TcpClient)state!).Dispose(), tcpClient);
                     if (token.IsCancellationRequested)
                     {
                         TryReject(open.SenderChannel, ChannelOpenFailure.AdministrativelyProhibited, "Forward was canceled.");
@@ -455,6 +475,10 @@ namespace Surfus.Shell
                         channel = null;
                         await rejectedChannel.DisposeAsync().ConfigureAwait(false);
                         TryReject(open.SenderChannel, ChannelOpenFailure.AdministrativelyProhibited, "Forwarded channel was not accepted.");
+                        return;
+                    }
+                    if (token.IsCancellationRequested)
+                    {
                         return;
                     }
 

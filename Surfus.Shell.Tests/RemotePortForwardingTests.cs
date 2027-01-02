@@ -618,6 +618,18 @@ public class RemotePortForwardingTests
         var cancelReader = new SpanReader(cancel.RequestData.Span);
         Assert.Equal("0.0.0.0", cancelReader.ReadUtf8String());
         Assert.Equal(2222u, cancelReader.ReadUInt32());
+
+        var emptyForward = RemotePortForwardingExtensions.CreateForwardRequest("", 0);
+        Assert.Equal("tcpip-forward".GetStringSize() + 1 + 4 + 4, emptyForward.GetPayloadSize());
+        var emptyForwardReader = new SpanReader(emptyForward.RequestData.Span);
+        Assert.Equal("", emptyForwardReader.ReadUtf8String());
+        Assert.Equal(0u, emptyForwardReader.ReadUInt32());
+
+        var emptyCancel = RemotePortForwardingExtensions.CreateCancelRequest("", 4444);
+        Assert.Equal("cancel-tcpip-forward".GetStringSize() + 1 + 4 + 4, emptyCancel.GetPayloadSize());
+        var emptyCancelReader = new SpanReader(emptyCancel.RequestData.Span);
+        Assert.Equal("", emptyCancelReader.ReadUtf8String());
+        Assert.Equal(4444u, emptyCancelReader.ReadUInt32());
     }
 
     [Fact]
@@ -630,7 +642,10 @@ public class RemotePortForwardingTests
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => client.ForwardRemotePortAsync(0, "127.0.0.1", 0, Timeout()));
         await Assert.ThrowsAsync<ArgumentException>(() => client.ForwardRemotePortAsync(0, "", 8080, Timeout()));
         await Assert.ThrowsAsync<ArgumentException>(() =>
-            client.ForwardRemotePortAsync(0, "127.0.0.1", 8080, Timeout(), remoteAddress: "")
+            client.ForwardRemotePortAsync(0, "127.0.0.1", 8080, Timeout(), remoteAddress: "   ")
+        );
+        await Assert.ThrowsAsync<ArgumentNullException>(() =>
+            client.ForwardRemotePortAsync(0, "127.0.0.1", 8080, Timeout(), remoteAddress: null!)
         );
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();

@@ -203,6 +203,53 @@ namespace Surfus.Shell
             }
         }
 
+        internal RemotePortForwarder? ResolveRemoteForwardListener(string addressConnected, uint portConnected)
+        {
+            RemotePortForwarder? exact = null;
+            RemotePortForwarder? fallback = null;
+            var exactAmbiguous = false;
+            var fallbackAmbiguous = false;
+            foreach (var handler in _messageHandlers)
+            {
+                if (handler is not RemotePortForwarder forwarder)
+                {
+                    continue;
+                }
+                switch (forwarder.MatchForward(addressConnected, portConnected))
+                {
+                    case RemotePortForwarder.ForwardMatch.Exact:
+                        if (exact != null)
+                        {
+                            exactAmbiguous = true;
+                        }
+                        else
+                        {
+                            exact = forwarder;
+                        }
+                        break;
+                    case RemotePortForwarder.ForwardMatch.Fallback:
+                        if (fallback != null)
+                        {
+                            fallbackAmbiguous = true;
+                        }
+                        else
+                        {
+                            fallback = forwarder;
+                        }
+                        break;
+                }
+            }
+            if (exactAmbiguous)
+            {
+                return null;
+            }
+            if (exact != null)
+            {
+                return exact;
+            }
+            return fallbackAmbiguous ? null : fallback;
+        }
+
         private void AddDisposable(IAsyncDisposable disposable)
         {
             lock (_disposablesLock)
