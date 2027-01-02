@@ -25,6 +25,12 @@ namespace Surfus.Shell
         /// <summary>
         /// Readable stream of the remote terminal output.
         /// </summary>
+        /// <remarks>
+        /// Direct reads from this stream bypass the buffered expect matcher used by
+        /// <see cref="SshTerminalExtensions.ExpectAsync"/> and <see cref="SshTerminalExtensions.ExpectRegexMatchAsync(SshTerminal, string, CancellationToken)"/>.
+        /// Do not overlap direct reads with expect calls or run concurrent readers on the same terminal: text already
+        /// buffered after a match is only returned by later expect calls, so mixing readers can reorder or lose output.
+        /// </remarks>
         public Stream StandardOutput => _channel.Stdout;
 
         /// <summary>

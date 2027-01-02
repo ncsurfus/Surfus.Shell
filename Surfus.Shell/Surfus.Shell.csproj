@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Library</OutputType>
-    <Version>2.1.0</Version>
+    <Version>2.2.0</Version>
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <GeneratePackageOnBuild>False</GeneratePackageOnBuild>
@@ -29,6 +29,7 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Surfus.Shell.Benchmarks" />
+    <InternalsVisibleTo Include="Surfus.Shell.Cisco" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Devolutions.BCryptPbkdf.Net" Version="2024.8.9" />

@@ -72,9 +72,7 @@ public class CiscoTerminalHardeningTests
         device.Greet();
         await using var terminal = new SshTerminal(channel);
 
-        await Assert.ThrowsAsync<SshRejectedEnable>(() =>
-            terminal.CiscoInitializeAndEnable(EnablePassword, Timeout())
-        );
+        await Assert.ThrowsAsync<SshRejectedEnable>(() => terminal.CiscoInitializeAndEnable(EnablePassword, Timeout()));
 
         Assert.DoesNotContain(EnablePassword, device.ReceivedLines);
         Assert.False(device.Privileged);
@@ -85,12 +83,12 @@ public class CiscoTerminalHardeningTests
     {
         var (channel, terminal) = CreateTerminal();
         await using var terminalCleanup = terminal;
-        channel.Stdout.Push(TestMessageFactory.CreateChannelData(Enumerable.Repeat((byte)'a', 200 * 1024).ToArray()));
+        channel.Stdout.Push(TestMessageFactory.CreateChannelData(Enumerable.Repeat((byte)'a', 132 * 1024).ToArray()));
         channel.Stdout.Push(TestMessageFactory.CreateChannelData("AFTER"u8.ToArray()));
 
         await Assert.ThrowsAsync<SshException>(() => terminal.ExpectAsync("NEVER", CancellationToken.None));
 
-        Assert.EndsWith("AFTER", await terminal.ExpectAsync("AFTER", CancellationToken.None));
+        Assert.Equal("AFTER", await terminal.ExpectAsync("AFTER", CancellationToken.None));
     }
 
     [Fact]
@@ -98,14 +96,12 @@ public class CiscoTerminalHardeningTests
     {
         var (channel, terminal) = CreateTerminal();
         await using var terminalCleanup = terminal;
-        channel.Stdout.Push(TestMessageFactory.CreateChannelData(Enumerable.Repeat((byte)'a', 200 * 1024).ToArray()));
+        channel.Stdout.Push(TestMessageFactory.CreateChannelData(Enumerable.Repeat((byte)'a', 132 * 1024).ToArray()));
         channel.Stdout.Push(TestMessageFactory.CreateChannelData("AFTER"u8.ToArray()));
 
-        await Assert.ThrowsAsync<SshException>(() =>
-            terminal.ExpectRegexMatchAsync("NEVER", CancellationToken.None)
-        );
+        await Assert.ThrowsAsync<SshException>(() => terminal.ExpectRegexMatchAsync("NEVER", CancellationToken.None));
 
-        Assert.EndsWith("AFTER", await terminal.ExpectAsync("AFTER", CancellationToken.None));
+        Assert.Equal("AFTER", await terminal.ExpectAsync("AFTER", CancellationToken.None));
     }
 
     [Theory]
@@ -118,9 +114,7 @@ public class CiscoTerminalHardeningTests
         device.Greet();
         await using var terminal = new SshTerminal(channel);
 
-        await Assert.ThrowsAsync<SshRejectedEnable>(() =>
-            terminal.CiscoInitializeAndEnable(password, Timeout())
-        );
+        await Assert.ThrowsAsync<SshRejectedEnable>(() => terminal.CiscoInitializeAndEnable(password, Timeout()));
 
         Assert.False(device.Privileged);
     }
@@ -156,13 +150,10 @@ public class CiscoTerminalHardeningTests
         device.Greet();
         await using var terminal = new SshTerminal(channel);
 
-        await Assert.ThrowsAsync<SshRejectedEnable>(() =>
-            terminal.CiscoInitializeAndEnable(EnablePassword, Timeout())
-        );
+        await Assert.ThrowsAsync<SshRejectedEnable>(() => terminal.CiscoInitializeAndEnable(EnablePassword, Timeout()));
     }
 
-    private static CancellationToken Timeout(int seconds = 5) =>
-        new CancellationTokenSource(TimeSpan.FromSeconds(seconds)).Token;
+    private static CancellationToken Timeout(int seconds = 5) => new CancellationTokenSource(TimeSpan.FromSeconds(seconds)).Token;
 
     private static (SshChannel Channel, SshTerminal Terminal) CreateTerminal()
     {
@@ -190,8 +181,7 @@ public class CiscoTerminalHardeningTests
         public string? EnableBannerInsteadOfPassword { get; init; }
         public byte[]? FloodInsteadOfResponse { get; init; }
         public List<string> ReceivedLines { get; } = new();
-        public TaskCompletionSource PasswordPromptSent { get; } =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource PasswordPromptSent { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public string Prompt => "Router" + (Privileged ? "#" : ">");
 
@@ -238,9 +228,7 @@ public class CiscoTerminalHardeningTests
                 _awaitingPassword = false;
                 if (FloodInsteadOfResponse != null)
                 {
-                    _channel.Stdout.Push(
-                        TestMessageFactory.CreateChannelData(FloodInsteadOfResponse, _channel.ClientId)
-                    );
+                    _channel.Stdout.Push(TestMessageFactory.CreateChannelData(FloodInsteadOfResponse, _channel.ClientId));
                     return;
                 }
 
