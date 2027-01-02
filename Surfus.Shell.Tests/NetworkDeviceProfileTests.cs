@@ -59,6 +59,18 @@ public class NetworkDeviceProfileTests
     }
 
     [Fact]
+    public async Task Initialize_InvalidTrailingPromptContextPattern_ThrowsArgumentException()
+    {
+        var channel = await TestChannelFactory.OpenChannelAsync();
+        _ = new FakeNetworkDevice(channel, FakeNetworkVendor.AristaEos);
+        await using var terminal = new SshTerminal(channel);
+
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            NetworkDeviceSession.InitializeAsync(terminal, new InvalidContextPatternProfile(), cancellationToken: Timeout())
+        );
+    }
+
+    [Fact]
     public async Task Initialize_ProfileWithoutPromptPatterns_ThrowsArgumentException()
     {
         var channel = await TestChannelFactory.OpenChannelAsync();
@@ -160,6 +172,14 @@ public class NetworkDeviceProfileTests
         public override IReadOnlyList<NetworkPromptPattern> PromptPatterns { get; } =
             new[] { new NetworkPromptPattern(NetworkDeviceMode.Privileged, PrivilegedPattern) };
         public override IReadOnlyList<string> CommandErrorPatterns { get; } = new[] { "[" };
+    }
+
+    private sealed class InvalidContextPatternProfile : NetworkDeviceProfile
+    {
+        public override string Name => "invalid-context-pattern";
+        public override IReadOnlyList<NetworkPromptPattern> PromptPatterns { get; } =
+            new[] { new NetworkPromptPattern(NetworkDeviceMode.Privileged, PrivilegedPattern) };
+        public override IReadOnlyList<string> TrailingPromptContextPatterns { get; } = new[] { "[" };
     }
 
     private sealed class MultilinePagingProfile : NetworkDeviceProfile

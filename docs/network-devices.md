@@ -43,8 +43,13 @@ var junos = await NetworkDeviceSession.InitializeAsync(terminal, new JuniperJuno
 | Profile | Name | Prompts | Enable | Paging suppression | Configuration |
 | --- | --- | --- | --- | --- | --- |
 | `CiscoIosProfile` | `cisco-ios` | `host>`, `host#`, `host(config...)#` | `enable` with password prompt | `terminal length 0`, `terminal pager 0` | `configure terminal` / `end` |
-| `AristaEosProfile` | `arista-eos` | `host>`, `host#`, `host(config...)#` | `enable` with password prompt | `terminal length 0` | `configure terminal` / `end` |
+| `AristaEosProfile` | `arista-eos` | `host>`, `host#`, `host(s1)#`, `host(config...)#`, `host(s1)(config...)#` | `enable` with password prompt | `terminal length 0` | `configure terminal` / `end` |
 | `JuniperJunosProfile` | `juniper-junos` | `user@host>` (reported as Privileged), `user@host#` | none | `set cli screen-length 0` | `configure` / `exit configuration-mode` |
+
+The Cisco IOS and Arista EOS profiles also report command authorization denials
+(`Command authorization failed.` and `% Authorization denied for command ...`) as command errors.
+The Junos profile strips trailing `[edit ...]` and `{master:0}` style prompt context lines from
+command output, so structured JSON or XML output remains directly parseable.
 
 The legacy `Surfus.Shell.Cisco` extension is unchanged, so existing `CiscoInitializeAndEnable` callers
 continue to work. `CiscoIosProfile` exposes equivalent prompt, enable, paging, and error handling through
@@ -135,7 +140,8 @@ with `RegexOptions.Multiline | RegexOptions.CultureInvariant`. Procedure command
 commands must be single-line text without control characters; the session sends a newline after each
 command. A profile may provide
 a `PasswordPromptPattern` on `NetworkEnableProcedure` when a device uses something other than a
-case-insensitive `Password:` prompt.
+case-insensitive `Password:` prompt. Override `TrailingPromptContextPatterns` when a platform emits
+recognized context lines immediately before prompts that should not remain in command output.
 
 ## Notes and limitations
 

@@ -16,7 +16,11 @@ public sealed class CiscoIosProfile : NetworkDeviceProfile
 
     private static readonly string[] PagingCommands = { "terminal length 0", "terminal pager 0" };
 
-    private static readonly string[] ErrorPatterns = { @"^[ \t]*%[ \t]*(?i:invalid|incomplete|ambiguous|unknown|error|bad)[^\r\n]*" };
+    private static readonly string[] ErrorPatterns =
+    {
+        @"^[ \t]*%[ \t]*(?i:invalid|incomplete|ambiguous|unknown|error|bad)[^\r\n]*",
+        @"^[ \t]*%?[ \t]*(?i:command authorization failed|authorization failed)\b[^\r\n]*",
+    };
 
     public override string Name => "cisco-ios";
 

@@ -58,21 +58,32 @@ namespace Surfus.Shell.Cisco
             };
         }
 
+        private const string PromptLinePattern = @"^\s?(?<fullPrompt>(?<hostname>[^>\#\s]+)((?<user>>)|(?<privileged>\#)))";
+
         private static async Task<Match> GetPromptAsync(this SshTerminal terminal, CancellationToken cancellationToken)
         {
             Match prompt;
             try
             {
                 await terminal.WriteLineAsync("ab cdef", cancellationToken);
-                await terminal.ExpectAsync("ab cdef", cancellationToken);
-                await terminal.WriteAsync("a bcdef", cancellationToken);
-                prompt = await terminal
+                var probe = await terminal
                     .ExpectRegexMatchAsync(
-                        @"^\s?(?<fullPrompt>(?<hostname>[^>\#\s]+)((?<user>>)|(?<privileged>\#)))\s*(?=a bcdef)",
+                        $@"^(?<echo>ab cdef)[ \t]*\r?$|{PromptLinePattern}[ \t]*\r?$",
                         RegexOptions.Multiline,
                         cancellationToken
                     )
                     .ConfigureAwait(false);
+                if (probe.Groups["echo"].Success)
+                {
+                    await terminal.WriteAsync("a bcdef", cancellationToken);
+                    prompt = await terminal
+                        .ExpectRegexMatchAsync($@"{PromptLinePattern}\s*(?=a bcdef)", RegexOptions.Multiline, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                else
+                {
+                    prompt = probe;
+                }
             }
             catch (OperationCanceledException)
             {
@@ -131,10 +142,12 @@ namespace Surfus.Shell.Cisco
             // Write enable password
             await terminal.WriteLineAsync(enablePassword, cancellationToken).ConfigureAwait(false);
 
-            // Skip an echoed copy of the password line first, since a password ending in '#' or '>' looks like a prompt.
-            var resultPattern = enablePassword.Length > 0
-                ? $"(?<echoed>{Regex.Escape(enablePassword)}\\r?$)|{PasswordOrPromptPattern}"
-                : PasswordOrPromptPattern;
+            // Skip a leading echoed password line, since a password ending in '#' or '>' looks like a prompt.
+            // A real prompt is separately framed on a following line.
+            var resultPattern =
+                enablePassword.Length > 0
+                    ? $@"\A(?<echoed>{Regex.Escape(enablePassword)}[ \t]*(?:\r\n|\r|\n))|(?<=\n){PasswordOrPromptPattern}"
+                    : PasswordOrPromptPattern;
 
             while (true)
             {

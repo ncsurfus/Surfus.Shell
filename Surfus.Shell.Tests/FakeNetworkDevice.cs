@@ -31,6 +31,7 @@ internal sealed class FakeNetworkDevice
     }
 
     public string Hostname { get; init; } = "Router";
+    public string? Supervisor { get; init; }
     public string Username { get; init; } = "admin";
     public string EnablePassword { get; init; } = "enable";
     public bool EchoCommands { get; init; } = true;
@@ -47,6 +48,7 @@ internal sealed class FakeNetworkDevice
     public List<string> ReceivedCommands { get; } = new();
     public int PasswordAttempts { get; private set; }
     public Dictionary<string, string> Responses { get; } = new(StringComparer.Ordinal);
+    public string? ResponseContext { get; set; }
     public Func<string, Task?>? HoldResponse { get; set; }
 
     public string CurrentPrompt
@@ -56,10 +58,11 @@ internal sealed class FakeNetworkDevice
             if (_vendor == FakeNetworkVendor.JuniperJunos)
                 return Username + "@" + Hostname + (Configuration ? "#" : ">");
 
+            var supervisor = string.IsNullOrEmpty(Supervisor) ? "" : $"({Supervisor})";
             if (Configuration)
-                return Hostname + (_configurationSubmode ? "(config-if)#" : "(config)#");
+                return Hostname + supervisor + (_configurationSubmode ? "(config-if)#" : "(config)#");
 
-            return Hostname + (Privileged ? "#" : ">");
+            return Hostname + supervisor + (Privileged ? "#" : ">");
         }
     }
 
@@ -264,7 +267,7 @@ internal sealed class FakeNetworkDevice
 
         if (Configuration && command.StartsWith("set ", StringComparison.Ordinal))
         {
-            Write("\r\n" + CurrentPrompt);
+            Write("\r\n[edit]\r\n" + CurrentPrompt);
             return;
         }
 
@@ -282,7 +285,8 @@ internal sealed class FakeNetworkDevice
     private void WriteResponse(string response)
     {
         var suffix = response.EndsWith('\n') ? "" : "\r\n";
-        Write("\r\n" + response + suffix + CurrentPrompt);
+        var context = ResponseContext == null ? "" : ResponseContext + "\r\n";
+        Write("\r\n" + response + suffix + context + CurrentPrompt);
     }
 
     private void Write(string text, int? chunkSizeOverride = null)

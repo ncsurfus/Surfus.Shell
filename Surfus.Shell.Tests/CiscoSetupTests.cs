@@ -1,8 +1,10 @@
+using System.Buffers.Binary;
 using System.Text;
 using Surfus.Shell.Cisco;
 using Surfus.Shell.Exceptions;
 using Surfus.Shell.Messages;
 using Surfus.Shell.Messages.Channel;
+using Surfus.Shell.Messages.Channel.Requests;
 
 namespace Surfus.Shell.Tests;
 
@@ -19,6 +21,7 @@ public class CiscoSetupTests
         private readonly object _gate = new();
         private readonly StringBuilder _line = new();
         private bool _awaitingPassword;
+        private bool? _terminalEcho;
 
         public FakeCiscoDevice(SshChannel channel)
         {
@@ -41,8 +44,19 @@ public class CiscoSetupTests
 
         public void Greet() => Write("\r\n" + Prompt);
 
+        private bool EchoEnabled => _terminalEcho ?? Echo;
+
         private Task OnSendAsync(IClientMessage message, CancellationToken cancellationToken)
         {
+            if (message is ChannelRequestPseudoTerminal pty && TryGetEchoMode(pty.TerminalModes.Span, out var echo))
+                _terminalEcho = echo;
+
+            if (message is ChannelRequestPseudoTerminal or ChannelRequestShell)
+            {
+                _ = TestChannelFactory.DeliverChannelMessageAsync(_channel, MessageType.SSH_MSG_CHANNEL_SUCCESS);
+                return Task.CompletedTask;
+            }
+
             if (message is not ChannelData data)
                 return Task.CompletedTask;
 
@@ -50,7 +64,7 @@ public class CiscoSetupTests
             lock (_gate)
             {
                 InputReceived.TrySetResult();
-                if (Echo)
+                if (EchoEnabled)
                     Write(text);
                 _line.Append(text);
                 while (TryTakeLine(out var command))
@@ -58,6 +72,28 @@ public class CiscoSetupTests
             }
 
             return Task.CompletedTask;
+        }
+
+        private static bool TryGetEchoMode(ReadOnlySpan<byte> modes, out bool echo)
+        {
+            var index = 0;
+            while (index < modes.Length)
+            {
+                var opcode = modes[index++];
+                if (opcode == 0 || index + 4 > modes.Length)
+                    break;
+
+                var value = BinaryPrimitives.ReadUInt32BigEndian(modes.Slice(index, 4));
+                index += 4;
+                if (opcode == 53)
+                {
+                    echo = value != 0;
+                    return true;
+                }
+            }
+
+            echo = true;
+            return false;
         }
 
         private bool TryTakeLine(out string command)
@@ -296,6 +332,23 @@ public class CiscoSetupTests
         cts.Cancel();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => init.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public async Task CiscoInitializeAndEnable_DiscoversPromptWithTerminalEchoDisabled()
+    {
+        var channel = await TestChannelFactory.OpenChannelAsync();
+        var device = new FakeCiscoDevice(channel);
+        await using var terminal = new SshTerminal(channel, new TerminalOptions { Echo = false });
+        await terminal.RequestAsync(Timeout());
+        device.Greet();
+
+        var cisco = await terminal.CiscoInitializeAndEnable(EnablePassword, Timeout());
+
+        Assert.True(device.Privileged);
+        Assert.Equal("Router", cisco.Name);
+        Assert.Equal("Router#", cisco.Prompt);
+        Assert.Equal(Surfus.Shell.Cisco.TerminalMode.Privileged, cisco.Mode);
     }
 
     [Fact]

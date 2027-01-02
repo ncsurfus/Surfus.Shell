@@ -45,4 +45,11 @@ public abstract class NetworkDeviceProfile
     /// Matching output makes <see cref="NetworkCommandResult.IsError"/> true.
     /// </summary>
     public virtual IReadOnlyList<string> CommandErrorPatterns => Array.Empty<string>();
+
+    /// <summary>
+    /// Regular expressions that match complete lines of prompt context, such as
+    /// edit or chassis status lines, that immediately precede a prompt. Trailing
+    /// context lines are removed from command output.
+    /// </summary>
+    public virtual IReadOnlyList<string> TrailingPromptContextPatterns => Array.Empty<string>();
 }

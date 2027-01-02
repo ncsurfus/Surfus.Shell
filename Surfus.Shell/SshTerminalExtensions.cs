@@ -304,7 +304,7 @@ namespace Surfus.Shell
             return result.Match;
         }
 
-        internal static async Task<(string Text, Match Match)> ExpectRegexMatchWithTextAsync(
+        internal static Task<(string Text, Match Match)> ExpectRegexMatchWithTextAsync(
             this SshTerminal terminal,
             string regexText,
             RegexOptions regexOptions,
@@ -317,6 +317,26 @@ namespace Surfus.Shell
             cancellationToken.ThrowIfCancellationRequested();
 
             var regex = new Regex(regexText, regexOptions, RegexMatchTimeout);
+            return terminal.ExpectMatchWithTextAsync(
+                text =>
+                {
+                    var match = regex.Match(text);
+                    return match.Success && (acceptMatch == null || acceptMatch(text, match)) ? match : null;
+                },
+                cancellationToken
+            );
+        }
+
+        internal static async Task<(string Text, Match Match)> ExpectMatchWithTextAsync(
+            this SshTerminal terminal,
+            Func<string, Match?> findMatch,
+            CancellationToken cancellationToken
+        )
+        {
+            ArgumentNullException.ThrowIfNull(terminal);
+            ArgumentNullException.ThrowIfNull(findMatch);
+            cancellationToken.ThrowIfCancellationRequested();
+
             var pending = GetPending(terminal);
             var decoded = new DecodedBuffer(pending.Take());
             var buf = new byte[ReadBufferSize];
@@ -327,8 +347,8 @@ namespace Surfus.Shell
                 while (true)
                 {
                     var text = decoded.Text;
-                    var match = regex.Match(text);
-                    if (match.Success && (acceptMatch == null || acceptMatch(text, match)))
+                    var match = findMatch(text);
+                    if (match is { Success: true })
                     {
                         var end = NormalizeMatchEnd(text, match.Index + match.Length);
                         if (end > MaxAccumulatedTextLength)

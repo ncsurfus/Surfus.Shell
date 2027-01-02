@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -18,6 +19,7 @@ public sealed class NetworkDeviceSession
     private readonly NetworkEnableProcedure? _enable;
     private readonly NetworkConfigurationProcedure? _configuration;
     private readonly string[] _pagingCommands;
+    private readonly Regex[] _trailingPromptContextRegexes;
     private readonly SemaphoreSlim _commandGate = new(1, 1);
     private NetworkDevicePrompt _prompt = null!;
     private bool _faulted;
@@ -37,6 +39,31 @@ public sealed class NetworkDeviceSession
             var command = pagingCommands[i];
             NetworkCommandText.Validate(command, nameof(profile));
             _pagingCommands[i] = command;
+        }
+
+        var contextPatterns = profile.TrailingPromptContextPatterns ?? Array.Empty<string>();
+        _trailingPromptContextRegexes = new Regex[contextPatterns.Count];
+        for (var i = 0; i < contextPatterns.Count; i++)
+        {
+            var pattern = contextPatterns[i];
+            if (string.IsNullOrWhiteSpace(pattern))
+                throw new ArgumentException(
+                    $"Profile '{profile.Name}' trailing prompt context patterns must be non-empty.",
+                    nameof(profile)
+                );
+
+            try
+            {
+                _trailingPromptContextRegexes[i] = new Regex(pattern, PromptMatcher.PromptOptions, TimeSpan.FromSeconds(5));
+            }
+            catch (ArgumentException ex)
+            {
+                throw new ArgumentException(
+                    $"Profile '{profile.Name}' has an invalid trailing prompt context pattern.",
+                    nameof(profile),
+                    ex
+                );
+            }
         }
     }
 
@@ -222,14 +249,21 @@ public sealed class NetworkDeviceSession
     private async Task<NetworkCommandResult> RunCommandCoreAsync(string command, CancellationToken cancellationToken)
     {
         string text;
-        Match match;
+        PromptMatch? match = null;
         try
         {
             await _terminal.WriteLineAsync(command, cancellationToken).ConfigureAwait(false);
-            (text, match) = await _terminal
-                .ExpectRegexMatchWithTextAsync(_matcher.PromptRegexText, PromptMatcher.PromptOptions, cancellationToken)
+            (text, _) = await _terminal
+                .ExpectMatchWithTextAsync(
+                    value =>
+                    {
+                        match = _matcher.MatchPrompt(value);
+                        return match?.Match;
+                    },
+                    cancellationToken
+                )
                 .ConfigureAwait(false);
-            _prompt = _matcher.RequirePrompt(match);
+            _prompt = _matcher.RequirePrompt(match!);
         }
         catch
         {
@@ -237,16 +271,24 @@ public sealed class NetworkDeviceSession
             throw;
         }
 
-        var output = NormalizeOutput(text.Substring(0, match.Index), command);
+        var output = NormalizeOutput(text.Substring(0, match!.Match.Index), command);
         return new NetworkCommandResult(command, output, _matcher.FindError(output));
     }
 
     private async Task<NetworkDevicePrompt> WaitForPromptAsync(CancellationToken cancellationToken)
     {
-        var match = await _terminal
-            .ExpectRegexMatchAsync(_matcher.PromptRegexText, PromptMatcher.PromptOptions, cancellationToken)
+        PromptMatch? match = null;
+        await _terminal
+            .ExpectMatchWithTextAsync(
+                value =>
+                {
+                    match = _matcher.MatchPrompt(value);
+                    return match?.Match;
+                },
+                cancellationToken
+            )
             .ConfigureAwait(false);
-        return _matcher.RequirePrompt(match);
+        return _matcher.RequirePrompt(match!);
     }
 
     private async Task<NetworkDevicePrompt> EnterPrivilegedModeCoreAsync(
@@ -300,20 +342,30 @@ public sealed class NetworkDeviceSession
     {
         try
         {
+            PromptMatch? match = null;
             await _terminal.WriteLineAsync(input, cancellationToken).ConfigureAwait(false);
-            var result = await _terminal
-                .ExpectRegexMatchWithTextAsync(
-                    _matcher.EnableRegexText,
-                    PromptMatcher.PromptOptions,
-                    cancellationToken,
-                    echoGuardPassword == null ? null : (text, match) => !IsLeadingEchoMatch(text, match, echoGuardPassword)
+            await _terminal
+                .ExpectMatchWithTextAsync(
+                    text =>
+                    {
+                        match = _matcher.MatchPrompt(
+                            text,
+                            includePasswordPrompt: true,
+                            acceptMatch: echoGuardPassword == null
+                                ? null
+                                : (value, candidate) => !IsLeadingEchoMatch(value, candidate, echoGuardPassword)
+                        );
+                        return match?.Match;
+                    },
+                    cancellationToken
                 )
                 .ConfigureAwait(false);
-            var prompt = _matcher.TryGetPrompt(result.Match);
-            if (prompt != null)
-                return prompt;
-            if (_matcher.IsPasswordPrompt(result.Match))
-                return null;
+            if (match != null)
+            {
+                if (match.IsPasswordPrompt)
+                    return null;
+                return _matcher.RequirePrompt(match);
+            }
             throw new NetworkDeviceException("Device output did not match an enable prompt or password prompt.");
         }
         catch
@@ -335,7 +387,7 @@ public sealed class NetworkDeviceSession
         return candidate.Length > 0 && password.StartsWith(candidate, StringComparison.Ordinal);
     }
 
-    private static string NormalizeOutput(string raw, string command)
+    private string NormalizeOutput(string raw, string command)
     {
         var text = raw.TrimStart('\r', '\n');
         var lineEnd = text.IndexOfAny(['\r', '\n']);
@@ -355,7 +407,32 @@ public sealed class NetworkDeviceSession
             return string.Empty;
         }
 
-        return text.Trim('\r', '\n');
+        return StripTrailingPromptContext(text.Trim('\r', '\n'));
+    }
+
+    private string StripTrailingPromptContext(string text)
+    {
+        while (text.Length > 0)
+        {
+            var lineStart = text.LastIndexOfAny(['\r', '\n']) + 1;
+            var line = text.Substring(lineStart);
+            var matched = false;
+            foreach (var regex in _trailingPromptContextRegexes)
+            {
+                if (regex.IsMatch(line))
+                {
+                    matched = true;
+                    break;
+                }
+            }
+
+            if (!matched)
+                break;
+
+            text = text.Substring(0, lineStart).TrimEnd('\r', '\n');
+        }
+
+        return text;
     }
 
     private void MarkFaulted() => _faulted = true;
