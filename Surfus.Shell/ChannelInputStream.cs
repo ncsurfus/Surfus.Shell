@@ -61,6 +61,24 @@ namespace Surfus.Shell
             await _channel.WriteDataAsync(buffer, cancellationToken).ConfigureAwait(false);
         }
 
+        internal Task WriteWithWriteCancellationAsync(
+            ReadOnlyMemory<byte> buffer,
+            CancellationToken cancellationToken,
+            CancellationToken writeCancellationToken
+        )
+        {
+            if (_closed)
+            {
+                throw new ObjectDisposedException(nameof(ChannelInputStream));
+            }
+            if (buffer.Length == 0)
+            {
+                return Task.CompletedTask;
+            }
+
+            return _channel.WriteDataAsync(buffer, cancellationToken, writeCancellationToken);
+        }
+
         public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
         public override void Flush() { }

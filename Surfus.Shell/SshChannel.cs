@@ -182,7 +182,14 @@ namespace Surfus.Shell
             await SendWhileOpenAsync(message, cancellationToken).ConfigureAwait(false);
         }
 
-        private async Task SendWhileOpenAsync(IClientMessage message, CancellationToken cancellationToken)
+        private Task SendWhileOpenAsync(IClientMessage message, CancellationToken cancellationToken) =>
+            SendWhileOpenAsync(message, cancellationToken, cancellationToken);
+
+        private async Task SendWhileOpenAsync(
+            IClientMessage message,
+            CancellationToken cancellationToken,
+            CancellationToken writeCancellationToken
+        )
         {
             if (Volatile.Read(ref _closed) != 0)
             {
@@ -197,7 +204,9 @@ namespace Surfus.Shell
                     throw new SshException("Channel closed.");
                 }
 
-                await Inbox.SendAsync(message, cancellationToken).ConfigureAwait(false);
+                await Inbox
+                    .SendAsync(message, cancellationToken, writeCancellationToken)
+                    .ConfigureAwait(false);
             }
             finally
             {
@@ -226,6 +235,19 @@ namespace Surfus.Shell
             catch
             {
                 // Best-effort: the connection may already be gone.
+            }
+        }
+
+        internal async ValueTask DisposeWithSafeCloseAsync()
+        {
+            CloseState(error: null, releaseBuffered: true);
+            try
+            {
+                await SendCloseOnceAsync(CancellationToken.None, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch
+            {
+                // The client may have shut down while the reciprocal close was pending.
             }
         }
 
@@ -277,10 +299,9 @@ namespace Surfus.Shell
 
         private async Task SendCloseInBackgroundAsync()
         {
-            using var cts = new CancellationTokenSource(CloseSendTimeout);
             try
             {
-                await SendCloseOnceAsync(cts.Token).ConfigureAwait(false);
+                await SendCloseOnceAsync(CancellationToken.None, CancellationToken.None).ConfigureAwait(false);
             }
             catch
             {
@@ -290,10 +311,11 @@ namespace Surfus.Shell
 
         private async Task CloseLateConfirmedChannelAsync(uint serverChannelId)
         {
-            using var cts = new CancellationTokenSource(CloseSendTimeout);
             try
             {
-                await Inbox.SendAsync(new ChannelClose(serverChannelId), cts.Token).ConfigureAwait(false);
+                await Inbox
+                    .SendAsync(new ChannelClose(serverChannelId), CancellationToken.None, CancellationToken.None)
+                    .ConfigureAwait(false);
             }
             catch
             {
@@ -322,7 +344,10 @@ namespace Surfus.Shell
             ReleasePendingOpen();
         }
 
-        private async Task SendCloseOnceAsync(CancellationToken cancellationToken)
+        private Task SendCloseOnceAsync(CancellationToken cancellationToken) =>
+            SendCloseOnceAsync(cancellationToken, cancellationToken);
+
+        private async Task SendCloseOnceAsync(CancellationToken cancellationToken, CancellationToken writeCancellationToken)
         {
             if (!_opened)
             {
@@ -337,7 +362,9 @@ namespace Surfus.Shell
                     return;
                 }
 
-                await Inbox.SendAsync(new ChannelClose(ServerId), cancellationToken).ConfigureAwait(false);
+                await Inbox
+                    .SendAsync(new ChannelClose(ServerId), cancellationToken, writeCancellationToken)
+                    .ConfigureAwait(false);
                 Interlocked.Exchange(ref _closeSent, 1);
             }
             finally
@@ -346,12 +373,19 @@ namespace Surfus.Shell
             }
         }
 
-        internal async Task OpenAsync(ChannelOpen openMessage, CancellationToken cancellationToken)
+        internal Task OpenAsync(ChannelOpen openMessage, CancellationToken cancellationToken) =>
+            OpenAsync(openMessage, cancellationToken, cancellationToken);
+
+        internal async Task OpenAsync(
+            ChannelOpen openMessage,
+            CancellationToken cancellationToken,
+            CancellationToken writeCancellationToken
+        )
         {
             // Refill the window after consuming half of the advertised initial window so a
             // WINDOW_ADJUST goes out before the peer's send window runs out, whatever size was chosen.
             WindowRefill = (int)Math.Clamp((long)openMessage.InitialWindowSize / 2, 1L, int.MaxValue);
-            await Inbox.SendAsync(openMessage, cancellationToken).ConfigureAwait(false);
+            await Inbox.SendAsync(openMessage, cancellationToken, writeCancellationToken).ConfigureAwait(false);
             try
             {
                 await _openTcs.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -381,7 +415,20 @@ namespace Surfus.Shell
             }
         }
 
-        internal async Task WriteDataAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
+        internal Task WriteDataAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken) =>
+            WriteDataAsync(buffer, cancellationToken, cancellationToken);
+
+        internal Task WriteStandardInputAsync(
+            ReadOnlyMemory<byte> buffer,
+            CancellationToken cancellationToken,
+            CancellationToken writeCancellationToken
+        ) => Stdin.WriteWithWriteCancellationAsync(buffer, cancellationToken, writeCancellationToken);
+
+        internal async Task WriteDataAsync(
+            ReadOnlyMemory<byte> buffer,
+            CancellationToken cancellationToken,
+            CancellationToken writeCancellationToken
+        )
         {
             await _stdinWriteLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
@@ -437,7 +484,7 @@ namespace Surfus.Shell
                     try
                     {
                         var data = new ChannelData(ServerId, buffer.Slice(offset, claimed));
-                        await SendWhileOpenAsync(data, cancellationToken).ConfigureAwait(false);
+                        await SendWhileOpenAsync(data, cancellationToken, writeCancellationToken).ConfigureAwait(false);
                     }
                     catch
                     {
@@ -549,8 +596,16 @@ namespace Surfus.Shell
                     }
 
                     case MessageType.SSH_MSG_CHANNEL_OPEN_FAILURE:
-                        FailChannel(new SshException("Server refused to open channel."));
+                    {
+                        uint? reasonCode = null;
+                        try
+                        {
+                            reasonCode = new ChannelOpenFailureView(payload).ReasonCode;
+                        }
+                        catch (Exception ex) when (ex is SshException or ArgumentException or IndexOutOfRangeException) { }
+                        FailChannel(new SshException("Server refused to open channel.", reasonCode));
                         return ValueTask.FromResult(false);
+                    }
 
                     case MessageType.SSH_MSG_CHANNEL_CLOSE:
                         FailChannel(new SshException("Channel closed before it was opened."));

@@ -9,5 +9,13 @@ namespace Surfus.Shell.Exceptions
 
         public SshException(string message, Exception innerException)
             : base(message, innerException) { }
+
+        internal SshException(string message, uint? channelOpenFailureReason)
+            : base(message)
+        {
+            ChannelOpenFailureReason = channelOpenFailureReason;
+        }
+
+        internal uint? ChannelOpenFailureReason { get; }
     }
 }

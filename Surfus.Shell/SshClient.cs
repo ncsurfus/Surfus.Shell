@@ -120,6 +120,7 @@ namespace Surfus.Shell
             if (handler is SshChannel channel)
             {
                 channel.ReplyDispatcher = _requestReplies;
+                channel.Inbox.OnSendWithWriteCancellation = WriteMessageWithWriteCancellationAsync;
             }
             bool alreadyNotified;
             Exception? notifiedError;
@@ -1054,7 +1055,14 @@ namespace Surfus.Shell
         /// <param name="openMessage">The channel open message (e.g., ChannelOpenSession, ChannelOpenDirectTcpIp).</param>
         /// <param name="cancellationToken">Cancellation token.</param>
         /// <returns>An opened SSH channel.</returns>
-        public async Task<SshChannel> OpenChannelAsync(ChannelOpen openMessage, CancellationToken cancellationToken)
+        public Task<SshChannel> OpenChannelAsync(ChannelOpen openMessage, CancellationToken cancellationToken) =>
+            OpenChannelAsync(openMessage, cancellationToken, cancellationToken);
+
+        internal async Task<SshChannel> OpenChannelAsync(
+            ChannelOpen openMessage,
+            CancellationToken cancellationToken,
+            CancellationToken writeCancellationToken
+        )
         {
             if (!IsAuthenticated)
             {
@@ -1068,7 +1076,7 @@ namespace Surfus.Shell
             try
             {
                 var message = openMessage with { SenderChannel = channel.ClientId };
-                await channel.OpenAsync(message, cancellationToken).ConfigureAwait(false);
+                await channel.OpenAsync(message, cancellationToken, writeCancellationToken).ConfigureAwait(false);
                 return channel;
             }
             catch
@@ -1259,6 +1267,12 @@ namespace Surfus.Shell
         /// <returns></returns>
         public Task WriteMessageAsync(IClientMessage message, CancellationToken cancellationToken) =>
             WriteMessageCoreAsync(message, cancellationToken, cancellationToken);
+
+        internal Task WriteMessageWithWriteCancellationAsync(
+            IClientMessage message,
+            CancellationToken cancellationToken,
+            CancellationToken writeCancellationToken
+        ) => WriteMessageCoreAsync(message, cancellationToken, writeCancellationToken);
 
         private async Task WriteMessageCoreAsync(
             IClientMessage message,
