@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Xml.Linq;
 using Surfus.Shell.Network;
 using Surfus.Shell.Network.Exceptions;
 
@@ -924,6 +926,262 @@ public class NetworkDeviceSessionTests
                 cts.Token
             )
         );
+    }
+
+    [Fact]
+    public async Task CiscoIos_RunCommand_CommandAuthorizationFailed_ReportsError()
+    {
+        var channel = await TestChannelFactory.OpenChannelAsync();
+        var device = new FakeNetworkDevice(channel, FakeNetworkVendor.CiscoIos) { Hostname = "core-sw.1", Privileged = true };
+        device.Responses["show run"] = "Command authorization failed.";
+        device.Responses["show version"] = "Cisco IOS 15.1";
+        device.Greet();
+        await using var terminal = new SshTerminal(channel);
+        var session = await NetworkDeviceSession.InitializeAsync(
+            terminal,
+            new CiscoIosProfile(),
+            new NetworkDeviceOptions { SuppressPaging = false },
+            Timeout()
+        );
+
+        var denied = await session.RunCommandAsync("show run", Timeout());
+        var ordinary = await session.RunCommandAsync("show version", Timeout());
+
+        Assert.True(denied.IsError);
+        Assert.False(denied.Succeeded);
+        Assert.Equal("Command authorization failed.", denied.Error);
+        Assert.False(ordinary.IsError);
+        Assert.True(ordinary.Succeeded);
+        Assert.Null(ordinary.Error);
+    }
+
+    [Fact]
+    public async Task AristaEos_RunCommand_AuthorizationDenied_ReportsError()
+    {
+        var channel = await TestChannelFactory.OpenChannelAsync();
+        var device = new FakeNetworkDevice(channel, FakeNetworkVendor.AristaEos) { Hostname = "leaf-1", Privileged = true };
+        device.Responses["commit"] = "% Authorization denied for command 'commit'";
+        device.Responses["show version"] = "Arista EOS 4.30";
+        device.Greet();
+        await using var terminal = new SshTerminal(channel);
+        var session = await NetworkDeviceSession.InitializeAsync(
+            terminal,
+            new AristaEosProfile(),
+            new NetworkDeviceOptions { SuppressPaging = false },
+            Timeout()
+        );
+
+        var denied = await session.RunCommandAsync("commit", Timeout());
+        var ordinary = await session.RunCommandAsync("show version", Timeout());
+
+        Assert.True(denied.IsError);
+        Assert.False(denied.Succeeded);
+        Assert.Equal("% Authorization denied for command 'commit'", denied.Error);
+        Assert.False(ordinary.IsError);
+        Assert.True(ordinary.Succeeded);
+        Assert.Null(ordinary.Error);
+    }
+
+    [Theory]
+    [InlineData("s1")]
+    [InlineData("s2")]
+    [InlineData("s2-standby")]
+    public async Task AristaEos_Initialize_SupervisorPrompt_CompletesCommandsAndConfiguration(string supervisor)
+    {
+        var channel = await TestChannelFactory.OpenChannelAsync();
+        var device = new FakeNetworkDevice(channel, FakeNetworkVendor.AristaEos)
+        {
+            Hostname = "switch",
+            Supervisor = supervisor,
+            Privileged = true,
+        };
+        device.Greet();
+        await using var terminal = new SshTerminal(channel);
+
+        var session = await NetworkDeviceSession.InitializeAsync(
+            terminal,
+            new AristaEosProfile(),
+            new NetworkDeviceOptions { SuppressPaging = false },
+            Timeout()
+        );
+
+        Assert.Equal(NetworkDeviceMode.Privileged, session.Mode);
+        Assert.Equal("switch", session.Hostname);
+        Assert.Equal($"switch({supervisor})#", session.Prompt.Text);
+
+        var result = await session.RunCommandAsync("show version", Timeout());
+        Assert.Equal("Arista EOS 4.30", result.Output);
+
+        var configPrompt = await session.EnterConfigurationModeAsync(Timeout());
+        Assert.Equal(NetworkDeviceMode.Configuration, configPrompt.Mode);
+        Assert.Equal($"switch({supervisor})(config)#", configPrompt.Text);
+        Assert.Equal("switch", configPrompt.Hostname);
+
+        var prompt = await session.ExitConfigurationModeAsync(Timeout());
+        Assert.Equal(NetworkDeviceMode.Privileged, prompt.Mode);
+        Assert.Equal($"switch({supervisor})#", prompt.Text);
+        Assert.Equal(new[] { "show version", "configure terminal", "end" }, device.ReceivedCommands);
+    }
+
+    [Fact]
+    public async Task AristaEos_Initialize_SupervisorUserPrompt_EntersPrivilegedMode()
+    {
+        var channel = await TestChannelFactory.OpenChannelAsync();
+        var device = new FakeNetworkDevice(channel, FakeNetworkVendor.AristaEos) { Hostname = "switch", Supervisor = "s1" };
+        device.Greet();
+        await using var terminal = new SshTerminal(channel);
+
+        var session = await NetworkDeviceSession.InitializeAsync(
+            terminal,
+            new AristaEosProfile(),
+            new NetworkDeviceOptions { EnablePassword = "enable", SuppressPaging = false },
+            Timeout()
+        );
+
+        Assert.Equal(NetworkDeviceMode.Privileged, session.Mode);
+        Assert.Equal("switch", session.Hostname);
+        Assert.Equal("switch(s1)#", session.Prompt.Text);
+    }
+
+    [Theory]
+    [InlineData("{\"ok\":true,\"items\":[1,2]}", "[edit]")]
+    [InlineData("{\"ok\":true,\"context\":\"[edit]\"}", "[edit system]")]
+    [InlineData("<reply><ok/></reply>", "{master:0}")]
+    public async Task Junos_RunCommand_StructuredOutputWithTrailingContext_ParsesDirectly(string payload, string context)
+    {
+        var channel = await TestChannelFactory.OpenChannelAsync();
+        var device = new FakeNetworkDevice(channel, FakeNetworkVendor.JuniperJunos) { Hostname = "router-1", Username = "admin" };
+        device.Responses["show structured"] = payload;
+        device.ResponseContext = context;
+        device.Greet();
+        await using var terminal = new SshTerminal(channel);
+        var session = await NetworkDeviceSession.InitializeAsync(
+            terminal,
+            new JuniperJunosProfile(),
+            new NetworkDeviceOptions { SuppressPaging = false },
+            Timeout()
+        );
+
+        var result = await session.RunCommandAsync("show structured", Timeout());
+
+        Assert.Equal(payload, result.Output);
+        Assert.False(result.IsError);
+        if (payload.StartsWith('<'))
+            XDocument.Parse(result.Output);
+        else
+            using (JsonDocument.Parse(result.Output)) { }
+    }
+
+    [Fact]
+    public async Task Junos_RunCommand_TrailingContextStripping_PreservesUnrelatedPayload()
+    {
+        const string payload = "line1\r\n[edit]\r\n{\"master\":0}";
+        var channel = await TestChannelFactory.OpenChannelAsync();
+        var device = new FakeNetworkDevice(channel, FakeNetworkVendor.JuniperJunos) { Hostname = "router-1", Username = "admin" };
+        device.Responses["show text"] = payload;
+        device.ResponseContext = "{master:0}";
+        device.Greet();
+        await using var terminal = new SshTerminal(channel);
+        var session = await NetworkDeviceSession.InitializeAsync(
+            terminal,
+            new JuniperJunosProfile(),
+            new NetworkDeviceOptions { SuppressPaging = false },
+            Timeout()
+        );
+
+        var result = await session.RunCommandAsync("show text", Timeout());
+
+        Assert.Equal(payload, result.Output);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CiscoIos_Initialize_PasswordMatchingPromptText_SucceedsAcrossEchoModes(bool echoPasswords)
+    {
+        var channel = await TestChannelFactory.OpenChannelAsync();
+        var device = new FakeNetworkDevice(channel, FakeNetworkVendor.CiscoIos)
+        {
+            Hostname = "Router",
+            EnablePassword = "Router#",
+            EchoPasswords = echoPasswords,
+        };
+        device.Greet();
+        await using var terminal = new SshTerminal(channel);
+
+        var session = await NetworkDeviceSession.InitializeAsync(
+            terminal,
+            new CiscoIosProfile(),
+            new NetworkDeviceOptions { EnablePassword = "Router#", SuppressPaging = false },
+            Timeout()
+        );
+
+        Assert.Equal(NetworkDeviceMode.Privileged, session.Mode);
+        Assert.Equal("Router#", session.Prompt.Text);
+        Assert.Equal(1, device.PasswordAttempts);
+    }
+
+    [Fact]
+    public async Task Initialize_CustomPromptPatternsWithNumberedBackreference_MatchOriginalInput()
+    {
+        var channel = await TestChannelFactory.OpenChannelAsync();
+        var device = new FakeNetworkDevice(channel, FakeNetworkVendor.AristaEos) { Hostname = "aa" };
+        device.Greet();
+        await using var terminal = new SshTerminal(channel);
+
+        var session = await NetworkDeviceSession.InitializeAsync(
+            terminal,
+            new NumberedBackreferenceProfile(),
+            new NetworkDeviceOptions { SuppressPaging = false },
+            Timeout(2)
+        );
+
+        Assert.Equal(NetworkDeviceMode.User, session.Mode);
+        Assert.Equal("aa", session.Hostname);
+        Assert.Equal("aa>", session.Prompt.Text);
+    }
+
+    [Fact]
+    public async Task Initialize_CustomPromptPatternWithLookbehind_PreservesOriginalContext()
+    {
+        var channel = await TestChannelFactory.OpenChannelAsync();
+        var device = new FakeNetworkDevice(channel, FakeNetworkVendor.AristaEos) { Hostname = "router-1", Privileged = true };
+        device.Greet();
+        await using var terminal = new SshTerminal(channel);
+
+        var session = await NetworkDeviceSession.InitializeAsync(
+            terminal,
+            new LookbehindPromptProfile(),
+            new NetworkDeviceOptions { SuppressPaging = false },
+            Timeout(2)
+        );
+
+        Assert.Equal(NetworkDeviceMode.Privileged, session.Mode);
+        Assert.Equal("router-1", session.Hostname);
+        Assert.Equal("router-1#", session.Prompt.Text);
+    }
+
+    private sealed class NumberedBackreferenceProfile : NetworkDeviceProfile
+    {
+        public override string Name => "numbered-backref";
+
+        public override IReadOnlyList<NetworkPromptPattern> PromptPatterns { get; } =
+            new[]
+            {
+                new NetworkPromptPattern(NetworkDeviceMode.Privileged, @"^[ \t]*(?<prompt>(?<hostname>[^\s()>#]+)(#))[ \t]*\r?$"),
+                new NetworkPromptPattern(NetworkDeviceMode.User, @"^[ \t]*(?<prompt>(?<hostname>([a-z])\1)>)[ \t]*\r?$"),
+            };
+    }
+
+    private sealed class LookbehindPromptProfile : NetworkDeviceProfile
+    {
+        public override string Name => "lookbehind-prompt";
+
+        public override IReadOnlyList<NetworkPromptPattern> PromptPatterns { get; } =
+            new[]
+            {
+                new NetworkPromptPattern(NetworkDeviceMode.Privileged, @"(?<=\n)^[ \t]*(?<prompt>(?<hostname>[^\s()>#]+)#)[ \t]*\r?$"),
+            };
     }
 
     private sealed class CustomProfile : NetworkDeviceProfile

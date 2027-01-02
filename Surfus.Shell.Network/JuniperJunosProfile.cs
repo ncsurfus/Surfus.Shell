@@ -25,9 +25,17 @@ public sealed class JuniperJunosProfile : NetworkDeviceProfile
         @"^[ \t]*missing mandatory statement[^\r\n]*",
     };
 
+    private static readonly string[] ContextPatterns =
+    {
+        @"^[ \t]*\[edit(?:[ \t][^\]\r\n]*)?\][ \t]*$",
+        @"^[ \t]*\{(?:master|backup|primary|secondary)(?::[^:{}\r\n]*)?\}[ \t]*$",
+    };
+
     public override string Name => "juniper-junos";
 
     public override IReadOnlyList<NetworkPromptPattern> PromptPatterns => Prompts;
+
+    public override IReadOnlyList<string> TrailingPromptContextPatterns => ContextPatterns;
 
     public override NetworkConfigurationProcedure? ConfigurationProcedure { get; } = new("configure", "exit configuration-mode");
 

@@ -142,6 +142,29 @@ public class CiscoTerminalHardeningTests
         Assert.Equal("Router", cisco.Name);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CiscoInitializeAndEnable_PasswordMatchingPromptAcrossEchoModes_EntersPrivileged(bool echoPassword)
+    {
+        var channel = await TestChannelFactory.OpenChannelAsync();
+        var device = new FakeDevice(channel)
+        {
+            EnablePasswordValue = "Router#",
+            EchoPassword = echoPassword,
+            EchoCommands = true,
+        };
+        device.Greet();
+        await using var terminal = new SshTerminal(channel);
+
+        var cisco = await terminal.CiscoInitializeAndEnable("Router#", Timeout());
+
+        Assert.True(device.Privileged);
+        Assert.Equal(Surfus.Shell.Cisco.TerminalMode.Privileged, cisco.Mode);
+        Assert.Equal("Router#", cisco.Prompt);
+        Assert.Equal("Router", cisco.Name);
+    }
+
     [Fact]
     public async Task CiscoInitializeAndEnable_NoPasswordPromptRefusal_ThrowsRejectedEnable()
     {

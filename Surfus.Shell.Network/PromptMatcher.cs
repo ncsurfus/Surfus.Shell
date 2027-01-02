@@ -1,7 +1,6 @@
 using System;
 using System.Diagnostics;
 using System.Linq;
-using System.Text;
 using System.Text.RegularExpressions;
 using Surfus.Shell.Network.Exceptions;
 
@@ -15,8 +14,6 @@ internal sealed class PromptMatcher
 
     private readonly PromptPatternEntry[] _patterns;
     private readonly Regex[] _errorRegexes;
-    private readonly string _promptRegexText;
-    private readonly string? _enableRegexText;
     private readonly Regex? _enablePasswordRegex;
 
     public PromptMatcher(NetworkDeviceProfile profile)
@@ -33,10 +30,8 @@ internal sealed class PromptMatcher
         for (var i = 0; i < patterns.Count; i++)
         {
             var pattern = patterns[i] ?? throw new ArgumentException($"Profile '{name}' prompt patterns cannot be null.", nameof(profile));
-            _patterns[i] = new PromptPatternEntry(pattern, pattern.CompiledRegex);
+            _patterns[i] = new PromptPatternEntry(pattern, EndAnchored(pattern.Pattern));
         }
-
-        _promptRegexText = BuildRegex(null);
 
         var enable = profile.EnableProcedure;
         if (enable != null)
@@ -47,8 +42,7 @@ internal sealed class PromptMatcher
                     nameof(profile)
                 );
 
-            _enablePasswordRegex = enable.PasswordPromptRegex;
-            _enableRegexText = BuildRegex(enable.PasswordPromptPattern);
+            _enablePasswordRegex = EndAnchored(enable.PasswordPromptPattern);
         }
 
         if (profile.ConfigurationProcedure != null && !_patterns.Any(entry => entry.Pattern.Mode == NetworkDeviceMode.Configuration))
@@ -82,52 +76,49 @@ internal sealed class PromptMatcher
         }
     }
 
-    public string PromptRegexText => _promptRegexText;
-
-    public string EnableRegexText =>
-        _enableRegexText ?? throw new InvalidOperationException("Profile does not define an enable procedure.");
-
-    public NetworkDevicePrompt? TryGetPrompt(Match match)
+    public PromptMatch? MatchPrompt(string text, bool includePasswordPrompt = false, Func<string, Match, bool>? acceptMatch = null)
     {
+        PromptMatch? best = null;
+        var bestIndex = int.MaxValue;
+        var bestOrder = int.MaxValue;
+
         try
         {
-            foreach (var entry in _patterns)
-            {
-                var patternMatch = entry.Regex.Match(match.Value);
-                if (IsFullMatch(patternMatch, match.Value))
-                {
-                    return new NetworkDevicePrompt(
-                        patternMatch.Groups["prompt"].Value,
-                        patternMatch.Groups["hostname"].Value,
-                        entry.Pattern.Mode
-                    );
-                }
-            }
+            for (var i = 0; i < _patterns.Length; i++)
+                Consider(_patterns[i].Regex.Match(text), _patterns[i].Pattern, i);
 
-            return null;
+            if (includePasswordPrompt && _enablePasswordRegex != null)
+                Consider(_enablePasswordRegex.Match(text), null, _patterns.Length);
         }
         catch (RegexMatchTimeoutException)
         {
             throw new NetworkDeviceException("Timed out while matching device prompt output.");
         }
+
+        if (best != null && acceptMatch != null && !acceptMatch(text, best.Match))
+            return null;
+
+        return best;
+
+        void Consider(Match match, NetworkPromptPattern? pattern, int order)
+        {
+            if (!match.Success)
+                return;
+            if (match.Index > bestIndex || (match.Index == bestIndex && order >= bestOrder))
+                return;
+
+            best = new PromptMatch(match, pattern);
+            bestIndex = match.Index;
+            bestOrder = order;
+        }
     }
 
-    public NetworkDevicePrompt RequirePrompt(Match match) =>
-        TryGetPrompt(match) ?? throw new NetworkDeviceException("Device output matched a prompt pattern without a prompt value.");
-
-    public bool IsPasswordPrompt(Match match)
+    public NetworkDevicePrompt RequirePrompt(PromptMatch match)
     {
-        if (_enablePasswordRegex == null)
-            return false;
+        if (match.IsPasswordPrompt)
+            throw new NetworkDeviceException("Device output matched a prompt pattern without a prompt value.");
 
-        try
-        {
-            return IsFullMatch(_enablePasswordRegex.Match(match.Value), match.Value);
-        }
-        catch (RegexMatchTimeoutException)
-        {
-            throw new NetworkDeviceException("Timed out while matching device password prompt output.");
-        }
+        return new NetworkDevicePrompt(match.Match.Groups["prompt"].Value, match.Match.Groups["hostname"].Value, match.Pattern!.Mode);
     }
 
     public string? FindError(string output)
@@ -160,25 +151,22 @@ internal sealed class PromptMatcher
         return matched;
     }
 
-    private string BuildRegex(string? passwordPromptPattern)
+    private static Regex EndAnchored(string pattern)
     {
-        var builder = new StringBuilder();
-        builder.Append("(?:");
-        for (var i = 0; i < _patterns.Length; i++)
+        try
         {
-            if (i > 0)
-                builder.Append('|');
-            builder.Append("(?:").Append(_patterns[i].Pattern.Pattern).Append(")");
+            return new Regex($"(?:{pattern})(?=\\z)", PromptOptions, RegexTimeout);
         }
-
-        if (passwordPromptPattern != null)
-            builder.Append("|(?:").Append(passwordPromptPattern).Append(")");
-
-        builder.Append(")(?=\\z)");
-        return builder.ToString();
+        catch (ArgumentException ex)
+        {
+            throw new ArgumentException("Prompt pattern is not a valid regular expression.", nameof(pattern), ex);
+        }
     }
 
-    private static bool IsFullMatch(Match match, string value) => match.Success && match.Index == 0 && match.Length == value.Length;
-
     private sealed record PromptPatternEntry(NetworkPromptPattern Pattern, Regex Regex);
+}
+
+internal sealed record PromptMatch(Match Match, NetworkPromptPattern? Pattern)
+{
+    public bool IsPasswordPrompt => Pattern is null;
 }
