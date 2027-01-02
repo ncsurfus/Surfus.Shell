@@ -1,12 +1,14 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Diagnostics;
 using System.IO;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Surfus.Shell.Authentication;
+using Surfus.Shell.Diagnostics;
 using Surfus.Shell.Exceptions;
 using Surfus.Shell.MessageViews;
 using Surfus.Shell.Messages;
@@ -592,6 +594,8 @@ namespace Surfus.Shell
 
             using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, closeToken);
             var connectToken = connectCts.Token;
+            var callerActivity = SshTelemetry.CaptureCallerActivity();
+            using var telemetry = SshTelemetry.Start(SshOperation.Connect);
             SshKeyExchanger? keyExchanger = null;
             Task? keyExchangeTask = null;
             try
@@ -648,7 +652,10 @@ namespace Surfus.Shell
 
                 AddDisposable((IAsyncDisposable)RegisterMessageHandler(keyExchanger));
 
-                keyExchangeTask = keyExchanger.HandleKeyExchangeAsync(connectToken, closeToken, OnKeyExchangeFailed);
+                using (SshTelemetry.WithoutActivity(callerActivity))
+                {
+                    keyExchangeTask = keyExchanger.HandleKeyExchangeAsync(connectToken, closeToken, OnKeyExchangeFailed);
+                }
                 await keyExchanger.Ready.ConfigureAwait(false);
 
                 lock (_lifecycleLock)
@@ -657,7 +664,10 @@ namespace Surfus.Shell
                     {
                         throw new OperationCanceledException("The connection attempt was cancelled.", connectToken);
                     }
-                    _readLoop = ReadLoopAsync();
+                    using (SshTelemetry.WithoutActivity(callerActivity))
+                    {
+                        _readLoop = ReadLoopAsync();
+                    }
                 }
 
                 await keyExchanger.InitialKeyExchangeComplete.ConfigureAwait(false);
@@ -669,9 +679,11 @@ namespace Surfus.Shell
                     }
                     _sshClientState = State.Connected;
                 }
+                telemetry.Succeed();
             }
             catch (Exception ex)
             {
+                telemetry.Fail(ex);
                 lock (_lifecycleLock)
                 {
                     if (_sshClientState == State.Connecting)
@@ -800,13 +812,21 @@ namespace Surfus.Shell
         /// <param name="cancellationToken">The cancellation token used to cancel the connection request</param>
         /// <returns>A task representing the state of the connection attempt</returns>
         public Task AuthenticateAsync(string username, string password, CancellationToken cancellationToken) =>
-            AuthenticateCoreAsync((auth, token) => auth.LoginAsync(username, new PasswordAuth(password), token), cancellationToken);
+            AuthenticateCoreAsync(
+                (auth, token) => auth.LoginAsync(username, new PasswordAuth(password), token),
+                "password",
+                cancellationToken
+            );
 
         /// <summary>
         /// AuthenticateAsync authenticates to the SSH server with the specified username and authentication method.
         /// </summary>
         public Task AuthenticateAsync(string username, IAuthMethod authMethod, CancellationToken cancellationToken) =>
-            AuthenticateCoreAsync((auth, token) => auth.LoginAsync(username, authMethod, token), cancellationToken);
+            AuthenticateCoreAsync(
+                (auth, token) => auth.LoginAsync(username, authMethod, token),
+                SshTelemetry.ClassifyAuthMethod(authMethod),
+                cancellationToken
+            );
 
         /// <summary>
         /// AuthenticateAsync authenticates to the SSH server by trying the specified methods in order
@@ -814,7 +834,7 @@ namespace Surfus.Shell
         /// if none succeeds, the last method's failure is thrown.
         /// </summary>
         public Task AuthenticateAsync(string username, IReadOnlyList<IAuthMethod> methods, CancellationToken cancellationToken) =>
-            AuthenticateCoreAsync((auth, token) => auth.LoginAsync(username, methods, token), cancellationToken);
+            AuthenticateCoreAsync((auth, token) => auth.LoginAsync(username, methods, token), null, cancellationToken);
 
         /// <summary>
         /// AuthenticateAsync authenticates to the SSH server with the specific username and interactive login callback.
@@ -830,6 +850,7 @@ namespace Surfus.Shell
         ) =>
             AuthenticateCoreAsync(
                 (auth, token) => auth.LoginAsync(username, new KeyboardInteractiveAuth(interactiveResponse), token),
+                "keyboard-interactive",
                 cancellationToken
             );
 
@@ -849,6 +870,7 @@ namespace Surfus.Shell
             ArgumentNullException.ThrowIfNull(interactiveResponse);
             return AuthenticateCoreAsync(
                 (auth, token) => auth.LoginAsync(username, new KeyboardInteractiveAuth(interactiveResponse), token),
+                "keyboard-interactive",
                 cancellationToken
             );
         }
@@ -875,6 +897,7 @@ namespace Surfus.Shell
                     }
                     await auth.LoginAsync(username, methods, token).ConfigureAwait(false);
                 },
+                "agent",
                 cancellationToken
             );
 
@@ -886,10 +909,15 @@ namespace Surfus.Shell
         /// <param name="key">The agent key to authenticate with</param>
         /// <param name="cancellationToken">The cancellation token used to cancel the connection request</param>
         public Task AuthenticateAsync(string username, SshAgentClient agent, SshAgentKey key, CancellationToken cancellationToken) =>
-            AuthenticateCoreAsync((auth, token) => auth.LoginAsync(username, new AgentAuth(agent, key), token), cancellationToken);
+            AuthenticateCoreAsync(
+                (auth, token) => auth.LoginAsync(username, new AgentAuth(agent, key), token),
+                "agent",
+                cancellationToken
+            );
 
         private async Task AuthenticateCoreAsync(
             Func<SshAuthentication, CancellationToken, Task> authenticate,
+            string? authMethod,
             CancellationToken cancellationToken
         )
         {
@@ -901,15 +929,26 @@ namespace Surfus.Shell
             {
                 throw new SshException($"The {nameof(SshClient)} is already authenticating.");
             }
+            var callerActivity = SshTelemetry.CaptureCallerActivity();
+            using var telemetry = SshTelemetry.Start(SshOperation.Authenticate, authMethod);
+            SshAuthentication? auth = null;
             try
             {
                 if (!IsReadyToAuthenticate)
                 {
                     ThrowOnInvalidState();
                 }
-                var auth = GetOrCreateAuthentication();
+                auth = GetOrCreateAuthentication();
+                if (authMethod == null)
+                {
+                    auth.CaptureAuthCategory = telemetry.IsEnabled;
+                }
                 using var _ = RegisterMessageHandler(auth);
                 await authenticate(auth, cancellationToken).ConfigureAwait(false);
+                if (authMethod == null && telemetry.IsEnabled && auth.ValidatedAuthMethodCategory is { } category)
+                {
+                    telemetry.SetAuthMethod(category);
+                }
                 var authenticated = false;
                 lock (_lifecycleLock)
                 {
@@ -921,11 +960,29 @@ namespace Surfus.Shell
                 }
                 if (authenticated)
                 {
-                    StartKeepAlive();
+                    using (SshTelemetry.WithoutActivity(callerActivity))
+                    {
+                        StartKeepAlive();
+                    }
+                    telemetry.Succeed();
                 }
+                else
+                {
+                    telemetry.Fail("other");
+                }
+            }
+            catch (Exception ex)
+            {
+                if (authMethod == null && telemetry.IsEnabled && auth?.ValidatedAuthMethodCategory is { } category)
+                {
+                    telemetry.SetAuthMethod(category);
+                }
+                telemetry.Fail(ex);
+                throw;
             }
             finally
             {
+                auth?.ClearAuthTelemetryState();
                 Interlocked.Exchange(ref _authenticating, 0);
             }
         }
