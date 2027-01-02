@@ -86,6 +86,10 @@ namespace Surfus.Shell
 
         private readonly RequestReplyDispatcher _requestReplies;
 
+        private const int MaxPendingUnclaimedChannelCloses = 8;
+        private readonly object _unclaimedChannelCloseLock = new();
+        private readonly HashSet<uint> _pendingUnclaimedChannelCloses = new();
+
         private const int MaxPendingGlobalRequests = 64;
         private static readonly TimeSpan AbandonedGlobalRequestTimeout = TimeSpan.FromSeconds(5);
 
@@ -221,7 +225,7 @@ namespace Surfus.Shell
             {
                 channel.ReplyDispatcher = _requestReplies;
                 channel.Inbox.OnSendWithWriteCancellation = WriteMessageWithWriteCancellationAsync;
-                channel.OnAbandonedOpenCleanupExpired = Close;
+                channel.OnLateOpenConfirmation = CloseUnclaimedConfirmedChannel;
             }
             bool alreadyNotified;
             Exception? notifiedError;
@@ -1907,7 +1911,7 @@ namespace Surfus.Shell
             {
                 if (channel.PendingOpenCanceled)
                 {
-                    // Handler stays registered to close a late OPEN_CONFIRMATION; release happens then or on teardown.
+                    // Handler stays registered until a late confirmation, the cleanup deadline, or client teardown releases it.
                     throw;
                 }
                 try
@@ -1943,15 +1947,62 @@ namespace Surfus.Shell
 
         internal void RejectIncomingChannel(uint serverChannelId, uint reasonCode, string description)
         {
-            if (Volatile.Read(ref _isDisposed) != 0 || !IsAuthenticated)
+            var failure = new ChannelOpenFailure(serverChannelId, reasonCode, description);
+            _ = TryEnqueueReply(failure);
+        }
+
+        internal void CloseUnclaimedConfirmedChannel(uint senderChannel)
+        {
+            lock (_unclaimedChannelCloseLock)
             {
-                return;
+                if (
+                    _pendingUnclaimedChannelCloses.Count >= MaxPendingUnclaimedChannelCloses
+                    || !_pendingUnclaimedChannelCloses.Add(senderChannel)
+                )
+                {
+                    return;
+                }
             }
 
-            var failure = new ChannelOpenFailure(serverChannelId, reasonCode, description);
-            if (!_requestReplies.TryEnqueue(ct => WriteMessageAsync(failure, ct)))
+            if (!TryEnqueueReply(ct => SendUnclaimedChannelCloseAsync(senderChannel, ct)))
             {
-                throw new SshException("Too many pending request replies.");
+                lock (_unclaimedChannelCloseLock)
+                {
+                    _pendingUnclaimedChannelCloses.Remove(senderChannel);
+                }
+            }
+        }
+
+        private async Task SendUnclaimedChannelCloseAsync(uint senderChannel, CancellationToken cancellationToken)
+        {
+            try
+            {
+                await WriteMessageAsync(new ChannelClose(senderChannel), cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                lock (_unclaimedChannelCloseLock)
+                {
+                    _pendingUnclaimedChannelCloses.Remove(senderChannel);
+                }
+            }
+        }
+
+        private void CloseUnclaimedConfirmedChannel(ReadOnlySpan<byte> payload)
+        {
+            try
+            {
+                if (payload.Length < 8)
+                {
+                    return;
+                }
+                var reader = new SpanReader(payload);
+                _ = reader.ReadUInt32();
+                CloseUnclaimedConfirmedChannel(reader.ReadUInt32());
+            }
+            catch (Exception ex) when (ex is SshException or ArgumentException or IndexOutOfRangeException)
+            {
+                // Best-effort cleanup; malformed unclaimed confirmations must not fail the connection.
             }
         }
 
@@ -1971,6 +2022,17 @@ namespace Surfus.Shell
             {
                 // A malformed channel open has no reliably addressable sender to reject.
             }
+        }
+
+        private bool TryEnqueueReply(IClientMessage message) => TryEnqueueReply(ct => WriteMessageAsync(message, ct));
+
+        private bool TryEnqueueReply(Func<CancellationToken, Task> send)
+        {
+            if (Volatile.Read(ref _isDisposed) != 0 || !IsAuthenticated)
+            {
+                return false;
+            }
+            return _requestReplies.TryEnqueue(send);
         }
 
         /// <summary>
@@ -2124,6 +2186,10 @@ namespace Surfus.Shell
                     else if (messageEvent.Type == MessageType.SSH_MSG_CHANNEL_OPEN)
                     {
                         RejectUnhandledChannelOpen(messageEvent.Payload);
+                    }
+                    else if (messageEvent.Type == MessageType.SSH_MSG_CHANNEL_OPEN_CONFIRMATION)
+                    {
+                        CloseUnclaimedConfirmedChannel(messageEvent.Payload);
                     }
                     messageEvent.Dispose();
                 }
@@ -2335,17 +2401,9 @@ namespace Surfus.Shell
                     await _stream!
                         .WriteAsync(sshPacket.Buffer.AsMemory(sshPacket.Offset, writeLength), writeCancellationToken)
                         .ConfigureAwait(false);
-                    if (onTransportWritten != null)
-                    {
-                        try
-                        {
-                            onTransportWritten();
-                        }
-                        catch
-                        {
-                            // Observation must not fail an already-written transport packet.
-                        }
-                    }
+                    // The packet is already on the wire; let the channel react before the flush completes.
+                    // The callback contains its own failures so this write path is not disrupted.
+                    onTransportWritten?.Invoke();
                     await _stream.FlushAsync(writeCancellationToken).ConfigureAwait(false);
                     ConnectionInfo.OutboundPacketSequence =
                         ConnectionInfo.OutboundPacketSequence != uint.MaxValue ? ConnectionInfo.OutboundPacketSequence + 1 : 0;

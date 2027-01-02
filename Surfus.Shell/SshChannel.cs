@@ -56,6 +56,8 @@ namespace Surfus.Shell
         // Marks a server-opened channel whose open confirmation is sent by the client.
         private volatile bool _incomingAccepted;
         private Task? _openConfirmationTask;
+
+        // Set after the open confirmation packet is written to the transport, before its flush completes.
         private bool _confirmationHandedToTransport;
         private List<MessageEvent>? _pendingPreConfirmation;
         private long _pendingPreConfirmationBytes;
@@ -74,12 +76,21 @@ namespace Surfus.Shell
         internal RequestReplyDispatcher? ReplyDispatcher { get; set; }
 
         internal static readonly TimeSpan CloseSendTimeout = TimeSpan.FromSeconds(2);
+
+        // The handler is retained only until a late confirmation or this deadline; both paths use the same close helper.
+        // Mutable so tests can shorten the wait.
         internal TimeSpan PendingOpenCleanupTimeout { get; set; } = TimeSpan.FromSeconds(10);
-        internal Action? OnAbandonedOpenCleanupExpired { get; set; }
+
+        // Routes late confirmations to the client's shared best-effort channel-close path.
+        internal Action<uint>? OnLateOpenConfirmation { get; set; }
+
         private static readonly TimeSpan PreCommitSettlementGrace = TimeSpan.FromMilliseconds(100);
 
         private volatile bool _opened;
-        private int _pendingOpenCanceled; // 1 while an abandoned open stays registered for a late confirmation.
+
+        // 1 while an abandoned open's handler is retained to catch a late confirmation; cleared when one arrives or the deadline expires.
+        private int _pendingOpenCanceled;
+        private int _lateOpenCloseSent;
         private int _closed; // 0 = open, 1 = closed. Used with Interlocked for atomic close.
         private int _closeSent; // 0 = CHANNEL_CLOSE not sent, 1 = sent. Ensures at most one close is sent.
         private readonly object _closeCleanupLock = new();
@@ -472,32 +483,28 @@ namespace Surfus.Shell
             }
         }
 
-        private async Task CloseLateConfirmedChannelAsync(uint serverChannelId)
+        private void HandleLateOpenConfirmation(uint serverChannelId)
+        {
+            UnregisterPendingOpen();
+            if (OnLateOpenConfirmation is { } close)
+            {
+                close(serverChannelId);
+                return;
+            }
+            _ = SendLocalLateOpenCloseAsync(serverChannelId);
+        }
+
+        private async Task SendLocalLateOpenCloseAsync(uint serverChannelId)
         {
             try
             {
-                await Inbox
-                    .SendAsync(new ChannelClose(serverChannelId), CancellationToken.None, CancellationToken.None)
-                    .ConfigureAwait(false);
+                using var cts = new CancellationTokenSource(CloseSendTimeout);
+                await Inbox.SendAsync(new ChannelClose(serverChannelId), cts.Token, cts.Token).ConfigureAwait(false);
             }
             catch
             {
-                // Best-effort: the connection may already be gone.
+                // Best-effort: the connection may already be gone or the send timed out.
             }
-            finally
-            {
-                ReleasePendingOpen();
-            }
-        }
-
-        private void ReleasePendingOpen()
-        {
-            if (Interlocked.Exchange(ref _pendingOpenCanceled, 0) == 0)
-            {
-                return;
-            }
-
-            UnregisterPendingOpen();
         }
 
         private async Task ReleasePendingOpenAfterTimeoutAsync()
@@ -507,8 +514,8 @@ namespace Surfus.Shell
             {
                 return;
             }
+            // The handler is released; a later confirmation is closed by the client's unclaimed-confirmation path.
             UnregisterPendingOpen();
-            OnAbandonedOpenCleanupExpired?.Invoke();
         }
 
         private void UnregisterPendingOpen()
@@ -601,10 +608,11 @@ namespace Surfus.Shell
                 throw;
             }
 
-            // A graceful close after confirmation can still leave a buffered reply; only fail unopened channels.
-            if (!IsOpen && !_opened)
+            // A successful open wait means confirmation set _opened; a graceful close keeps buffered output,
+            // while a failure close after confirmation still rejects the open.
+            if (Volatile.Read(ref _closed) != 0 && CloseError is { } closeError)
             {
-                throw new SshException("Channel closed while opening.");
+                throw new SshException("Channel closed while opening.", closeError);
             }
         }
 
@@ -655,8 +663,6 @@ namespace Surfus.Shell
                 lock (_openLock)
                 {
                     _opened = true;
-                    _confirmationHandedToTransport = true;
-                    DrainPendingPreConfirmationLocked();
                 }
                 if (Volatile.Read(ref _closed) != 0)
                 {
@@ -673,14 +679,22 @@ namespace Surfus.Shell
 
         private void OnOpenConfirmationHandedToTransport()
         {
-            lock (_openLock)
+            try
             {
-                if (Volatile.Read(ref _closed) != 0 || _confirmationHandedToTransport)
+                lock (_openLock)
                 {
-                    return;
+                    if (Volatile.Read(ref _closed) != 0 || _confirmationHandedToTransport)
+                    {
+                        return;
+                    }
+                    _confirmationHandedToTransport = true;
+                    DrainPendingPreConfirmationLocked();
                 }
-                _confirmationHandedToTransport = true;
-                DrainPendingPreConfirmationLocked();
+            }
+            catch (Exception ex)
+            {
+                // Confirmation is already on the wire; contain channel failures so the shared connection stays usable.
+                FailChannel(ex as SshException ?? new SshException("Channel confirmation handoff failed.", ex));
             }
         }
 
@@ -904,8 +918,12 @@ namespace Surfus.Shell
                             {
                                 if (Volatile.Read(ref _closed) != 0)
                                 {
-                                    // Confirmation arrived after local close/cancel; close the server's channel without opening ours.
-                                    closeLate = true;
+                                    // Confirmation arrived after local close/cancel; close the server's channel once without opening ours.
+                                    if (Interlocked.Exchange(ref _lateOpenCloseSent, 1) == 0)
+                                    {
+                                        closeLate = true;
+                                        Interlocked.Exchange(ref _pendingOpenCanceled, 0);
+                                    }
                                 }
                                 else
                                 {
@@ -920,14 +938,15 @@ namespace Surfus.Shell
 
                             if (closeLate)
                             {
-                                _ = CloseLateConfirmedChannelAsync(confirm.SenderChannel);
+                                HandleLateOpenConfirmation(confirm.SenderChannel);
                             }
                         }
                         catch (Exception ex) when (ex is SshException or ArgumentException or IndexOutOfRangeException)
                         {
                             FailChannel(ex as SshException ?? new SshException("Malformed channel open confirmation.", ex));
                         }
-                        return ValueTask.FromResult(false);
+                        messageEvent.Dispose();
+                        return ValueTask.FromResult(true);
                     }
 
                     case MessageType.SSH_MSG_CHANNEL_OPEN_FAILURE:
@@ -952,11 +971,25 @@ namespace Surfus.Shell
                 }
             }
 
+            if (messageEvent.Type == MessageType.SSH_MSG_CHANNEL_OPEN_CONFIRMATION)
+            {
+                // An already-open channel ignores a duplicate confirmation instead of leaving it unclaimed.
+                messageEvent.Dispose();
+                return ValueTask.FromResult(true);
+            }
+
             return ValueTask.FromResult(ProcessOpenedMessage(messageEvent));
         }
 
         private ValueTask<bool> ProcessIncomingMessage(MessageEvent messageEvent)
         {
+            if (messageEvent.Type == MessageType.SSH_MSG_CHANNEL_OPEN_CONFIRMATION)
+            {
+                // Server-opened channels never accept a confirmation; claim and discard unsolicited or duplicate messages.
+                messageEvent.Dispose();
+                return ValueTask.FromResult(true);
+            }
+
             var failed = false;
             lock (_openLock)
             {
@@ -967,11 +1000,9 @@ namespace Surfus.Shell
                 }
                 if (!_opened && !_confirmationHandedToTransport)
                 {
-                    if (_openConfirmationTask is { IsCompletedSuccessfully: true })
-                    {
-                        _opened = true;
-                    }
-                    else if (_openConfirmationTask is { IsCompleted: false })
+                    // The handoff callback sets _confirmationHandedToTransport before the send task completes,
+                    // so a completed task without the flag means the confirmation failed.
+                    if (_openConfirmationTask is { IsCompleted: false })
                     {
                         _pendingPreConfirmation ??= new List<MessageEvent>();
                         var payloadLength = messageEvent.Payload.Length;
@@ -1029,10 +1060,25 @@ namespace Surfus.Shell
                     message.Dispose();
                     continue;
                 }
-                if (!ProcessOpenedMessage(message))
+                if (!ProcessOpenedMessageSafely(message))
                 {
                     message.Dispose();
                 }
+            }
+        }
+
+        // Pre-confirmation messages drain from the confirmation write callback; contain their failures per channel.
+        private bool ProcessOpenedMessageSafely(MessageEvent messageEvent)
+        {
+            try
+            {
+                return ProcessOpenedMessage(messageEvent);
+            }
+            catch (Exception ex)
+            {
+                messageEvent.Dispose();
+                FailChannel(ex as SshException ?? new SshException("Channel message handling failed.", ex));
+                return true;
             }
         }
 
@@ -1238,7 +1284,7 @@ namespace Surfus.Shell
         /// <summary>Accumulates consumed bytes and starts a pending window adjust once the threshold is reached.</summary>
         private ValueTask OnBytesConsumedAsync(int count, CancellationToken cancellationToken)
         {
-            if (Volatile.Read(ref _closed) != 0 || !IsOpen || WindowRefill <= 0)
+            if (Volatile.Read(ref _closed) != 0 || WindowRefill <= 0)
             {
                 return ValueTask.CompletedTask;
             }
@@ -1246,7 +1292,7 @@ namespace Surfus.Shell
             Task? flushTask;
             lock (_windowAdjustLock)
             {
-                if (Volatile.Read(ref _closed) != 0 || !IsOpen || WindowRefill <= 0)
+                if (Volatile.Read(ref _closed) != 0 || WindowRefill <= 0)
                 {
                     return ValueTask.CompletedTask;
                 }
@@ -1295,7 +1341,7 @@ namespace Surfus.Shell
                 long toRefill;
                 lock (_windowAdjustLock)
                 {
-                    if (Volatile.Read(ref _closed) != 0 || !IsOpen || _consumedBytes < WindowRefill)
+                    if (Volatile.Read(ref _closed) != 0 || _consumedBytes < WindowRefill)
                     {
                         _windowAdjustFlushTask = null;
                         return;
@@ -1314,7 +1360,7 @@ namespace Surfus.Shell
                     lock (_windowAdjustLock)
                     {
                         _consumedBytes += toRefill;
-                        if (Volatile.Read(ref _closed) != 0 || !IsOpen || _closeCts.IsCancellationRequested)
+                        if (Volatile.Read(ref _closed) != 0 || _closeCts.IsCancellationRequested)
                         {
                             _windowAdjustFlushTask = null;
                             return;
