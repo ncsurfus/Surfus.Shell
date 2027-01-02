@@ -12,8 +12,10 @@ public class SignerContractTests
     private static readonly byte[] RsaKeyBlob = BuildRsaKeyBlob();
     private static readonly byte[] EcdsaKeyBlob = BuildEcdsaKeyBlob();
     private static readonly byte[] DssKeyBlob = BuildDssKeyBlob();
+    private static readonly byte[] Ed25519KeyBlob = BuildEd25519KeyBlob();
 
-    public static TheoryData<string> AllSigners => new() { "SshDss", "SshRsa", "RsaSha256", "RsaSha512", "ECDsaSha2Nistp256" };
+    public static TheoryData<string> AllSigners =>
+        new() { "SshDss", "SshRsa", "RsaSha256", "RsaSha512", "ECDsaSha2Nistp256", "SshEd25519" };
 
     [Fact]
     public void RsaSigners_VerifyValidSignatures()
@@ -45,6 +47,24 @@ public class SignerContractTests
         var signature = Concat(SshString("ecdsa-sha2-nistp256"), SshBinary(inner));
 
         Assert.True(new ECDsaSha2Nistp256(keyBlob).VerifySignature(data, signature));
+    }
+
+    [Fact]
+    public void SshEd25519_VerifiesValidSignature()
+    {
+        var seed = RandomNumberGenerator.GetBytes(32);
+        var publicKey = Ed25519.GetPublicKey(seed);
+        var keyBlob = Concat(SshString("ssh-ed25519"), SshBinary(publicKey));
+        var data = Encoding.ASCII.GetBytes("host key test data");
+
+        var rawSig = Ed25519.Sign(seed, data);
+        var signature = Concat(SshString("ssh-ed25519"), SshBinary(rawSig));
+
+        var signer = new SshEd25519(keyBlob);
+        Assert.Equal("ssh-ed25519", signer.Name);
+        Assert.Equal(256, signer.KeySize);
+        Assert.Equal(publicKey, signer.PublicKey.ToArray());
+        Assert.True(signer.VerifySignature(data, signature));
     }
 
     [Fact]
@@ -143,6 +163,7 @@ public class SignerContractTests
         {
             "SshDss" => "ssh-dss",
             "ECDsaSha2Nistp256" => "ecdsa-sha2-nistp256",
+            "SshEd25519" => "ssh-ed25519",
             _ => "ssh-rsa",
         };
 
@@ -154,6 +175,7 @@ public class SignerContractTests
             "RsaSha256" => new RsaSha256(RsaKeyBlob),
             "RsaSha512" => new RsaSha512(RsaKeyBlob),
             "ECDsaSha2Nistp256" => new ECDsaSha2Nistp256(EcdsaKeyBlob),
+            "SshEd25519" => new SshEd25519(Ed25519KeyBlob),
             _ => throw new ArgumentOutOfRangeException(nameof(name)),
         };
 
@@ -165,8 +187,16 @@ public class SignerContractTests
             "RsaSha256" => new RsaSha256(blob),
             "RsaSha512" => new RsaSha512(blob),
             "ECDsaSha2Nistp256" => new ECDsaSha2Nistp256(blob),
+            "SshEd25519" => new SshEd25519(blob),
             _ => throw new ArgumentOutOfRangeException(nameof(name)),
         };
+
+    private static byte[] BuildEd25519KeyBlob()
+    {
+        var seed = new byte[32];
+        seed[0] = 7;
+        return Concat(SshString("ssh-ed25519"), SshBinary(Ed25519.GetPublicKey(seed)));
+    }
 
     private static byte[] BuildDssKeyBlob() =>
         Concat(

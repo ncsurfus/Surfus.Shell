@@ -28,8 +28,8 @@ namespace Surfus.Shell.Authentication
 
     /// <summary>
     /// A parsed and signature-checked OpenSSH certificate (PROTOCOL.certkeys).
-    /// Supports RSA and ECDSA (nistp256/384/521) certificate keys signed by RSA or ECDSA
-    /// certificate authorities. Ed25519 certificates and certificate authorities are not supported.
+    /// Supports Ed25519, RSA, and ECDSA (nistp256/384/521) certificate keys signed by Ed25519, RSA, or ECDSA
+    /// certificate authorities.
     /// </summary>
     public sealed class OpenSshCertificate
     {
@@ -41,6 +41,7 @@ namespace Surfus.Shell.Authentication
         private const int MaxPrincipals = 256;
         private const int MaxOptions = 256;
         private const string CertSuffix = "-cert-v01@openssh.com";
+        private const string Ed25519CertType = "ssh-ed25519-cert-v01@openssh.com";
         private const string RsaCertType = "ssh-rsa-cert-v01@openssh.com";
         private const string RsaSha256Signer = "rsa-sha2-256";
         private const string RsaSha512Signer = "rsa-sha2-512";
@@ -396,6 +397,12 @@ namespace Surfus.Shell.Authentication
                     var modulus = ReadCanonicalMpint(ref reader);
                     publicKeyBlob = BuildKeyBlob("ssh-rsa", exponent, modulus);
                 }
+                else if (publicKeyType == "ssh-ed25519")
+                {
+                    var keyBytes = reader.ReadBinaryString().ToArray();
+                    ValidateEd25519PublicKey(keyBytes);
+                    publicKeyBlob = BuildKeyBlob("ssh-ed25519", keyBytes);
+                }
                 else
                 {
                     var curve = reader.ReadAsciiString();
@@ -478,6 +485,10 @@ namespace Surfus.Shell.Authentication
                 throw InvalidCertificate("Key blob is not an OpenSSH certificate.");
             }
 
+            if (certificateKeyType == Ed25519CertType)
+            {
+                return ("ssh-ed25519", null);
+            }
             if (certificateKeyType == RsaCertType)
             {
                 return ("ssh-rsa", null);
@@ -552,6 +563,7 @@ namespace Surfus.Shell.Authentication
 
             Signer signer = (caKeyType, signatureAlgorithm) switch
             {
+                ("ssh-ed25519", "ssh-ed25519") => new SshEd25519(caKeyBlob),
                 ("ssh-rsa", RsaSha512Signer) => new RsaSha512(caKeyBlob),
                 ("ssh-rsa", RsaSha256Signer) => new RsaSha256(caKeyBlob),
                 ("ssh-rsa", "ssh-rsa") => throw new NotSupportedException("Legacy ssh-rsa certificate signatures are not supported."),
@@ -613,6 +625,9 @@ namespace Surfus.Shell.Authentication
 
             switch (keyType)
             {
+                case "ssh-ed25519":
+                    ValidateEd25519PublicKey(reader.ReadBinaryString());
+                    break;
                 case "ssh-rsa":
                     ReadCanonicalMpint(ref reader);
                     ReadCanonicalMpint(ref reader);
@@ -651,6 +666,14 @@ namespace Surfus.Shell.Authentication
                 throw InvalidCertificate("OpenSSH certificate contains a non-canonical mpint.");
             }
             return bytes.ToArray();
+        }
+
+        private static void ValidateEd25519PublicKey(ReadOnlySpan<byte> keyBytes)
+        {
+            if (!Ed25519.IsValidPublicKey(keyBytes))
+            {
+                throw InvalidCertificate("OpenSSH certificate contains an invalid Ed25519 public key.");
+            }
         }
 
         private static void ValidateEcPoint(ReadOnlySpan<byte> point, string curveName)

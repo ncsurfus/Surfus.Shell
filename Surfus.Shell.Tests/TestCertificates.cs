@@ -43,6 +43,15 @@ internal static class TestCertificates
             var blob = Concat(SshString(keyType), SshString("nistp256"), SshBinary(point));
             return new Key(ecdsa, keyType, blob);
         }
+
+        internal static Key CreateEd25519()
+        {
+            var seed = RandomNumberGenerator.GetBytes(32);
+            var ed25519 = Ed25519PrivateKey.FromSeed(seed);
+            var keyType = "ssh-ed25519";
+            var blob = Concat(SshString(keyType), SshBinary(ed25519.PublicKey.ToArray()));
+            return new Key(ed25519, keyType, blob);
+        }
     }
 
     internal sealed class Builder
@@ -134,6 +143,8 @@ internal static class TestCertificates
                 var fieldSize = ieee.Length / 2;
                 var inner = Concat(EncodeMpint(ieee.AsSpan(0, fieldSize)), EncodeMpint(ieee.AsSpan(fieldSize, fieldSize)));
                 return WrapSignature(ca.KeyType, inner);
+            case Ed25519PrivateKey ed25519:
+                return WrapSignature("ssh-ed25519", ed25519.SignData(data));
             default:
                 throw new NotSupportedException();
         }

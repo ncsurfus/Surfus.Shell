@@ -9,7 +9,7 @@ await client.AuthenticateAsync("user", agent, ct);
 ```
 
 ```csharp
-// RSA or ECDSA (P-256/P-384/P-521) in PEM or OpenSSH format.
+// Ed25519, RSA, or ECDSA (P-256/P-384/P-521) in PEM or OpenSSH format.
 // Encrypted OpenSSH keys use bcrypt (1–256 rounds) and aes256-ctr.
 // Encrypted PKCS#8 accepts PBES2 or PKCS#12 3DES with bounded iteration counts.
 var pem = await File.ReadAllTextAsync("/path/to/id_ecdsa", ct);

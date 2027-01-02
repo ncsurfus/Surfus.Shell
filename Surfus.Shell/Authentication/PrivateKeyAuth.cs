@@ -21,7 +21,7 @@ namespace Surfus.Shell.Authentication
 
     /// <summary>
     /// Authenticates using a PEM or OpenSSH private key.
-    /// Supports RSA and ECDSA (nistp256/384/521) keys.
+    /// Supports Ed25519, RSA, and ECDSA (nistp256/384/521) keys.
     /// </summary>
     public partial class PrivateKeyAuth : IAuthMethod, IAuthMethodCandidates
     {
@@ -285,6 +285,10 @@ namespace Surfus.Shell.Authentication
                     var sshSig = ConvertIeeeToSshEcdsaSignature(ieeeSig);
                     return WrapSignature(_keyType, sshSig);
 
+                case Ed25519PrivateKey ed25519:
+                    var ed25519Sig = ed25519.SignData(data);
+                    return WrapSignature(_keyType, ed25519Sig);
+
                 default:
                     throw new NotSupportedException($"Unsupported key type: {_key.GetType().Name}");
             }
@@ -401,6 +405,16 @@ namespace Surfus.Shell.Authentication
                 }
             }
 
+            if (TryLoadPkcs8Ed25519(pem, passphrase, out var ed25519Key, out var ed25519PassphraseError))
+            {
+                var (keyType, blob) = DeriveKeyInfo(ed25519Key!);
+                return (ed25519Key!, keyType, blob);
+            }
+            if (ed25519PassphraseError != null)
+            {
+                passphraseError ??= ed25519PassphraseError;
+            }
+
             if (passphraseError != null && !decrypted)
             {
                 throw new SshInvalidPassphraseException(
@@ -409,7 +423,7 @@ namespace Surfus.Shell.Authentication
                 );
             }
 
-            throw new NotSupportedException("Could not load private key. Supported formats: RSA, ECDSA (nistp256/384/521).");
+            throw new NotSupportedException("Could not load private key. Supported formats: RSA, ECDSA (nistp256/384/521), Ed25519.");
         }
 
         private static void ValidateEncryptedPemPbkdf2Iterations(string pem, string? passphrase)
@@ -530,6 +544,17 @@ namespace Surfus.Shell.Authentication
                     w.WriteAsciiString(keyType);
                     w.WriteAsciiString(curveName);
                     w.WriteBinaryString(qMem);
+                    return (keyType, w.Bytes);
+                }
+                case Ed25519PrivateKey ed25519:
+                {
+                    const string keyType = "ssh-ed25519";
+                    var pk = ed25519.PublicKey.ToArray();
+                    var pkMem = (ReadOnlyMemory<byte>)pk;
+                    var size = keyType.GetAsciiStringSize() + pkMem.GetBinaryStringSize();
+                    var w = new ByteWriter(size);
+                    w.WriteAsciiString(keyType);
+                    w.WriteBinaryString(pkMem);
                     return (keyType, w.Bytes);
                 }
                 default:

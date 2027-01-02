@@ -18,6 +18,8 @@ public class OpenSshPrivateKeyTests
     [InlineData("ecdsa", 384, Password)]
     [InlineData("ecdsa", 521, null)]
     [InlineData("ecdsa", 521, Password)]
+    [InlineData("ed25519", 256, null)]
+    [InlineData("ed25519", 256, Password)]
     public async Task LoadsSshKeygenKeyAndSigns(string type, int bits, string? password)
     {
         var (pem, expected) = await Generate(type, bits, password);
@@ -32,10 +34,15 @@ public class OpenSshPrivateKeyTests
                 var signature = rsa.SignHash(hash, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
                 Assert.True(rsa.VerifyHash(hash, signature, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1));
             }
+            else if (key is ECDsa ec)
+            {
+                Assert.True(ec.VerifyHash(hash, ec.SignHash(hash)));
+            }
             else
             {
-                var ec = Assert.IsAssignableFrom<ECDsa>(key);
-                Assert.True(ec.VerifyHash(hash, ec.SignHash(hash)));
+                var ed25519 = Assert.IsType<Ed25519PrivateKey>(key);
+                var rawSig = ed25519.SignData("test"u8);
+                Assert.True(Signing.Ed25519.Verify(ed25519.PublicKey, "test"u8, rawSig));
             }
         }
     }
@@ -52,7 +59,10 @@ public class OpenSshPrivateKeyTests
     public async Task RejectsUnsupportedKeyType()
     {
         var (pem, _) = await Generate("ed25519", 256, null);
-        Assert.Throws<NotSupportedException>(() => new PrivateKeyAuth(pem));
+        var data = Decode(pem);
+        var reader = ReadKeyFields(data, out _);
+        // Flip the final character of the private key type ("ssh-ed25519" -> "ssh-ed25518").
+        Assert.Throws<NotSupportedException>(() => new PrivateKeyAuth(Flip(data, reader.Position - 1)));
     }
 
     [Fact]

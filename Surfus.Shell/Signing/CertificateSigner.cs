@@ -33,6 +33,7 @@ namespace Surfus.Shell.Signing
 
             Signer inner = algorithm switch
             {
+                "ssh-ed25519-cert-v01@openssh.com" => new SshEd25519(certificate.PublicKeyBlob),
                 "rsa-sha2-512-cert-v01@openssh.com" => new RsaSha512(certificate.PublicKeyBlob),
                 "rsa-sha2-256-cert-v01@openssh.com" => new RsaSha256(certificate.PublicKeyBlob),
                 "ssh-rsa-cert-v01@openssh.com" => new SshRsa(certificate.PublicKeyBlob),

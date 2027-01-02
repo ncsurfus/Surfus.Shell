@@ -2,8 +2,7 @@
 
 Surfus.Shell supports OpenSSH `PROTOCOL.certkeys` user certificates for public-key
 authentication and host certificates for server verification. Certificate keys and
-certificate authorities may be RSA or ECDSA (P-256, P-384, P-521). Ed25519 keys and
-certificates are not supported.
+certificate authorities may be Ed25519, RSA, or ECDSA (P-256, P-384, P-521).
 
 ## User certificates
 
@@ -68,7 +67,7 @@ validation. A malformed, tampered, or unsupported certificate throws `SshExcepti
   and `verify-required` must have empty data. Parsing preserves these options in
   `CriticalOptions`; unknown or malformed critical options make the certificate
   ineligible for authentication. Extensions are non-critical and ignored if unrecognized.
-  `verify-required` is not eligible for authentication with the ordinary RSA/ECDSA keys
+  `verify-required` is not eligible for authentication with the ordinary Ed25519/RSA/ECDSA keys
   supported here because they cannot satisfy its user-verification requirement:
   `IsValidForUser` returns `false` and `PrivateKeyAuth` rejects the certificate before
   sending a probe.
@@ -99,7 +98,7 @@ authentication is rejected. By default the client requires the exact login name 
 certificate principal.
 
 For RSA keys the public-key request algorithm is
-`rsa-sha2-512-cert-v01@openssh.com` or `rsa-sha2-256-cert-v01@openssh.com`; for ECDSA it
+`rsa-sha2-512-cert-v01@openssh.com` or `rsa-sha2-256-cert-v01@openssh.com`; for Ed25519 and ECDSA it
 is `<key-type>-cert-v01@openssh.com`, matching the certificate blob sent in the request.
 `PrivateKeyAuth.RsaSignatureAlgorithms` controls the ordered RSA algorithms attempted for
 plain RSA and RSA certificates. It defaults to `rsa-sha2-512` then `rsa-sha2-256`, with
@@ -120,9 +119,9 @@ host field:
 @cert-authority 10.0.0.10 ssh-rsa AAAAB3NzaC1yc2E...
 ```
 
-`KnownHosts.CreateCallback` and `KnownHosts.VerifyAsync` accept RSA and ECDSA host
-certificates signed by an RSA or ECDSA certificate authority. Host certificate algorithm
-variants are offered by default for RSA-SHA2 and ECDSA, and the legacy-compatible profile
+`KnownHosts.CreateCallback` and `KnownHosts.VerifyAsync` accept Ed25519, RSA, and ECDSA host
+certificates signed by an Ed25519, RSA, or ECDSA certificate authority. Host certificate algorithm
+variants are offered by default for Ed25519, RSA-SHA2, and ECDSA, and the legacy-compatible profile
 additionally offers `ssh-rsa-cert-v01@openssh.com`. With default client algorithms, a
 `KnownHosts` verifier that finds a matching supported, non-revoked `@cert-authority` entry
 prefers certificate host-key algorithms over plain ones; an explicit
@@ -131,8 +130,8 @@ prefers certificate host-key algorithms over plain ones; an explicit
 For a presented host certificate the default verifier accepts it only when all of these
 hold:
 
-1. The certificate parses and its CA signature verifies with RSA-SHA2 (`rsa-sha2-512` or
-   `rsa-sha2-256`) or ECDSA.
+1. The certificate parses and its CA signature verifies with Ed25519, RSA-SHA2 (`rsa-sha2-512` or
+   `rsa-sha2-256`), or ECDSA.
 2. It is a host certificate and has no critical options.
 3. The target host and port match a `@cert-authority` host field using exact, negated,
    comma-separated, `*`/`?` wildcard, or hashed `|1|` matching rules.
@@ -175,10 +174,8 @@ entries because the SSH server enforces user authorization.
 
 ## Unsupported formats and deliberate limits
 
-- Ed25519 keys, host keys, user certificates, host certificates, and certificate
-  authorities are not supported.
 - Legacy `ssh-rsa` (SHA-1) CA signatures on certificates are rejected; certificate
-  authorities must sign with RSA-SHA2 or ECDSA.
+  authorities must sign with Ed25519, RSA-SHA2, or ECDSA.
 - Chained certificates (a certificate whose CA key is itself a certificate) are rejected.
 - Certificates without a principal list are rejected.
 - OpenSSH `CertificateFile` configuration directives are not resolved by `OpenSshConfig`;
