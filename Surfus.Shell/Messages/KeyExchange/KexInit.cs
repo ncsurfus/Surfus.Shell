@@ -9,14 +9,16 @@ namespace Surfus.Shell.Messages.KeyExchange
     {
         private static readonly RandomNumberGenerator RandomGenerator = RandomNumberGenerator.Create();
 
-        public KexInit(SshAlgorithms algorithms)
+        public KexInit(SshAlgorithms algorithms, bool advertiseStrict = true)
         {
             var randomBytes = new byte[16];
             RandomGenerator.GetBytes(randomBytes);
             RandomBytes = randomBytes;
 
-            // Advertise OpenSSH strict key exchange; pseudo-algorithm is never negotiated as a KEX method.
-            KexAlgorithms = new NameList(["kex-strict-c-v00@openssh.com", .. algorithms.KeyExchangeNames]);
+            // Strict KEX is signaled in the initial KEXINIT only; later exchanges must omit the marker.
+            KexAlgorithms = advertiseStrict
+                ? new NameList(["kex-strict-c-v00@openssh.com", .. algorithms.KeyExchangeNames])
+                : new NameList(algorithms.KeyExchangeNames);
             ServerHostKeyAlgorithms = new NameList(algorithms.HostKeyNames);
             EncryptionClientToServer = new NameList(algorithms.EncryptionNames);
             EncryptionServerToClient = new NameList(algorithms.EncryptionNames);

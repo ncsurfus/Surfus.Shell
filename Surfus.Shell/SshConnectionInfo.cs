@@ -46,7 +46,8 @@ namespace Surfus.Shell
         internal uint OutboundPacketSequence { get; set; }
 
         /// <summary>
-        /// True once OpenSSH strict key exchange has been negotiated (applies to the session, including rekeys).
+        /// True when OpenSSH strict key exchange was negotiated in the initial exchange. Ordering restrictions
+        /// are initial-only; sequence number resets apply after every NEWKEYS while this is set.
         /// </summary>
         internal volatile bool StrictKeyExchange;
 

@@ -42,6 +42,33 @@ public class SshVersionExchangeTests
         Assert.Equal("SSH-2.0-NoCarriageReturn", result.ServerVersion);
     }
 
+    [Theory]
+    [InlineData("SSH-2.0-MyServer My comment here")]
+    [InlineData("SSH-1.99-MyServer comment")]
+    public async Task IdentificationWithComment_RetainedInFull(string identification)
+    {
+        var stream = MakeStream(identification + "\r\n");
+
+        var result = await SshVersionExchange.ExchangeAsync(stream, ClientVersion, CancellationToken.None);
+
+        Assert.Equal(identification, result.ServerVersion);
+    }
+
+    [Theory]
+    [InlineData("SSH-2.0- comment\r\n")]
+    [InlineData("SSH-2.0- \r\n")]
+    [InlineData("SSH-1.99- comment\r\n")]
+    public async Task EmptySoftwareVersionBeforeComment_Throws(string identification)
+    {
+        var stream = MakeStream(identification);
+
+        var ex = await Assert.ThrowsAsync<SshException>(() =>
+            SshVersionExchange.ExchangeAsync(stream, ClientVersion, CancellationToken.None)
+        );
+
+        Assert.Contains("software version is empty", ex.Message);
+    }
+
     [Fact]
     public async Task BannerLines_SkippedAndReturned()
     {
@@ -56,12 +83,107 @@ public class SshVersionExchangeTests
     }
 
     [Fact]
+    public async Task BannerLineLongerThanIdentificationLimit_AcceptedWithinBannerBudget()
+    {
+        var notice = new string('A', 300);
+        var stream = MakeStream($"{notice}\r\nSSH-2.0-MyServer\r\n");
+
+        var result = await SshVersionExchange.ExchangeAsync(stream, ClientVersion, CancellationToken.None);
+
+        Assert.Equal("SSH-2.0-MyServer", result.ServerVersion);
+        Assert.Equal([notice], result.BannerLines);
+    }
+
+    [Fact]
+    public async Task BannerAtMaxLineLength_Accepted()
+    {
+        var notice = new string('A', SshVersionExchange.MaxBannerLineLength - 2);
+        var stream = MakeStream($"{notice}\r\nSSH-2.0-MyServer\r\n");
+
+        var result = await SshVersionExchange.ExchangeAsync(stream, ClientVersion, CancellationToken.None);
+
+        Assert.Equal([notice], result.BannerLines);
+    }
+
+    [Fact]
+    public async Task BannerLineExceedingBannerBudget_Throws()
+    {
+        var notice = new string('A', SshVersionExchange.MaxBannerLineLength - 1);
+        var stream = MakeStream($"{notice}\r\nSSH-2.0-MyServer\r\n");
+
+        await Assert.ThrowsAsync<SshException>(() => SshVersionExchange.ExchangeAsync(stream, ClientVersion, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task BannerTextExceedingTotalBudget_Throws()
+    {
+        var line = new string('B', 1000);
+        var sb = new StringBuilder();
+        while (sb.Length <= SshVersionExchange.MaxBannerTotalBytes)
+        {
+            sb.Append(line).Append("\r\n");
+        }
+        sb.Append("SSH-2.0-MyServer\r\n");
+        var stream = MakeStream(sb.ToString());
+
+        await Assert.ThrowsAsync<SshException>(() => SshVersionExchange.ExchangeAsync(stream, ClientVersion, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task LongBanner_DoesNotRelaxIdentificationLimit()
+    {
+        var stream = MakeStream($"{new string('A', 300)}\r\nSSH-2.0-{new string('X', 246)}\r\n");
+
+        await Assert.ThrowsAsync<SshException>(() => SshVersionExchange.ExchangeAsync(stream, ClientVersion, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task BannerCallback_DeliveredOnSuccessfulExchange()
+    {
+        var delivered = new List<string>();
+        var stream = MakeStream("Welcome\r\nPlease wait...\r\nSSH-2.0-MyServer\r\n");
+
+        var result = await SshVersionExchange.ExchangeAsync(stream, ClientVersion, CancellationToken.None, delivered.Add);
+
+        Assert.Equal(["Welcome", "Please wait..."], delivered);
+        Assert.Equal(delivered, result.BannerLines);
+    }
+
+    [Fact]
+    public async Task BannerCallback_DeliveredOnceWhenExchangeFailsAtEof()
+    {
+        var raw = Encoding.UTF8.GetBytes("Wel\u001b[31mcome\r\n");
+        using var stream = new SshVersionExchangeTests.DuplexMemoryStream(new MemoryStream(raw), new MemoryStream());
+        var delivered = new List<string>();
+
+        await Assert.ThrowsAsync<SshException>(() =>
+            SshVersionExchange.ExchangeAsync(stream, ClientVersion, CancellationToken.None, delivered.Add)
+        );
+
+        Assert.Equal(["Wel[31mcome"], delivered);
+    }
+
+    [Fact]
+    public async Task ConnectAsync_DeliversBannerBeforeReportingExchangeFailure()
+    {
+        var transport = new FakeTransportStream(Encoding.ASCII.GetBytes("Login notice\r\n"));
+        var delivered = new List<string>();
+        await using var client = new SshClient(transport) { HostKeyCallback = TestHostKeys.AcceptAny, OnConnectionBanner = delivered.Add };
+
+        await Assert.ThrowsAsync<SshException>(() => client.ConnectAsync(CancellationToken.None));
+
+        Assert.Equal(["Login notice"], delivered);
+        Assert.False(client.IsConnected);
+    }
+
+    [Fact]
     public async Task UnsupportedVersion_Throws()
     {
         var stream = MakeStream("SSH-1.0-OldServer\r\n");
 
-        var ex = await Assert.ThrowsAsync<SshException>(
-            () => SshVersionExchange.ExchangeAsync(stream, ClientVersion, CancellationToken.None));
+        var ex = await Assert.ThrowsAsync<SshException>(() =>
+            SshVersionExchange.ExchangeAsync(stream, ClientVersion, CancellationToken.None)
+        );
 
         Assert.Contains("not supported", ex.Message);
     }
@@ -72,8 +194,7 @@ public class SshVersionExchangeTests
         var longLine = new string('A', 256) + "\r\n";
         var stream = MakeStream(longLine);
 
-        await Assert.ThrowsAsync<SshException>(
-            () => SshVersionExchange.ExchangeAsync(stream, ClientVersion, CancellationToken.None));
+        await Assert.ThrowsAsync<SshException>(() => SshVersionExchange.ExchangeAsync(stream, ClientVersion, CancellationToken.None));
     }
 
     [Fact]
@@ -81,8 +202,7 @@ public class SshVersionExchangeTests
     {
         var stream = MakeStream(""); // empty = immediate EOF
 
-        await Assert.ThrowsAsync<SshException>(
-            () => SshVersionExchange.ExchangeAsync(stream, ClientVersion, CancellationToken.None));
+        await Assert.ThrowsAsync<SshException>(() => SshVersionExchange.ExchangeAsync(stream, ClientVersion, CancellationToken.None));
     }
 
     [Fact]
@@ -90,8 +210,7 @@ public class SshVersionExchangeTests
     {
         var stream = MakeStream("SSH-2.0-Partial"); // no newline, then EOF
 
-        await Assert.ThrowsAsync<SshException>(
-            () => SshVersionExchange.ExchangeAsync(stream, ClientVersion, CancellationToken.None));
+        await Assert.ThrowsAsync<SshException>(() => SshVersionExchange.ExchangeAsync(stream, ClientVersion, CancellationToken.None));
     }
 
     [Fact]
@@ -101,8 +220,7 @@ public class SshVersionExchangeTests
         var stream = new BlockingStream();
         using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => SshVersionExchange.ExchangeAsync(stream, ClientVersion, cts.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => SshVersionExchange.ExchangeAsync(stream, ClientVersion, cts.Token));
     }
 
     [Fact]
@@ -137,8 +255,7 @@ public class SshVersionExchangeTests
         raw[15] = 0xFF; // replace '_' with non-ASCII byte
         var stream = new DuplexMemoryStream(new MemoryStream(raw), new MemoryStream());
 
-        await Assert.ThrowsAsync<SshException>(
-            () => SshVersionExchange.ExchangeAsync(stream, ClientVersion, CancellationToken.None));
+        await Assert.ThrowsAsync<SshException>(() => SshVersionExchange.ExchangeAsync(stream, ClientVersion, CancellationToken.None));
     }
 
     [Fact]
@@ -168,8 +285,7 @@ public class SshVersionExchangeTests
         sb.Append("SSH-2.0-Server\r\n");
         var stream = MakeStream(sb.ToString());
 
-        await Assert.ThrowsAsync<SshException>(
-            () => SshVersionExchange.ExchangeAsync(stream, ClientVersion, CancellationToken.None));
+        await Assert.ThrowsAsync<SshException>(() => SshVersionExchange.ExchangeAsync(stream, ClientVersion, CancellationToken.None));
     }
 
     private static DuplexMemoryStream MakeStream(string serverData)
@@ -194,15 +310,27 @@ public class SshVersionExchangeTests
         public override bool CanWrite => true;
         public override bool CanSeek => false;
         public override long Length => throw new NotSupportedException();
-        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
 
         public override int Read(byte[] buffer, int offset, int count) => readStream.Read(buffer, offset, count);
+
         public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default) => readStream.ReadAsync(buffer, ct);
+
         public override void Write(byte[] buffer, int offset, int count) => writeStream.Write(buffer, offset, count);
-        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default) => writeStream.WriteAsync(buffer, ct);
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default) =>
+            writeStream.WriteAsync(buffer, ct);
+
         public override Task FlushAsync(CancellationToken ct) => writeStream.FlushAsync(ct);
+
         public override void Flush() => writeStream.Flush();
+
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
         public override void SetLength(long value) => throw new NotSupportedException();
 
         public byte[] GetWrittenBytes()
@@ -212,7 +340,11 @@ public class SshVersionExchangeTests
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) { readStream.Dispose(); writeStream.Dispose(); }
+            if (disposing)
+            {
+                readStream.Dispose();
+                writeStream.Dispose();
+            }
             base.Dispose(disposing);
         }
     }
@@ -226,7 +358,11 @@ public class SshVersionExchangeTests
         public override bool CanWrite => true;
         public override bool CanSeek => false;
         public override long Length => throw new NotSupportedException();
-        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
 
         public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 
@@ -237,10 +373,15 @@ public class SshVersionExchangeTests
         }
 
         public override void Write(byte[] buffer, int offset, int count) { }
+
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default) => ValueTask.CompletedTask;
+
         public override Task FlushAsync(CancellationToken ct) => Task.CompletedTask;
+
         public override void Flush() { }
+
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
         public override void SetLength(long value) => throw new NotSupportedException();
     }
 
@@ -265,40 +406,65 @@ public class SshVersionExchangeTests
         public override bool CanWrite => true;
         public override bool CanSeek => false;
         public override long Length => throw new NotSupportedException();
-        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
 
         public override int Read(byte[] buffer, int offset, int count)
         {
-            if (!_hasRead) { _hasRead = true; }
+            if (!_hasRead)
+            {
+                _hasRead = true;
+            }
             return _readStream.Read(buffer, offset, count);
         }
 
         public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
         {
-            if (!_hasRead) { _hasRead = true; }
+            if (!_hasRead)
+            {
+                _hasRead = true;
+            }
             return _readStream.ReadAsync(buffer, ct);
         }
 
         public override void Write(byte[] buffer, int offset, int count)
         {
-            if (!_hasWritten) { _hasWritten = true; FirstWriteBeforeFirstRead = !_hasRead; }
+            if (!_hasWritten)
+            {
+                _hasWritten = true;
+                FirstWriteBeforeFirstRead = !_hasRead;
+            }
             _writeStream.Write(buffer, offset, count);
         }
 
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default)
         {
-            if (!_hasWritten) { _hasWritten = true; FirstWriteBeforeFirstRead = !_hasRead; }
+            if (!_hasWritten)
+            {
+                _hasWritten = true;
+                FirstWriteBeforeFirstRead = !_hasRead;
+            }
             return _writeStream.WriteAsync(buffer, ct);
         }
 
         public override Task FlushAsync(CancellationToken ct) => Task.CompletedTask;
+
         public override void Flush() { }
+
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
         public override void SetLength(long value) => throw new NotSupportedException();
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) { _readStream.Dispose(); _writeStream.Dispose(); }
+            if (disposing)
+            {
+                _readStream.Dispose();
+                _writeStream.Dispose();
+            }
             base.Dispose(disposing);
         }
     }

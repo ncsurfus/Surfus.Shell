@@ -10,7 +10,8 @@ namespace Surfus.Shell.Tests;
 
 public class AesGcmReceiveTests
 {
-    private const int PaddingLength = 4;
+    private const int BlockSize = 16;
+    private const int MinPadding = 4;
     private const int TagSize = 16;
 
     private static (byte[] Key, byte[] Iv) CreateCredentials()
@@ -29,12 +30,24 @@ public class AesGcmReceiveTests
         return crypto;
     }
 
+    // RFC 5647 §7.2: the encrypted body (padding_length, payload, padding) aligns to the cipher block size.
+    private static int ComputePacketSize(int payloadLength)
+    {
+        var padding = (BlockSize - ((1 + payloadLength) % BlockSize)) % BlockSize;
+        if (padding < MinPadding)
+        {
+            padding += BlockSize;
+        }
+        return 1 + payloadLength + padding;
+    }
+
     // Builds the wire bytes of a GCM packet: [4-byte length (AAD)][ciphertext][16-byte tag].
     private static (byte[] Wire, byte[] Body) BuildEncryptedPacket(AesGcmCryptoAlgorithm sender, int payloadLength)
     {
-        var packetSize = 1 + payloadLength + PaddingLength;
+        var packetSize = ComputePacketSize(payloadLength);
+        var paddingLength = packetSize - 1 - payloadLength;
         var body = new byte[packetSize];
-        body[0] = PaddingLength;
+        body[0] = (byte)paddingLength;
         for (var i = 0; i < payloadLength; i++)
         {
             body[1 + i] = (byte)((i * 31) % 251);
@@ -102,7 +115,7 @@ public class AesGcmReceiveTests
         Assert.True(allocated < 16 * 1024, $"Rented buffer was not returned to the pool: {allocated} bytes allocated.");
 
         // Returning the same array twice would leave duplicate entries in the pool.
-        var bufferSize = 4 + 4 + (1 + payloadLength + PaddingLength) + TagSize;
+        var bufferSize = 4 + 4 + ComputePacketSize(payloadLength) + TagSize;
         var rented = new byte[16][];
         for (var i = 0; i < rented.Length; i++)
         {
@@ -120,6 +133,28 @@ public class AesGcmReceiveTests
                 ArrayPool<byte>.Shared.Return(buffer);
             }
         }
+    }
+
+    [Theory]
+    [InlineData(6)]
+    [InlineData(7)]
+    [InlineData(11)]
+    [InlineData(12)]
+    [InlineData(13)]
+    [InlineData(15)]
+    [InlineData(205)]
+    public async Task ReadPacketAsync_NonAlignedPacketLength_ThrowsBeforeReadingBody(int packetSize)
+    {
+        var (key, iv) = CreateCredentials();
+        using var receiver = CreateCrypto(key, iv);
+        var wire = new byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(wire, (uint)packetSize);
+        var stream = new RecordingStream(wire);
+
+        var ex = await Assert.ThrowsAsync<SshException>(() => receiver.ReadPacketAsync(stream, 0, 0, false, CancellationToken.None));
+
+        Assert.Contains("malformed", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(4, stream.Position);
     }
 
     [Theory]

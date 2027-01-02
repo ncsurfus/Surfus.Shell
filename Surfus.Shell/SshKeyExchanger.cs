@@ -4,11 +4,11 @@ using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using Surfus.Shell.Crypto;
+using Surfus.Shell.Extensions;
 using Surfus.Shell.KeyExchange;
 using Surfus.Shell.MessageAuthentication;
 using Surfus.Shell.Messages;
 using Surfus.Shell.Messages.KeyExchange;
-using Surfus.Shell.Extensions;
 using Surfus.Shell.MessageViews.KeyExchange;
 
 namespace Surfus.Shell
@@ -100,6 +100,7 @@ namespace Surfus.Shell
 
             // The connect token governs the initial handshake only; later rekeys follow the client lifetime.
             var cancellationToken = connectToken;
+            var isInitialExchange = true;
             while (true)
             {
                 // Read server KexInit
@@ -109,52 +110,58 @@ namespace Surfus.Shell
                     throw new Exceptions.SshException($"Expected SSH_MSG_KEXINIT but received {serverMsg.Type}.");
                 }
 
-                // Build our KexInit
-                var clientKexInit = new KexInit(_algorithms);
+                // Build our KexInit; strict KEX markers belong only to the initial exchange.
+                var clientKexInit = new KexInit(_algorithms, advertiseStrict: isInitialExchange);
 
                 // Parse server view and negotiate — all synchronous, before any await
                 var serverPayload = serverMsg.Payload;
                 var serverView = new KexInitView(serverPayload);
 
+                var keyExchangeAlgorithm = NegotiateAlgorithm("key exchange", clientKexInit.KexAlgorithms, serverView.KexAlgorithms);
+                var serverHostKeyAlgorithm = NegotiateAlgorithm(
+                    "server host key",
+                    clientKexInit.ServerHostKeyAlgorithms,
+                    serverView.ServerHostKeyAlgorithms
+                );
+                var encryptionClientToServer = NegotiateAlgorithm(
+                    "client-to-server encryption",
+                    clientKexInit.EncryptionClientToServer,
+                    serverView.EncryptionClientToServer
+                );
+                var encryptionServerToClient = NegotiateAlgorithm(
+                    "server-to-client encryption",
+                    clientKexInit.EncryptionServerToClient,
+                    serverView.EncryptionServerToClient
+                );
+                // AEAD ciphers authenticate packets themselves, so separate MAC negotiation is not required in that direction.
+                var messageAuthenticationClientToServer = IsAeadEncryption(encryptionClientToServer)
+                    ? string.Empty
+                    : NegotiateAlgorithm("client-to-server MAC", clientKexInit.MacClientToServer, serverView.MacClientToServer);
+                var messageAuthenticationServerToClient = IsAeadEncryption(encryptionServerToClient)
+                    ? string.Empty
+                    : NegotiateAlgorithm("server-to-client MAC", clientKexInit.MacServerToClient, serverView.MacServerToClient);
+                var compressionClientToServer = NegotiateAlgorithm(
+                    "client-to-server compression",
+                    clientKexInit.CompressionClientToServer,
+                    serverView.CompressionClientToServer
+                );
+                var compressionServerToClient = NegotiateAlgorithm(
+                    "server-to-client compression",
+                    clientKexInit.CompressionServerToClient,
+                    serverView.CompressionServerToClient
+                );
+
                 var kexResult = new KexInitExchangeResult(
                     clientKexInit,
                     serverMsg.RawMessage.Slice(0, 1 + serverView.BytesConsumed),
-                    keyExchangeAlgorithm: NegotiateAlgorithm("key exchange", clientKexInit.KexAlgorithms, serverView.KexAlgorithms),
-                    serverHostKeyAlgorithm: NegotiateAlgorithm(
-                        "server host key",
-                        clientKexInit.ServerHostKeyAlgorithms,
-                        serverView.ServerHostKeyAlgorithms
-                    ),
-                    encryptionClientToServer: NegotiateAlgorithm(
-                        "client-to-server encryption",
-                        clientKexInit.EncryptionClientToServer,
-                        serverView.EncryptionClientToServer
-                    ),
-                    encryptionServerToClient: NegotiateAlgorithm(
-                        "server-to-client encryption",
-                        clientKexInit.EncryptionServerToClient,
-                        serverView.EncryptionServerToClient
-                    ),
-                    messageAuthenticationClientToServer: NegotiateAlgorithm(
-                        "client-to-server MAC",
-                        clientKexInit.MacClientToServer,
-                        serverView.MacClientToServer
-                    ),
-                    messageAuthenticationServerToClient: NegotiateAlgorithm(
-                        "server-to-client MAC",
-                        clientKexInit.MacServerToClient,
-                        serverView.MacServerToClient
-                    ),
-                    compressionClientToServer: NegotiateAlgorithm(
-                        "client-to-server compression",
-                        clientKexInit.CompressionClientToServer,
-                        serverView.CompressionClientToServer
-                    ),
-                    compressionServerToClient: NegotiateAlgorithm(
-                        "server-to-client compression",
-                        clientKexInit.CompressionServerToClient,
-                        serverView.CompressionServerToClient
-                    )
+                    keyExchangeAlgorithm: keyExchangeAlgorithm,
+                    serverHostKeyAlgorithm: serverHostKeyAlgorithm,
+                    encryptionClientToServer: encryptionClientToServer,
+                    encryptionServerToClient: encryptionServerToClient,
+                    messageAuthenticationClientToServer: messageAuthenticationClientToServer,
+                    messageAuthenticationServerToClient: messageAuthenticationServerToClient,
+                    compressionClientToServer: compressionClientToServer,
+                    compressionServerToClient: compressionServerToClient
                 );
 
                 var discardGuessedKexPacket = IsKexGuessWrong(
@@ -223,6 +230,7 @@ namespace Surfus.Shell
 
                 _initialKexComplete.TrySetResult();
                 onInitialKexComplete();
+                isInitialExchange = false;
                 cancellationToken = closeToken;
             }
         }
@@ -263,6 +271,12 @@ namespace Surfus.Shell
                 return first.SequenceEqual(System.Text.Encoding.ASCII.GetBytes(algorithm));
             }
             return false;
+        }
+
+        private bool IsAeadEncryption(string encryptionName)
+        {
+            using var encryption = _algorithms.CreateEncryption(encryptionName);
+            return encryption.IsAead;
         }
 
         private static string NegotiateAlgorithm(string category, NameList client, SshNameList server)

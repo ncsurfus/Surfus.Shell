@@ -74,11 +74,12 @@ namespace Surfus.Shell.Crypto
             {
                 throw new SshException("Invalid message sent, packet was too large!");
             }
-            if (rawSize < MinPacketSize)
+            var packetSize = (int)rawSize;
+            // RFC 5647 §7.2: the encrypted plaintext (packet length field is AAD) must align to the cipher block size.
+            if (packetSize < MinPacketSize || packetSize % CipherBlockSize != 0)
             {
                 throw new SshException("Invalid message sent, packet length is malformed!");
             }
-            var packetSize = (int)rawSize;
 
             // One buffer: seq [0..4], length (AAD) [4..8], body [8..], tag after the body.
             var buffer = ArrayPool<byte>.Shared.Rent(4 + 4 + packetSize + TagSize);
