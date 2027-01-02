@@ -236,7 +236,7 @@ Host-key verification protects against man-in-the-middle attacks. Configure `Hos
 
 `KnownHosts.CreateCallback(host, port)` checks the presented host key against an OpenSSH `known_hosts` file. It accepts `addNewHosts` (default `false`) and `knownHostsPath` (default `KnownHosts.DefaultFilePath`, which is `~/.ssh/known_hosts`). With `addNewHosts: true`, an unknown host's key is appended on first connection (trust on first use, which cannot detect an attacker on that first connection).
 
-- Matching uses exact host/alias or hashed `|1|` entries, including `[host]:port` for non-22 ports, and `@revoked` entries always reject a matching key. Wildcards and `@cert-authority` entries are not matched; with `addNewHosts: true`, hosts covered only by those entry types are treated as unknown and fall back to first-use trust.
+- Matching uses exact host/alias or hashed `|1|` entries, including `[host]:port` for non-22 ports, and `@revoked` entries reject a matching key regardless of their host field. Wildcards and `@cert-authority` entries are not matched for pinning; with `addNewHosts: true`, hosts covered only by those entry types are treated as unknown and fall back to first-use trust.
 - The host-key algorithm list supports RSA and ECDSA keys, not `ssh-ed25519`.
 
 For custom verification, call `KnownHosts.VerifyAsync` inside your own callback:
@@ -249,25 +249,23 @@ await using var customClient = new SshClient(host, port)
 };
 ```
 
-**Compatibility note:** `HostKeyCallback` defaults to `null`, which accepts any host key. This is retained for backward compatibility but is unsafe in production; always configure verification.
+When `HostKeyCallback` is omitted or set to `null` on a hostname/port client, connection setup verifies the server strictly against `KnownHosts.DefaultFilePath` (`~/.ssh/known_hosts`) with `addNewHosts: false`. Unknown hosts, changed keys, revoked keys, and unreadable trust are rejected before authentication, and `known_hosts` is never created or modified. A non-null custom callback replaces this default.
 
-The default `Algorithms` list includes legacy options for older devices, including CBC ciphers, SHA-1 MACs and key exchange, and `ssh-rsa` host signatures. Set `Algorithms` in the `SshClient` initializer to restrict these defaults in production. OpenSSH strict key exchange is negotiated automatically when the server supports it.
+Stream and stream-factory clients have no trustworthy host identity in the constructor, so they require an explicit non-null verifier. Otherwise `ConnectAsync` throws `InvalidOperationException` before opening the transport or starting the handshake. Bind the verifier to the target SSH server, not the proxy or tunnel endpoint.
 
-### Opt-In Modern Profile
+The default `Algorithms` list is modern-only: AES-GCM and AES-CTR encryption, SHA-2 ETM and non-ETM MACs, `none` compression, RSA-SHA2 and ECDSA host-key signatures, and ECDH/SHA-2 Diffie-Hellman key exchanges. CBC ciphers, 3DES, SHA-1 MACs, SHA-1 key exchanges, and `ssh-rsa` host signatures are not offered by default, and the client never retries with them automatically. OpenSSH strict key exchange is negotiated automatically when the server supports it.
 
-`SshSecureClient` is an opt-in factory that applies modern transport policy and strict `known_hosts` verification without changing existing `SshClient` constructors or defaults:
+For servers that require legacy algorithms, `SshAlgorithms.CreateLegacyCompatible()` returns fresh arrays and descriptors with the legacy-compatible ordered sets. Select only the descriptors that endpoint needs; opting into legacy algorithms does not relax host-key verification. `SshAlgorithms.CreateModern()` remains available and returns a fresh copy of the modern defaults. See [Security Defaults Migration](https://github.com/ncsurfus/Surfus.Shell/blob/master/docs/security-migration.md) for an example and migration steps.
+
+`SshSecureClient` remains available as a convenience factory for explicitly choosing a `known_hosts` path, requiring a verifier at construction for streams, or rejecting a stream factory before transport work:
 
 ```csharp
-await using var modernClient = SshSecureClient.CreateHostClient(host, port);
+await using var modernClient = SshSecureClient.CreateHostClient(host, port, knownHostsPath: path);
 ```
 
-For logical hostname/port clients it uses `SshAlgorithms.CreateModern()` and `KnownHosts.CreateCallback(host, port, addNewHosts: false)` with an optional `knownHostsPath`. Unknown hosts, changed keys, revoked keys, and hosts that only offer legacy algorithms fail during connection setup before authentication; `known_hosts` is never created or modified, and there is no automatic enrollment or legacy retry. `SshSecureClient.CreateHostClientWithVerifier(host, port, verifier)` uses the required caller-supplied verifier instead of `known_hosts`.
+`SshSecureClient.CreateHostClientWithVerifier(host, port, verifier)` uses a caller-supplied verifier instead of `known_hosts`. `SshSecureClient.CreateStreamClient(stream, verifier)` and `CreateStreamClientFromFactory(streamFactory, verifier)` require a non-null verifier before any transport work.
 
-`SshAlgorithms.CreateModern()` can also be assigned directly to `SshClient.Algorithms`; each call returns fresh arrays and descriptors without altering `SshAlgorithms.Default*`. It keeps the modern defaults in their existing order: AES-GCM and AES-CTR encryption, SHA-2 ETM and non-ETM MACs, `none` compression, RSA-SHA2 and ECDSA host-key signatures, and ECDH/SHA-2 Diffie-Hellman key exchanges. It omits CBC, 3DES, SHA-1 MACs, SHA-1 group-exchange/group14 key exchanges, and `ssh-rsa` signatures. No new cryptographic algorithms are added.
-
-For tunneled or custom stream transports, create the transport with `SshSecureClient.CreateStreamClient(stream, verifier)` or `CreateStreamClientFromFactory(streamFactory, verifier)`. Both require a non-null verifier before any transport work. The stream has no implicit logical host identity, so build a strict verifier for the target SSH server, not the proxy or tunnel endpoint, for example `KnownHosts.CreateCallback(targetHost, targetPort, knownHostsPath: path)`.
-
-Current host-key compatibility is RSA and ECDSA (P-256, P-384, P-521); Ed25519 host keys and OpenSSH certificates are not supported yet. `known_hosts` matching uses the key blob type (`ssh-rsa` for RSA keys even when negotiated with `rsa-sha2-256` or `rsa-sha2-512`, or the ECDSA key type), with bare `host` for port 22 and `[host]:port` for non-standard ports. Applications migrating to the opt-in profile need pre-provisioned `known_hosts` entries (or an explicit verifier) and servers that support at least one offered modern algorithm; existing constructors keep their current behavior for compatibility.
+Current host-key compatibility is RSA and ECDSA (P-256, P-384, P-521); Ed25519 host keys and OpenSSH certificates are not supported yet. `known_hosts` matching uses the key blob type (`ssh-rsa` for RSA keys even when negotiated with `rsa-sha2-256` or `rsa-sha2-512`, or the ECDSA key type), with bare `host` for port 22 and `[host]:port` for non-standard ports. Applications upgrading need pre-provisioned `known_hosts` entries (or an explicit verifier) and servers that support at least one offered modern algorithm. See [Security Defaults Migration](https://github.com/ncsurfus/Surfus.Shell/blob/master/docs/security-migration.md) for migration steps and behavior changes.
 
 ## OpenSSH Config Resolution
 

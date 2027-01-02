@@ -15,7 +15,7 @@ public class RekeyWriteGateTests
     {
         // A failed connect sets up default (no-crypto) keys, so WriteMessageAsync can be driven without a live server.
         var stream = new FakeTransportStream(Encoding.ASCII.GetBytes("SSH-2.0-TestServer\r\n"));
-        await using var client = new SshClient(stream);
+        await using var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         await Assert.ThrowsAnyAsync<Exception>(() => client.ConnectAsync(Timeout()));
         // Failed connects dispose the transport, so reattach a fresh wrapper to exercise writes.
         var transport = new FakeTransportStream(Array.Empty<byte>());

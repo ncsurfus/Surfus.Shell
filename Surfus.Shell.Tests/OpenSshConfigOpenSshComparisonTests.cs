@@ -3,6 +3,7 @@ using System.Text;
 
 namespace Surfus.Shell.Tests;
 
+[Collection("OpenSSH")]
 public sealed class OpenSshConfigOpenSshComparisonTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "surfus-openssh-compare-" + Guid.NewGuid().ToString("N"));

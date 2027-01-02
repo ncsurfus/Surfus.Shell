@@ -21,7 +21,7 @@ public class Socks5SyntheticRegressionTests
             endOfStreamWhenDrained: false,
             captureWrites: true
         );
-        await using var client = new SshClient(stream);
+        await using var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetAuthenticated(client, stream);
         await using var forwarder = client.ForwardDynamicPort(
             0,
@@ -72,7 +72,7 @@ public class Socks5SyntheticRegressionTests
     public async Task ForwardDynamicPort_HandshakeDeadlineDuringBlockedSharedWrite_ClosesLocalWithoutCancelingWrite()
     {
         var stream = new BlockingWriteStream();
-        await using var client = new SshClient(stream);
+        await using var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetAuthenticated(client, stream);
         await using var forwarder = client.ForwardDynamicPort(
             0,
@@ -130,7 +130,7 @@ public class Socks5SyntheticRegressionTests
             endOfStreamWhenDrained: false,
             captureWrites: true
         );
-        await using var client = new SshClient(stream);
+        await using var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetAuthenticated(client, stream);
         await using var forwarder = client.ForwardDynamicPort(
             0,
@@ -239,7 +239,7 @@ public class Socks5SyntheticRegressionTests
             endOfStreamWhenDrained: false,
             captureWrites: true
         );
-        var client = new SshClient(stream);
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetAuthenticated(client, stream);
         await using var forwarder = client.ForwardDynamicPort(
             0,
@@ -279,7 +279,7 @@ public class Socks5SyntheticRegressionTests
             endOfStreamWhenDrained: false,
             captureWrites: true
         );
-        await using var client = new SshClient(stream);
+        await using var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetAuthenticated(client, stream);
         SetWriteGate(client, closed: true);
         var forwarder = client.ForwardDynamicPort(
@@ -338,7 +338,7 @@ public class Socks5SyntheticRegressionTests
             endOfStreamWhenDrained: false,
             captureWrites: true
         );
-        await using var client = new SshClient(stream);
+        await using var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetAuthenticated(client, stream);
         SetWriteGate(client, closed: true);
         var forwarder = client.ForwardDynamicPort(
@@ -382,7 +382,7 @@ public class Socks5SyntheticRegressionTests
     public async Task ForwardDynamicPort_LateConfirmationReciprocalClose_DoesNotCancelBlockedSharedWrite()
     {
         var stream = new BlockingWriteStream { BlockNextWrite = false };
-        await using var client = new SshClient(stream);
+        await using var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetAuthenticated(client, stream);
         await using var forwarder = client.ForwardDynamicPort(
             0,
@@ -441,7 +441,7 @@ public class Socks5SyntheticRegressionTests
             endOfStreamWhenDrained: false,
             captureWrites: true
         );
-        await using var client = new SshClient(stream);
+        await using var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetAuthenticated(client, stream);
         var first = client.ForwardDynamicPort(
             0,
@@ -491,7 +491,7 @@ public class Socks5SyntheticRegressionTests
     public async Task ForwardDynamicPort_DisposeDuringCommittedSharedWrite_ReturnsWithoutWaitingOrCanceling()
     {
         var stream = new BlockingWriteStream();
-        await using var client = new SshClient(stream);
+        await using var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetAuthenticated(client, stream);
         var forwarder = client.ForwardDynamicPort(
             0,

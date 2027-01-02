@@ -14,7 +14,7 @@ public class KeyExchangeCancellationTests
         await using var server = await OpenSshTestServer.StartAsync(rekeyLimit: "1M");
         var key = new PrivateKeyAuth(File.ReadAllText(server.PrivateKeyPath));
         using var connectCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(connectCts.Token);
         await client.AuthenticateAsync(Environment.UserName, key, Timeout());
 

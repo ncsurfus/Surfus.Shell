@@ -11,15 +11,21 @@ public sealed class SshTestServer : IAsyncDisposable
 {
     private readonly Process _process;
     private readonly StringBuilder _stderr;
+    private readonly string _tempDir;
 
     public int Port { get; }
     public string HostKeyFingerprint { get; }
+    public string KnownHostsPath { get; }
+    public Func<ReadOnlyMemory<byte>, CancellationToken, Task<bool>> HostKeyVerifier { get; }
 
-    private SshTestServer(Process process, int port, string fingerprint, StringBuilder stderr)
+    private SshTestServer(Process process, string tempDir, int port, string fingerprint, string knownHostsPath, StringBuilder stderr)
     {
         _process = process;
+        _tempDir = tempDir;
         Port = port;
         HostKeyFingerprint = fingerprint;
+        KnownHostsPath = knownHostsPath;
+        HostKeyVerifier = KnownHosts.CreateCallback("127.0.0.1", (ushort)port, knownHostsPath: knownHostsPath);
         _stderr = stderr;
     }
 
@@ -149,11 +155,12 @@ public sealed class SshTestServer : IAsyncDisposable
         {
             int port = 0;
             string fingerprint = "";
+            string hostKeyPublic = "";
 
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             try
             {
-                for (var i = 0; i < 2; i++)
+                for (var i = 0; i < 3; i++)
                 {
                     var line = await process.StandardOutput.ReadLineAsync(cts.Token);
                     if (line == null)
@@ -163,6 +170,8 @@ public sealed class SshTestServer : IAsyncDisposable
                         port = int.Parse(line["LISTENING:".Length..]);
                     else if (line.StartsWith("HOSTKEY:"))
                         fingerprint = line["HOSTKEY:".Length..];
+                    else if (line.StartsWith("HOSTKEY_PUB:"))
+                        hostKeyPublic = line["HOSTKEY_PUB:".Length..];
                 }
             }
             catch (OperationCanceledException)
@@ -172,8 +181,16 @@ public sealed class SshTestServer : IAsyncDisposable
 
             if (port == 0)
                 throw new Exception("Failed to read port from test SSH server");
+            if (string.IsNullOrWhiteSpace(hostKeyPublic))
+                throw new Exception("Failed to read test SSH server public host key");
 
-            return new SshTestServer(process, port, fingerprint, stderr);
+            var tempDir = Path.Combine(Path.GetTempPath(), $"surfus-go-server-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            var knownHostsPath = Path.Combine(tempDir, "known_hosts");
+            var knownHostsLine = TestHostKeys.FormatKnownHostsLine($"[127.0.0.1]:{port}", hostKeyPublic);
+            await TestHostKeys.WriteKnownHostsAsync(knownHostsPath, knownHostsLine);
+
+            return new SshTestServer(process, tempDir, port, fingerprint, knownHostsPath, stderr);
         }
         catch (Exception ex)
         {
@@ -220,6 +237,11 @@ public sealed class SshTestServer : IAsyncDisposable
         catch { }
 
         _process.Dispose();
+        try
+        {
+            Directory.Delete(_tempDir, recursive: true);
+        }
+        catch { }
     }
 
     private static string FindServerBinary()

@@ -19,7 +19,7 @@ public class OpenSshIntegrationTests
     public async Task ConnectAndAuthenticate_PublicKey()
     {
         await using var server = await OpenSshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
 
         var key = new PrivateKeyAuth(File.ReadAllText(server.PrivateKeyPath));
@@ -38,7 +38,7 @@ public class OpenSshIntegrationTests
         var pem = await File.ReadAllTextAsync(server.PrivateKeyPath);
         Assert.StartsWith("-----BEGIN OPENSSH PRIVATE KEY-----", pem);
 
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(Environment.UserName, new PrivateKeyAuth(pem, password), Timeout());
         Assert.True(client.IsConnected);
@@ -48,7 +48,7 @@ public class OpenSshIntegrationTests
     public async Task ConnectAndAuthenticate_PublicKey_Rsa()
     {
         await using var server = await OpenSshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
 
         var key = new PrivateKeyAuth(File.ReadAllText(server.RsaPrivateKeyPath));
@@ -81,7 +81,7 @@ public class OpenSshIntegrationTests
             Assert.Single(keys);
             Assert.Equal("ssh-rsa", keys[0].KeyType);
 
-            await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+            await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
             await client.ConnectAsync(Timeout(20));
             await client.AuthenticateAsync(Environment.UserName, agent, keys[0], Timeout(20));
 
@@ -109,6 +109,7 @@ public class OpenSshIntegrationTests
         await using var server = await OpenSshTestServer.StartAsync(kexAlgorithms: kex);
         await using var client = new SshClient("127.0.0.1", (ushort)server.Port)
         {
+            HostKeyCallback = server.HostKeyVerifier,
             Algorithms = new SshAlgorithms
             {
                 KeyExchange = SshAlgorithms.DefaultKeyExchange.Where(d => d.Name == kex).ToArray()
@@ -131,6 +132,7 @@ public class OpenSshIntegrationTests
         await using var server = await OpenSshTestServer.StartAsync(ciphers: cipher);
         await using var client = new SshClient("127.0.0.1", (ushort)server.Port)
         {
+            HostKeyCallback = server.HostKeyVerifier,
             Algorithms = new SshAlgorithms
             {
                 Encryption = SshAlgorithms.DefaultEncryption.Where(d => d.Name == cipher).ToArray()
@@ -157,6 +159,7 @@ public class OpenSshIntegrationTests
         await using var server = await OpenSshTestServer.StartAsync(macs: mac);
         await using var client = new SshClient("127.0.0.1", (ushort)server.Port)
         {
+            HostKeyCallback = server.HostKeyVerifier,
             Algorithms = new SshAlgorithms
             {
                 Mac = SshAlgorithms.DefaultMac.Where(d => d.Name == mac).ToArray()
@@ -178,7 +181,15 @@ public class OpenSshIntegrationTests
     {
         // OpenSSH rekeys after 1GB by default, but we can set RekeyLimit low
         await using var server = await OpenSshTestServer.StartAsync(rekeyLimit: "1M");
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        var verifications = 0;
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port)
+        {
+            HostKeyCallback = (key, token) =>
+            {
+                Interlocked.Increment(ref verifications);
+                return server.HostKeyVerifier(key, token);
+            },
+        };
         await client.ConnectAsync(Timeout(30));
         var key = new PrivateKeyAuth(File.ReadAllText(server.PrivateKeyPath));
         await client.AuthenticateAsync(Environment.UserName, key, Timeout(30));
@@ -209,6 +220,42 @@ public class OpenSshIntegrationTests
         var followMs = new MemoryStream();
         await followUp.StandardOutput.CopyToAsync(followMs, Timeout(30));
         Assert.Contains("after_rekey", Encoding.UTF8.GetString(followMs.ToArray()));
+        Assert.True(verifications >= 2, $"Expected host key verification on rekey, saw {verifications} call(s).");
+    }
+
+    [Fact]
+    public async Task RekeyWithRejectedHostKey_FailsConnection()
+    {
+        await using var server = await OpenSshTestServer.StartAsync(rekeyLimit: "1M");
+        var verifications = 0;
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port)
+        {
+            HostKeyCallback = (key, token) =>
+            {
+                var count = Interlocked.Increment(ref verifications);
+                return count == 1 ? server.HostKeyVerifier(key, token) : Task.FromResult(false);
+            },
+        };
+        await client.ConnectAsync(Timeout(30));
+        var key = new PrivateKeyAuth(File.ReadAllText(server.PrivateKeyPath));
+        await client.AuthenticateAsync(Environment.UserName, key, Timeout(30));
+
+        await using var command = await client.CreateCommandAsync(Timeout(30));
+        await command.StartAsync("head -c 4194304 /dev/zero", Timeout(30));
+        var buffer = new byte[32 * 1024];
+        var readFailed = false;
+        try
+        {
+            while (await command.StandardOutput.ReadAsync(buffer, Timeout(30)) > 0) { }
+        }
+        catch (Exception)
+        {
+            readFailed = true;
+        }
+
+        Assert.True(readFailed);
+        Assert.True(verifications >= 2, $"Expected host key verification on rekey, saw {verifications} call(s).");
+        Assert.False(client.IsConnected);
     }
 
     [Fact]
@@ -218,7 +265,7 @@ public class OpenSshIntegrationTests
             clientAliveInterval: "1",
             clientAliveCountMax: "1"
         );
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         var key = new PrivateKeyAuth(File.ReadAllText(server.PrivateKeyPath));
         await client.AuthenticateAsync(Environment.UserName, key, Timeout());
@@ -242,6 +289,7 @@ public class OpenSshIntegrationTests
         );
         await using var client = new SshClient("127.0.0.1", (ushort)server.Port)
         {
+            HostKeyCallback = server.HostKeyVerifier,
             KeepAlive = new KeepAliveOptions(TimeSpan.FromMilliseconds(100), countMax: 2),
         };
         await client.ConnectAsync(Timeout());
@@ -282,7 +330,7 @@ public class OpenSshIntegrationTests
     public async Task ExecCommand()
     {
         await using var server = await OpenSshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
 
         var key = new PrivateKeyAuth(File.ReadAllText(server.PrivateKeyPath));
@@ -302,7 +350,7 @@ public class OpenSshIntegrationTests
     public async Task Terminal_EchoBack()
     {
         await using var server = await OpenSshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
 
         var key = new PrivateKeyAuth(File.ReadAllText(server.PrivateKeyPath));

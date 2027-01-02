@@ -491,6 +491,7 @@ public class WireParsingBoundsLiveOpenSshTests
         await using var server = await OpenSshTestServer.StartAsync(ciphers: "aes128-ctr", macs: mac);
         await using var client = new SshClient("127.0.0.1", (ushort)server.Port)
         {
+            HostKeyCallback = server.HostKeyVerifier,
             Algorithms = new SshAlgorithms
             {
                 Encryption = SshAlgorithms.DefaultEncryption.Where(d => d.Name == "aes128-ctr").ToArray(),

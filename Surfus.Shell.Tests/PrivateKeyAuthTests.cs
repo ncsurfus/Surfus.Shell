@@ -42,7 +42,7 @@ public class PrivateKeyAuthTests
         try
         {
             await using var server = await SshTestServer.StartAsync(pass: "123456", authorizedKeyPath: pubKeyPath, requireCode: true);
-            await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+            await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
             await client.ConnectAsync(Timeout());
             var prompts = new List<string>();
             var interactive = new KeyboardInteractiveAuth((KeyboardInteractivePrompt prompt, CancellationToken token) =>
@@ -72,7 +72,7 @@ public class PrivateKeyAuthTests
         try
         {
             await using var server = await SshTestServer.StartAsync(pass: "123456", authorizedKeyPath: pubKeyPath, requireCode: true);
-            await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+            await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
             await client.ConnectAsync(Timeout());
 
             IAuthMethod[] keyOnly = [new PrivateKeyAuth(pem)];
@@ -105,7 +105,7 @@ public class PrivateKeyAuthTests
         try
         {
             await using var server = await SshTestServer.StartAsync(authorizedKeyPath: pubKeyPath);
-            await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+            await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
             await client.ConnectAsync(Timeout());
             await client.AuthenticateAsync(User, new PrivateKeyAuth(pem), Timeout());
             Assert.True(client.IsConnected);
@@ -123,7 +123,7 @@ public class PrivateKeyAuthTests
         try
         {
             await using var server = await SshTestServer.StartAsync(authorizedKeyPath: pubKeyPath);
-            await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+            await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
             await client.ConnectAsync(Timeout());
             await client.AuthenticateAsync(User, new PrivateKeyAuth(pem), Timeout());
             Assert.True(client.IsConnected);
@@ -144,7 +144,7 @@ public class PrivateKeyAuthTests
         try
         {
             await using var server = await SshTestServer.StartAsync(authorizedKeyPath: pubKeyPath);
-            await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+            await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
             await client.ConnectAsync(Timeout());
             await Assert.ThrowsAsync<Exceptions.SshInvalidCredentials>(
                 () => client.AuthenticateAsync(User, new PrivateKeyAuth(wrongPem), Timeout())
@@ -167,7 +167,7 @@ public class PrivateKeyAuthTests
         try
         {
             await using var server = await SshTestServer.StartAsync(authorizedKeyPath: pubKeyPath);
-            await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+            await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
             await client.ConnectAsync(Timeout());
             await client.AuthenticateAsync(User, new PrivateKeyAuth(rsa), Timeout());
             Assert.True(client.IsConnected);

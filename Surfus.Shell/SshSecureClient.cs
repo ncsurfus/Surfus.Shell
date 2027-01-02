@@ -6,8 +6,9 @@ using System.Threading.Tasks;
 namespace Surfus.Shell
 {
     /// <summary>
-    /// Opt-in factory for SSH clients that use modern transport algorithms and require host-key verification.
-    /// Existing <see cref="SshClient"/> constructors and defaults are unchanged.
+    /// Factory helpers for SSH clients that use modern transport algorithms and require host-key verification.
+    /// <see cref="SshClient"/> uses these defaults, so these helpers are mainly useful for explicitly choosing
+    /// a known_hosts path or rejecting stream factories before transport work.
     /// </summary>
     public static class SshSecureClient
     {

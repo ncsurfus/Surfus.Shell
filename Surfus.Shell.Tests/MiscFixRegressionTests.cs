@@ -138,7 +138,7 @@ public class MiscFixRegressionTests
                 }
 
                 await using var _ = server;
-                await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+                await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
                 await client.ConnectAsync(Timeout());
                 await client.AuthenticateAsync(User, Pass, Timeout());
                 var scp = new ScpClient(client);
@@ -189,7 +189,7 @@ public class MiscFixRegressionTests
                 }
 
                 await using var _ = server;
-                await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+                await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
                 await client.ConnectAsync(Timeout());
                 await client.AuthenticateAsync(User, Pass, Timeout());
                 var scp = new ScpClient(client);

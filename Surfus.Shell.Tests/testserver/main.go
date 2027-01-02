@@ -122,6 +122,7 @@ func main() {
 
 	fmt.Printf("LISTENING:%d\n", listener.Addr().(*net.TCPAddr).Port)
 	fmt.Printf("HOSTKEY:%s\n", ssh.FingerprintSHA256(signer.PublicKey()))
+	fmt.Printf("HOSTKEY_PUB:%s\n", strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))))
 	os.Stdout.Sync()
 
 	// Shutdown on signal or timeout

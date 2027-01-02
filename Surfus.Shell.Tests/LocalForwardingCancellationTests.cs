@@ -17,7 +17,7 @@ public class LocalForwardingCancellationTests
     public async Task ForwardLocalPort_CancellationDuringCommittedBlockedDataWrite_ReturnsPromptlyAndChannelSettles()
     {
         var stream = new GatedTransportStream();
-        await using var client = new SshClient(stream);
+        await using var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetAuthenticated(client, stream);
         var (forwardPort, forwardTask, lifetime, local, channel) = await EstablishAsync(client, stream);
         using (local)
@@ -66,7 +66,7 @@ public class LocalForwardingCancellationTests
     public async Task ForwardLocalPort_CancellationBlockedReciprocalClose_UsesNonCancelableWriteAndSettles()
     {
         var stream = new GatedTransportStream();
-        await using var client = new SshClient(stream);
+        await using var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetAuthenticated(client, stream);
         var (forwardPort, forwardTask, lifetime, local, channel) = await EstablishAsync(client, stream);
         using (local)

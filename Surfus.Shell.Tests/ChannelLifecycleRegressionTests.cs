@@ -279,7 +279,7 @@ public class ChannelLifecycleRegressionTests
     [Fact]
     public async Task InboundChannelClose_UnregistersChannelFromClient()
     {
-        await using var client = new SshClient("127.0.0.1");
+        await using var client = new SshClient("127.0.0.1") { HostKeyCallback = TestHostKeys.AcceptAny };
         var channel = await OpenRegisteredTestChannelAsync(client);
 
         using var close = CreateRecipientMessage(MessageType.SSH_MSG_CHANNEL_CLOSE, channel.ClientId);
@@ -293,7 +293,7 @@ public class ChannelLifecycleRegressionTests
     [Fact]
     public async Task ChannelOnError_UnregistersChannelFromClient()
     {
-        await using var client = new SshClient("127.0.0.1");
+        await using var client = new SshClient("127.0.0.1") { HostKeyCallback = TestHostKeys.AcceptAny };
         var channel = await OpenRegisteredTestChannelAsync(client);
 
         ((IMessageHandler)channel).OnError(new SshException("connection lost"));
@@ -307,7 +307,7 @@ public class ChannelLifecycleRegressionTests
     [Fact]
     public async Task ChannelCloseAsync_UnregistersChannelFromClient()
     {
-        await using var client = new SshClient("127.0.0.1");
+        await using var client = new SshClient("127.0.0.1") { HostKeyCallback = TestHostKeys.AcceptAny };
         var channel = await OpenRegisteredTestChannelAsync(client);
 
         await channel.CloseAsync(CancellationToken.None);
@@ -540,7 +540,7 @@ public class ChannelLifecycleRegressionTests
         int channelCount
     )
     {
-        var client = new SshClient(transport);
+        var client = new SshClient(transport) { HostKeyCallback = TestHostKeys.AcceptAny };
         typeof(SshClient).GetField("_stream", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(client, transport);
         typeof(SshClient)
             .GetField("_sshClientState", BindingFlags.NonPublic | BindingFlags.Instance)!

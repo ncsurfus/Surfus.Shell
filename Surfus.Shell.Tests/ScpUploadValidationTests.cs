@@ -5,7 +5,7 @@ namespace Surfus.Shell.Tests;
 public class ScpUploadValidationTests
 {
     // Validation runs before anything touches the client, so an unconnected client is enough.
-    private static ScpClient CreateClient() => new(new SshClient("127.0.0.1", 1));
+    private static ScpClient CreateClient() => new(new SshClient("127.0.0.1", 1) { HostKeyCallback = TestHostKeys.AcceptAny });
 
     [Theory]
     [InlineData("")]

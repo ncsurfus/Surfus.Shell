@@ -386,7 +386,7 @@ public class Socks5ForwardingTests
             Socks5ForwardingExtensions.ForwardDynamicPort(null!, 0)
         );
 
-        await using var client = new SshClient("127.0.0.1", 22);
+        await using var client = new SshClient("127.0.0.1", 22) { HostKeyCallback = TestHostKeys.AcceptAny };
 
         Assert.Throws<ArgumentOutOfRangeException>(() => client.ForwardDynamicPort(-1));
         Assert.Throws<ArgumentOutOfRangeException>(() => client.ForwardDynamicPort(65536));

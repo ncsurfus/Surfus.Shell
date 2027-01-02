@@ -16,7 +16,7 @@ public class DisconnectTeardownTests
     {
         var packet = BuildPacket(MessageType.SSH_MSG_DISCONNECT, BuildDisconnectPayload(14, "Too many authentication failures", "en-US"));
         var stream = new FakeTransportStream(packet, endOfStreamWhenDrained: false);
-        var client = new SshClient(stream);
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         var closeCalled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         SetField(client, "_stream", stream);
         SetField(
@@ -62,7 +62,7 @@ public class DisconnectTeardownTests
     {
         var packet = BuildPacket(MessageType.SSH_MSG_DISCONNECT, new byte[] { 0, 0 });
         var stream = new FakeTransportStream(packet, endOfStreamWhenDrained: false);
-        var client = new SshClient(stream);
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         var closeCalled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         SetField(client, "_stream", stream);
         SetField(

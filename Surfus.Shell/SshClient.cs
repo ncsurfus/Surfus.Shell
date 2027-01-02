@@ -91,6 +91,8 @@ namespace Surfus.Shell
         /// </summary>
         private readonly Func<CancellationToken, Task<(Stream Stream, Func<ValueTask>? OnCloseAsync)>> _streamFactory;
 
+        private readonly (string Host, ushort Port)? _destination;
+
         /// <summary>
         /// Callback invoked once when the client is closed, to clean up the transport.
         /// </summary>
@@ -497,13 +499,16 @@ namespace Surfus.Shell
 
         /// <summary>
         /// When set, calls this callback function to determine if the host key is valid and if the connection should continue.
-        /// When null (the default), all host keys are accepted. Invoked only after the server signature over the exchange hash is verified.
-        /// Use <see cref="KnownHosts.CreateCallback"/> for OpenSSH known_hosts verification.
+        /// When null, hostname/port clients verify strictly against <see cref="KnownHosts.DefaultFilePath"/> without
+        /// enrolling new hosts, and stream clients fail connection setup before starting the handshake.
+        /// Invoked only after the server signature over the exchange hash is verified.
+        /// Use <see cref="KnownHosts.CreateCallback"/> for explicit OpenSSH known_hosts verification.
         /// </summary>
         public Func<ReadOnlyMemory<byte>, CancellationToken, Task<bool>>? HostKeyCallback { get; init; }
 
         /// <summary>
-        /// Configures which algorithms are offered during key exchange. Defaults to all supported algorithms.
+        /// Configures which algorithms are offered during key exchange. Defaults to modern algorithms;
+        /// use <see cref="SshAlgorithms.CreateLegacyCompatible"/> only for endpoints that require legacy algorithms.
         /// </summary>
         public SshAlgorithms Algorithms { get; init; } = new();
 
@@ -517,9 +522,11 @@ namespace Surfus.Shell
 
         /// <summary>
         /// An SshClient that connects to the designated hostname and port.
+        /// When HostKeyCallback is not set, the host key is verified strictly against <see cref="KnownHosts.DefaultFilePath"/>.
         /// </summary>
         public SshClient(string hostname, ushort port = 22)
         {
+            _destination = (hostname, port);
             _streamFactory = async ct =>
             {
                 var tcp = new TcpClient();
@@ -551,6 +558,7 @@ namespace Surfus.Shell
         /// <summary>
         /// An SshClient that uses a custom stream factory for the transport.
         /// The factory returns a stream and an optional callback invoked when the client is closed.
+        /// <see cref="HostKeyCallback"/> must be set before connecting because the stream has no implicit host identity.
         /// </summary>
         public SshClient(Func<CancellationToken, Task<(Stream Stream, Func<ValueTask>? OnCloseAsync)>> streamFactory)
         {
@@ -563,6 +571,7 @@ namespace Surfus.Shell
         /// <summary>
         /// An SshClient that uses an existing stream for the transport.
         /// The caller must not dispose the stream while the client is in use; the client takes ownership.
+        /// <see cref="HostKeyCallback"/> must be set before connecting because the stream has no implicit host identity.
         /// </summary>
         public SshClient(Stream stream)
         {
@@ -572,6 +581,22 @@ namespace Surfus.Shell
             ConnectionInfo = new SshConnectionInfo();
         }
 
+        private Func<ReadOnlyMemory<byte>, CancellationToken, Task<bool>> ResolveHostKeyCallback()
+        {
+            if (HostKeyCallback != null)
+            {
+                return HostKeyCallback;
+            }
+            if (_destination is not { } destination)
+            {
+                throw new InvalidOperationException(
+                    "HostKeyCallback is required for stream transports because the destination host and port are unknown. "
+                        + "Use KnownHosts.CreateCallback with the target server's host and port, or provide a custom verifier."
+                );
+            }
+            return KnownHosts.CreateCallback(destination.Host, destination.Port, addNewHosts: false);
+        }
+
         /// <summary>
         /// ConnectAsync connects to the SSH server.
         /// </summary>
@@ -579,6 +604,7 @@ namespace Surfus.Shell
         /// <returns>A task representing the state of the connection attempt</returns>
         public async Task ConnectAsync(CancellationToken cancellationToken)
         {
+            var hostKeyCallback = ResolveHostKeyCallback();
             CancellationToken closeToken;
             TaskCompletionSource completion;
             lock (_lifecycleLock)
@@ -643,7 +669,7 @@ namespace Surfus.Shell
                     {
                         throw new OperationCanceledException("The connection attempt was cancelled.", connectToken);
                     }
-                    keyExchanger = new SshKeyExchanger(ConnectionInfo, HostKeyCallback, Algorithms)
+                    keyExchanger = new SshKeyExchanger(ConnectionInfo, hostKeyCallback, Algorithms)
                     {
                         OnSend = WriteMessageAsync,
                         CloseToken = closeToken

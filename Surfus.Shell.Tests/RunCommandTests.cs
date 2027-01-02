@@ -12,7 +12,7 @@ public class RunCommandTests
 
     private static async Task<SshClient> ConnectAsync(SshTestServer server)
     {
-        var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
         return client;

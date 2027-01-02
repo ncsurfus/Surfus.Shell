@@ -12,7 +12,7 @@ public class ClientStateValidationTests
     public async Task Authenticate_WhenAlreadyAuthenticated_FailsLocallyWithoutOutgoingWrites()
     {
         var stream = new FakeTransportStream(Array.Empty<byte>(), endOfStreamWhenDrained: false, captureWrites: true);
-        var client = new SshClient(stream);
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetField(client, "_stream", stream);
         SetField(client, "_sshClientState", SshClient.State.Authenticated);
         try
@@ -33,7 +33,7 @@ public class ClientStateValidationTests
     public async Task OpenChannel_BeforeAuthentication_FailsLocallyWithoutOutgoingWrites()
     {
         var stream = new FakeTransportStream(Array.Empty<byte>(), endOfStreamWhenDrained: false, captureWrites: true);
-        var client = new SshClient(stream);
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetField(client, "_stream", stream);
         SetField(client, "_sshClientState", SshClient.State.Connected);
         try

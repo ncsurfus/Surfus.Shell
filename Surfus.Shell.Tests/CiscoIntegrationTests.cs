@@ -15,7 +15,7 @@ public class CiscoIntegrationTests
     public async Task CiscoInitializeAndEnable_CompletesAgainstCiscoShell()
     {
         await using var server = await SshTestServer.StartAsync(shellMode: "cisco");
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
 

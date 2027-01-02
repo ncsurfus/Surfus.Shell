@@ -24,7 +24,7 @@ public class LifecycleConcurrencyTests
             started.TrySetResult();
             await release.Task.WaitAsync(ct);
             return ((Stream)new MemoryStream(), (Func<ValueTask>?)null);
-        });
+        }) { HostKeyCallback = TestHostKeys.AcceptAny };
         using var cts = new CancellationTokenSource();
 
         var first = client.ConnectAsync(cts.Token);
@@ -44,7 +44,7 @@ public class LifecycleConcurrencyTests
     public async Task ConcurrentAuthenticateAsync_IsRejectedWithoutRacingState()
     {
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
 
         var requestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -72,7 +72,7 @@ public class LifecycleConcurrencyTests
         {
             factoryStarted.TrySetResult();
             return factoryRelease.Task;
-        });
+        }) { HostKeyCallback = TestHostKeys.AcceptAny };
 
         var connectTask = client.ConnectAsync(CancellationToken.None);
         await factoryStarted.Task.WaitAsync(Timeout());
@@ -113,7 +113,7 @@ public class LifecycleConcurrencyTests
         {
             factoryStarted.TrySetResult();
             return factoryRelease.Task;
-        });
+        }) { HostKeyCallback = TestHostKeys.AcceptAny };
         using var cts = new CancellationTokenSource();
 
         var connectTask = client.ConnectAsync(cts.Token);
@@ -158,7 +158,7 @@ public class LifecycleConcurrencyTests
                 throw;
             }
             return ((Stream)new MemoryStream(), (Func<ValueTask>?)null);
-        });
+        }) { HostKeyCallback = TestHostKeys.AcceptAny };
 
         var connectTask = client.ConnectAsync(CancellationToken.None);
         await factoryStarted.Task.WaitAsync(Timeout());
@@ -186,7 +186,7 @@ public class LifecycleConcurrencyTests
                     }
                 )
             )
-        );
+        ) { HostKeyCallback = TestHostKeys.AcceptAny };
 
         var connectTask = client.ConnectAsync(CancellationToken.None);
         await stream.BlockingReadStarted.Task.WaitAsync(Timeout());
@@ -218,7 +218,7 @@ public class LifecycleConcurrencyTests
                     tcp.Dispose();
                 })
             );
-        });
+        }) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync("testuser", "testpass", Timeout());
 
@@ -243,7 +243,7 @@ public class LifecycleConcurrencyTests
                     }
                 )
             )
-        );
+        ) { HostKeyCallback = TestHostKeys.AcceptAny };
 
         await Assert.ThrowsAnyAsync<Exception>(() => client.ConnectAsync(Timeout()));
         await closeCalled.Task.WaitAsync(Timeout());

@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
+using Surfus.Shell.Exceptions;
 
 namespace Surfus.Shell.Tests;
 
@@ -26,6 +27,22 @@ public sealed class KnownHostsVerifierTests : IDisposable
     }
 
     private static CancellationToken Timeout(int seconds = 15) => new CancellationTokenSource(TimeSpan.FromSeconds(seconds)).Token;
+
+    private async Task WithIsolatedHomeAsync(Func<string, Task> action)
+    {
+        var previousHome = Environment.GetEnvironmentVariable("HOME");
+        Environment.SetEnvironmentVariable("HOME", _dir);
+        try
+        {
+            var defaultPath = KnownHosts.DefaultFilePath;
+            Assert.Equal(Path.Combine(_dir, ".ssh", "known_hosts"), defaultPath);
+            await action(defaultPath);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("HOME", previousHome);
+        }
+    }
 
     private static byte[] MakeKeyBlob(string keyType, byte seed = 1)
     {
@@ -121,6 +138,27 @@ public sealed class KnownHostsVerifierTests : IDisposable
             var unchanged = await File.ReadAllTextAsync(_path);
             Assert.False(await KnownHosts.VerifyAsync("example.com", 22, blob, addNewHosts: true, knownHostsPath: _path));
             Assert.Equal(unchanged, await File.ReadAllTextAsync(_path));
+        }
+    }
+
+    [Fact]
+    public async Task RevokedMarker_RejectsMatchingKeyFromAnyHostOrWildcard()
+    {
+        var blob = MakeKeyBlob("ssh-rsa", 25);
+        foreach (
+            var revoked in new[]
+            {
+                Line("*", "ssh-rsa", blob, marker: "@revoked"),
+                Line("other.example.com", "ssh-rsa", blob, marker: "@revoked"),
+            }
+        )
+        {
+            await File.WriteAllLinesAsync(_path, [Line("example.com", "ssh-rsa", blob), revoked]);
+            var before = await File.ReadAllTextAsync(_path);
+
+            Assert.False(await KnownHosts.VerifyAsync("example.com", 22, blob, addNewHosts: true, knownHostsPath: _path));
+            Assert.False(await KnownHosts.VerifyAsync("other.example.com", 22, blob, addNewHosts: true, knownHostsPath: _path));
+            Assert.Equal(before, await File.ReadAllTextAsync(_path));
         }
     }
 
@@ -289,23 +327,174 @@ public sealed class KnownHostsVerifierTests : IDisposable
         Assert.True(Path.IsPathRooted(KnownHosts.DefaultFilePath));
     }
 
-    [Fact]
-    public async Task DefaultSshClient_WithNullHostKeyCallback_StillConnects()
+    [UnixFact]
+    public async Task DefaultSshClient_UnknownHost_RejectsWithoutEnrollmentOrAuthentication()
     {
         await using var server = await OpenSshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
-        Assert.Null(client.HostKeyCallback);
-        await client.ConnectAsync(Timeout());
-        Assert.True(client.IsConnected);
-        Assert.True(
-            await KnownHosts.VerifyAsync(
-                "127.0.0.1",
-                server.Port,
-                client.ConnectionInfo.ServerCertificate,
-                addNewHosts: true,
-                knownHostsPath: _path
+        var port = (ushort)server.Port;
+        await WithIsolatedHomeAsync(async defaultPath =>
+        {
+            Assert.False(File.Exists(defaultPath));
+
+            await using var client = new SshClient("127.0.0.1", port);
+            Assert.Null(client.HostKeyCallback);
+            var error = await Assert.ThrowsAnyAsync<Exception>(() => client.ConnectAsync(Timeout()));
+
+            Assert.Contains("Rejected Host Key", error.Message);
+            Assert.False(client.IsConnected);
+            Assert.False(File.Exists(defaultPath));
+            await Assert.ThrowsAsync<SshException>(() => client.AuthenticateAsync("user", "secret", Timeout()));
+
+            await using var explicitNull = new SshClient("127.0.0.1", port) { HostKeyCallback = null };
+            var explicitNullError = await Assert.ThrowsAnyAsync<Exception>(() => explicitNull.ConnectAsync(Timeout()));
+            Assert.Contains("Rejected Host Key", explicitNullError.Message);
+            Assert.False(explicitNull.IsConnected);
+            Assert.DoesNotContain("userauth", server.Stderr, StringComparison.OrdinalIgnoreCase);
+        });
+    }
+
+    [UnixFact]
+    public async Task DefaultSshClient_WithPinnedDefaultKnownHosts_ConnectsAndDoesNotWrite()
+    {
+        await using var server = await OpenSshTestServer.StartAsync();
+        var port = (ushort)server.Port;
+        await WithIsolatedHomeAsync(async defaultPath =>
+        {
+            await TestHostKeys.WriteKnownHostsAsync(defaultPath, await TestHostKeys.HostKeyLineAsync(server, "127.0.0.1"));
+
+            await using (var wrongPort = new SshClient("127.0.0.1", port))
+            {
+                await Assert.ThrowsAsync<SshException>(() => wrongPort.ConnectAsync(Timeout()));
+            }
+
+            await TestHostKeys.WriteKnownHostsAsync(defaultPath, await TestHostKeys.HostKeyLineAsync(server, $"[127.0.0.1]:{port}"));
+            var before = await File.ReadAllBytesAsync(defaultPath);
+
+            await using (var client = new SshClient("127.0.0.1", port))
+            {
+                await client.ConnectAsync(Timeout());
+                Assert.True(client.IsConnected);
+            }
+
+            await using (var explicitNull = new SshClient("127.0.0.1", port) { HostKeyCallback = null })
+            {
+                await explicitNull.ConnectAsync(Timeout());
+                Assert.True(explicitNull.IsConnected);
+            }
+
+            Assert.Equal(before, await File.ReadAllBytesAsync(defaultPath));
+        });
+    }
+
+    [UnixFact]
+    public async Task DefaultSshClient_ChangedOrRevokedHostKey_RejectsWithoutWritesOrAuthentication()
+    {
+        await using var server = await OpenSshTestServer.StartAsync();
+        var port = (ushort)server.Port;
+        await WithIsolatedHomeAsync(async defaultPath =>
+        {
+            await TestHostKeys.WriteKnownHostsAsync(
+                defaultPath,
+                await TestHostKeys.GenerateOtherHostKeyLineAsync(_dir, $"[127.0.0.1]:{port}")
+            );
+            var before = await File.ReadAllBytesAsync(defaultPath);
+
+            await using (var changed = new SshClient("127.0.0.1", port))
+            {
+                var error = await Assert.ThrowsAnyAsync<Exception>(() => changed.ConnectAsync(Timeout()));
+                Assert.Contains("Rejected Host Key", error.Message);
+                Assert.False(changed.IsConnected);
+            }
+            Assert.Equal(before, await File.ReadAllBytesAsync(defaultPath));
+
+            await TestHostKeys.WriteKnownHostsAsync(
+                defaultPath,
+                "@revoked " + (await TestHostKeys.HostKeyLineAsync(server, $"[127.0.0.1]:{port}"))
+            );
+            before = await File.ReadAllBytesAsync(defaultPath);
+            await using (var revoked = new SshClient("127.0.0.1", port))
+            {
+                var error = await Assert.ThrowsAnyAsync<Exception>(() => revoked.ConnectAsync(Timeout()));
+                Assert.Contains("Rejected Host Key", error.Message);
+                Assert.False(revoked.IsConnected);
+            }
+            Assert.Equal(before, await File.ReadAllBytesAsync(defaultPath));
+            Assert.DoesNotContain("userauth", server.Stderr, StringComparison.OrdinalIgnoreCase);
+        });
+    }
+
+    [UnixFact]
+    public async Task DefaultSshClient_UnreadableKnownHosts_RejectsWithoutAuthentication()
+    {
+        await using var server = await OpenSshTestServer.StartAsync();
+        var port = (ushort)server.Port;
+        await WithIsolatedHomeAsync(async defaultPath =>
+        {
+            if (OperatingSystem.IsWindows())
+                return;
+            await TestHostKeys.WriteKnownHostsAsync(defaultPath, await TestHostKeys.HostKeyLineAsync(server, $"[127.0.0.1]:{port}"));
+            var before = await File.ReadAllBytesAsync(defaultPath);
+            var originalMode = File.GetUnixFileMode(defaultPath);
+            try
+            {
+                File.SetUnixFileMode(defaultPath, UnixFileMode.None);
+                try
+                {
+                    await File.ReadAllBytesAsync(defaultPath);
+                    // Privileged runners ignore mode bits, so only assert rejection when unreadable.
+                    return;
+                }
+                catch (UnauthorizedAccessException) { }
+
+                await using var client = new SshClient("127.0.0.1", port);
+                var error = await Assert.ThrowsAnyAsync<Exception>(() => client.ConnectAsync(Timeout()));
+                Assert.Contains("Rejected Host Key", error.Message);
+                Assert.False(client.IsConnected);
+                Assert.DoesNotContain("userauth", server.Stderr, StringComparison.OrdinalIgnoreCase);
+            }
+            finally
+            {
+                File.SetUnixFileMode(defaultPath, originalMode);
+            }
+            Assert.Equal(before, await File.ReadAllBytesAsync(defaultPath));
+        });
+    }
+
+    [UnixFact]
+    public async Task DefaultSshClient_CustomCallbackTakesPrecedenceOverDefaultKnownHosts()
+    {
+        await using var server = await OpenSshTestServer.StartAsync();
+        var port = (ushort)server.Port;
+        await WithIsolatedHomeAsync(async defaultPath =>
+        {
+            await TestHostKeys.WriteKnownHostsAsync(defaultPath, await TestHostKeys.HostKeyLineAsync(server, $"[127.0.0.1]:{port}"));
+
+            await using (var rejecting = new SshClient("127.0.0.1", port) { HostKeyCallback = (_, _) => Task.FromResult(false) })
+            {
+                var error = await Assert.ThrowsAnyAsync<Exception>(() => rejecting.ConnectAsync(Timeout()));
+                Assert.Contains("Rejected Host Key", error.Message);
+                Assert.False(rejecting.IsConnected);
+            }
+
+            File.Delete(defaultPath);
+            var accepts = 0;
+            await using (
+                var accepting = new SshClient("127.0.0.1", port)
+                {
+                    HostKeyCallback = (_, _) =>
+                    {
+                        accepts++;
+                        return Task.FromResult(true);
+                    },
+                }
             )
-        );
+            {
+                await accepting.ConnectAsync(Timeout());
+                Assert.True(accepting.IsConnected);
+            }
+            Assert.Equal(1, accepts);
+            Assert.False(File.Exists(defaultPath));
+        });
     }
 
     [Fact]

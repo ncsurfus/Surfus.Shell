@@ -32,6 +32,8 @@ public sealed class OpenSshTestServer : IAsyncDisposable
     public string User { get; } = "testuser";
     public string Password { get; } = "testpass";
     public string HostKeyPath { get; }
+    public string KnownHostsPath { get; }
+    public Func<ReadOnlyMemory<byte>, CancellationToken, Task<bool>> HostKeyVerifier { get; }
     public string PrivateKeyPath { get; }
     public string RsaPrivateKeyPath { get; }
     public string Stderr => _stderr.Text;
@@ -51,6 +53,17 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         _tempDir = tempDir;
         Port = port;
         HostKeyPath = hostKeyPath;
+        KnownHostsPath = Path.Combine(tempDir, "known_hosts");
+        var knownHostsLine = TestHostKeys.FormatKnownHostsLine(
+            $"[127.0.0.1]:{port}",
+            File.ReadAllText(hostKeyPath + ".pub")
+        );
+        File.WriteAllText(
+            KnownHostsPath,
+            knownHostsLine + "\n",
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)
+        );
+        HostKeyVerifier = KnownHosts.CreateCallback("127.0.0.1", (ushort)port, knownHostsPath: KnownHostsPath);
         PrivateKeyPath = privateKeyPath;
         RsaPrivateKeyPath = rsaPrivateKeyPath;
         _stderr = stderr;
