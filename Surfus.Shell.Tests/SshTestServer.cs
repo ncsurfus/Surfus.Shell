@@ -72,7 +72,9 @@ public sealed class SshTestServer : IAsyncDisposable
         string? directTcpIpGateDir = null,
         string? tcpipForwardMode = null,
         string? tcpipForwardLogPath = null,
-        string? netconfVersion = null
+        string? netconfVersion = null,
+        bool netconfVerbose = false,
+        bool sftpVerbose = false
     )
     {
         var serverPath = FindServerBinary();
@@ -145,6 +147,14 @@ public sealed class SshTestServer : IAsyncDisposable
         {
             psi.ArgumentList.Add("--netconf-version");
             psi.ArgumentList.Add(netconfVersion);
+        }
+        if (netconfVerbose)
+        {
+            psi.ArgumentList.Add("--netconf-verbose");
+        }
+        if (sftpVerbose)
+        {
+            psi.ArgumentList.Add("--sftp-verbose");
         }
 
         var process = Process.Start(psi) ?? throw new Exception("Failed to start test SSH server");

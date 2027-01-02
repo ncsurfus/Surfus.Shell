@@ -15,7 +15,6 @@ namespace Surfus.Shell
     public sealed class NetconfClient : IAsyncDisposable
     {
         internal const string SubsystemName = "netconf";
-        private const int MaxIgnoredReplies = 1024;
 
         private readonly SshChannel _channel;
         private readonly NetconfFramingReader _reader;
@@ -23,12 +22,10 @@ namespace Surfus.Shell
         private readonly int _maxMessageSize;
         private readonly int _maxXmlDepth;
         private readonly int _maxXmlElements;
-        private readonly int _maxPendingRequests;
         private readonly SemaphoreSlim _writeLock = new(1, 1);
+        private readonly SemaphoreSlim _pendingCapacity;
         private readonly object _pendingLock = new();
         private readonly Dictionary<string, TaskCompletionSource<NetconfRpcReply>> _pending = new(StringComparer.Ordinal);
-        private readonly HashSet<string> _ignoredReplies = new(StringComparer.Ordinal);
-        private readonly Queue<string> _ignoredReplyOrder = new();
         private readonly CancellationTokenSource _closeCts = new();
         private readonly object _disposeLock = new();
         private Task? _disposeTask;
@@ -54,7 +51,7 @@ namespace Surfus.Shell
             _maxMessageSize = options.MaxMessageSize;
             _maxXmlDepth = options.MaxXmlDepth;
             _maxXmlElements = options.MaxXmlElements;
-            _maxPendingRequests = options.MaxPendingRequests;
+            _pendingCapacity = new SemaphoreSlim(options.MaxPendingRequests, options.MaxPendingRequests);
         }
 
         /// <summary>
@@ -89,6 +86,8 @@ namespace Surfus.Shell
         )
         {
             options.Validate();
+            // Subsystem diagnostics share the channel receive window; discard stderr so it cannot stall stdout.
+            channel.StandardError.Dispose();
             var reader = new NetconfFramingReader(channel.StandardOutput, options.MaxMessageSize);
 
             // RFC 6241 requires both peers to send hello immediately without waiting for each other.
@@ -127,6 +126,7 @@ namespace Surfus.Shell
         /// Sends an RPC operation wrapped in an &lt;rpc&gt; message with a fresh message-id
         /// and waits for the matching &lt;rpc-reply&gt;. Throws <see cref="NetconfRpcException"/>
         /// when the reply contains an rpc-error with error severity or an unrecognized severity.
+        /// Waits for pending-request capacity when the configured limit is reached.
         /// Callers should supply a cancellation token to bound the wait; no default timeout is applied.
         /// </summary>
         public Task<NetconfRpcReply> SendRpcAsync(string rpcXml, CancellationToken cancellationToken = default)
@@ -148,6 +148,7 @@ namespace Surfus.Shell
         /// Sends an RPC operation element wrapped in an &lt;rpc&gt; message with a fresh message-id
         /// and waits for the matching &lt;rpc-reply&gt;. Throws <see cref="NetconfRpcException"/>
         /// when the reply contains an rpc-error with error severity or an unrecognized severity.
+        /// Waits for pending-request capacity when the configured limit is reached.
         /// Callers should supply a cancellation token to bound the wait; no default timeout is applied.
         /// </summary>
         public async Task<NetconfRpcReply> SendRpcAsync(XElement rpcContent, CancellationToken cancellationToken = default)
@@ -159,7 +160,7 @@ namespace Surfus.Shell
 
             var messageId = Interlocked.Increment(ref _nextMessageId).ToString(CultureInfo.InvariantCulture);
             var rpc = new XElement(NetconfXml.Namespace + "rpc", new XAttribute("message-id", messageId), new XElement(rpcContent));
-            var frame = rpc.ToString(SaveOptions.DisableFormatting);
+            var frame = NetconfXml.SerializeElement(rpc);
             var payload = NetconfFramingWriter.EncodeMessage(frame, _framing, _maxMessageSize);
 
             var tcs = new TaskCompletionSource<NetconfRpcReply>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -167,14 +168,19 @@ namespace Surfus.Shell
             try
             {
                 ThrowIfUnavailable();
-                lock (_pendingLock)
+                await _pendingCapacity.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
                 {
-                    ThrowIfUnavailable();
-                    if (_pending.Count >= _maxPendingRequests)
+                    lock (_pendingLock)
                     {
-                        throw new NetconfException($"The NETCONF session already has {_maxPendingRequests} pending RPC requests.");
+                        ThrowIfUnavailable();
+                        _pending.Add(messageId, tcs);
                     }
-                    _pending.Add(messageId, tcs);
+                }
+                catch
+                {
+                    _pendingCapacity.Release();
+                    throw;
                 }
 
                 try
@@ -183,10 +189,7 @@ namespace Surfus.Shell
                 }
                 catch (Exception ex)
                 {
-                    lock (_pendingLock)
-                    {
-                        _pending.Remove(messageId);
-                    }
+                    RemovePending(messageId);
                     var failure = ex as NetconfException ?? new NetconfException("Failed to send a NETCONF message.", ex);
                     FailSession(failure, closeTransport: true);
                     if (ex is OperationCanceledException canceled && cancellationToken.IsCancellationRequested)
@@ -209,13 +212,7 @@ namespace Surfus.Shell
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                lock (_pendingLock)
-                {
-                    if (_pending.Remove(messageId))
-                    {
-                        AddIgnoredReply(messageId);
-                    }
-                }
+                // The sent message-id stays correlated until its late reply is accounted for.
                 throw;
             }
 
@@ -318,24 +315,25 @@ namespace Surfus.Shell
             {
                 if (!_pending.Remove(reply.MessageId, out tcs))
                 {
-                    if (_ignoredReplies.Remove(reply.MessageId))
-                    {
-                        return;
-                    }
                     throw new NetconfProtocolException("The server sent an rpc-reply with an unexpected message-id.");
                 }
             }
+            _pendingCapacity.Release();
             tcs.TrySetResult(reply);
         }
 
-        private void AddIgnoredReply(string messageId)
+        private bool RemovePending(string messageId)
         {
-            _ignoredReplies.Add(messageId);
-            _ignoredReplyOrder.Enqueue(messageId);
-            while (_ignoredReplyOrder.Count > MaxIgnoredReplies)
+            bool removed;
+            lock (_pendingLock)
             {
-                _ignoredReplies.Remove(_ignoredReplyOrder.Dequeue());
+                removed = _pending.Remove(messageId);
             }
+            if (removed)
+            {
+                _pendingCapacity.Release();
+            }
+            return removed;
         }
 
         private void ThrowIfUnavailable()
@@ -366,8 +364,10 @@ namespace Surfus.Shell
             {
                 pending = _pending.Values.ToList();
                 _pending.Clear();
-                _ignoredReplies.Clear();
-                _ignoredReplyOrder.Clear();
+            }
+            if (pending.Count > 0)
+            {
+                _pendingCapacity.Release(pending.Count);
             }
             foreach (var tcs in pending)
             {

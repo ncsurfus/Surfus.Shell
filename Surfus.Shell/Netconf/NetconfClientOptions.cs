@@ -54,7 +54,8 @@ namespace Surfus.Shell
         public int MaxXmlElements { get; init; } = DefaultMaxXmlElements;
 
         /// <summary>
-        /// Maximum number of concurrent RPCs awaiting a reply. Must be greater than zero.
+        /// Maximum number of sent RPCs awaiting a reply, including canceled RPCs whose late replies are still
+        /// outstanding. New RPCs wait for capacity instead of exceeding this limit. Must be greater than zero.
         /// </summary>
         public int MaxPendingRequests { get; init; } = DefaultMaxPendingRequests;
 

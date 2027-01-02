@@ -8,6 +8,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/pem"
 	"encoding/xml"
@@ -43,6 +44,8 @@ func main() {
 	ciphers := flag.String("ciphers", "", "comma-separated ciphers (empty = all supported)")
 	macs := flag.String("macs", "", "comma-separated MACs (empty = all supported)")
 	netconfVersion := flag.String("netconf-version", "1.0", "netconf hello mode: 1.0, 1.1, 1.1-only, 1.1-param, 1.1-wait, no-base, malformed-hello")
+	netconfVerbose := flag.Bool("netconf-verbose", false, "emit verbose stderr diagnostics from the netconf subsystem")
+	sftpVerbose := flag.Bool("sftp-verbose", false, "emit verbose stderr diagnostics from the sftp subsystem")
 	authorizedKey := flag.String("authorized-key", "", "path to authorized public key file for publickey auth")
 	requireCode := flag.Bool("require-code", false, "require a keyboard-interactive code after public key authentication")
 	originatorLog := flag.String("originator-log", "", "path to append direct-tcpip originator address and port")
@@ -165,11 +168,11 @@ func main() {
 				continue
 			}
 		}
-		go handleConn(conn, config, *shellMode, *originatorLog, *keepAliveMode, *directTcpIpGateDir, *tcpipForwardMode, *tcpipForwardLog, *netconfVersion)
+		go handleConn(conn, config, *shellMode, *originatorLog, *keepAliveMode, *directTcpIpGateDir, *tcpipForwardMode, *tcpipForwardLog, *netconfVersion, *netconfVerbose, *sftpVerbose)
 	}
 }
 
-func handleConn(conn net.Conn, config *ssh.ServerConfig, shellMode string, originatorLog string, keepAliveMode string, directTcpIpGateDir string, tcpipForwardMode string, tcpipForwardLog string, netconfVersion string) {
+func handleConn(conn net.Conn, config *ssh.ServerConfig, shellMode string, originatorLog string, keepAliveMode string, directTcpIpGateDir string, tcpipForwardMode string, tcpipForwardLog string, netconfVersion string, netconfVerbose bool, sftpVerbose bool) {
 	defer conn.Close()
 
 	sshConn, chans, reqs, err := ssh.NewServerConn(conn, config)
@@ -190,7 +193,7 @@ func handleConn(conn net.Conn, config *ssh.ServerConfig, shellMode string, origi
 			if err != nil {
 				return
 			}
-			go handleSession(channel, requests, shellMode, netconfVersion)
+			go handleSession(channel, requests, shellMode, netconfVersion, netconfVerbose, sftpVerbose)
 		case "direct-tcpip":
 			go handleDirectTcpIp(newChannel, originatorLog, directTcpIpGateDir)
 		default:
@@ -493,7 +496,7 @@ func (w *serializedWriter) Write(data []byte) (int, error) {
 	return w.ReadWriter.Write(data)
 }
 
-func handleSession(channel ssh.Channel, requests <-chan *ssh.Request, shellMode string, netconfVersion string) {
+func handleSession(channel ssh.Channel, requests <-chan *ssh.Request, shellMode string, netconfVersion string, netconfVerbose bool, sftpVerbose bool) {
 	ch := &serializedChannel{Channel: channel}
 	var termModes []byte
 	started := false
@@ -554,16 +557,21 @@ func handleSession(channel ssh.Channel, requests <-chan *ssh.Request, shellMode 
 					continue
 				}
 				var subsystem struct{ Name string }
-				if err := ssh.Unmarshal(req.Payload, &subsystem); err != nil || subsystem.Name != "netconf" {
+				if err := ssh.Unmarshal(req.Payload, &subsystem); err != nil || (subsystem.Name != "netconf" && subsystem.Name != "sftp") {
 					req.Reply(false, nil)
 					continue
 				}
 				started = true
 				req.Reply(true, nil)
 				version := netconfVersion
+				subsystemName := subsystem.Name
 				go func() {
 					defer finish()
-					handleNetconf(ch, version)
+					if subsystemName == "netconf" {
+						handleNetconf(ch, version, netconfVerbose)
+					} else {
+						handleSftp(ch, sftpVerbose)
+					}
 				}()
 			default:
 				if req.WantReply {
@@ -919,16 +927,25 @@ func handleExec(ch ssh.Channel, payload []byte) {
 
 // --- NETCONF subsystem fake ---
 
-func handleNetconf(ch ssh.Channel, version string) {
+func handleNetconf(ch ssh.Channel, version string, verbose bool) {
 	defer ch.Close()
 	reader := bufio.NewReader(ch)
+	var writeMu sync.Mutex
+	writeMessage := func(message string, useChunked bool) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return writeNetconfMessage(ch, message, useChunked)
+	}
 
 	if version == "malformed-hello" {
-		if err := writeNetconfMessage(ch, "<hello-not-xml", false); err != nil {
+		if err := writeMessage("<hello-not-xml", false); err != nil {
 			return
 		}
 		_, _ = readNetconfEOM(reader)
 		return
+	}
+	if verbose {
+		writeSubsystemDiagnostics(ch, 128*1024)
 	}
 
 	chunked := version == "1.1" || version == "1.1-only" || version == "1.1-param" || version == "1.1-wait"
@@ -954,7 +971,7 @@ func handleNetconf(ch ssh.Channel, version string) {
 	}
 	hello.WriteString(`</capabilities><session-id>1234</session-id></hello>`)
 	if !waitForClientHello {
-		if err := writeNetconfMessage(ch, hello.String(), false); err != nil {
+		if err := writeMessage(hello.String(), false); err != nil {
 			return
 		}
 	}
@@ -970,12 +987,11 @@ func handleNetconf(ch ssh.Channel, version string) {
 		return
 	}
 	if waitForClientHello {
-		if err := writeNetconfMessage(ch, hello.String(), false); err != nil {
+		if err := writeMessage(hello.String(), false); err != nil {
 			return
 		}
 	}
 
-	pendingSlowID := ""
 	for {
 		var message string
 		if chunked {
@@ -999,30 +1015,47 @@ func handleNetconf(ch ssh.Channel, version string) {
 			return
 		}
 		if strings.Contains(envelope.InnerXML, "trigger-malformed-reply") {
-			if err := writeNetconfMessage(ch, "not-xml", chunked); err != nil {
+			if err := writeMessage("not-xml", chunked); err != nil {
 				return
 			}
 			continue
 		}
 		if strings.Contains(envelope.InnerXML, "trigger-wrong-id") {
-			if err := writeNetconfMessage(ch, buildNetconfReply("unexpected-id", "<ok/>"), chunked); err != nil {
+			if err := writeMessage(buildNetconfReply("unexpected-id", "<ok/>"), chunked); err != nil {
 				return
 			}
 			continue
 		}
-		if strings.Contains(envelope.InnerXML, "trigger-slow") && pendingSlowID == "" {
-			pendingSlowID = envelope.MessageID
+		if strings.Contains(envelope.InnerXML, "trigger-echo-rpc") || strings.Contains(envelope.InnerXML, "&#xD;") {
+			encoded := base64.StdEncoding.EncodeToString([]byte(message))
+			if err := writeMessage(formatNetconfReply(envelope.MessageID, "<data><rpc-echo>"+encoded+"</rpc-echo></data>"), chunked); err != nil {
+				return
+			}
 			continue
+		}
+		if strings.Contains(envelope.InnerXML, "trigger-multi-chunk-small") && chunked {
+			writeMu.Lock()
+			err := writeNetconfMessageChunks(ch, buildNetconfReply(envelope.MessageID, envelope.InnerXML), 5)
+			writeMu.Unlock()
+			if err != nil {
+				return
+			}
+			continue
+		}
+		if strings.Contains(envelope.InnerXML, "trigger-slow") {
+			slowID := envelope.MessageID
+			go func() {
+				time.Sleep(500 * time.Millisecond)
+				_ = writeMessage(formatNetconfReply(slowID, "<ok/>"), chunked)
+			}()
+			continue
+		}
+		if verbose {
+			writeSubsystemDiagnostics(ch, 96*1024)
 		}
 
-		if err := writeNetconfMessage(ch, buildNetconfReply(envelope.MessageID, envelope.InnerXML), chunked); err != nil {
+		if err := writeMessage(buildNetconfReply(envelope.MessageID, envelope.InnerXML), chunked); err != nil {
 			return
-		}
-		if pendingSlowID != "" {
-			if err := writeNetconfMessage(ch, formatNetconfReply(pendingSlowID, "<ok/>"), chunked); err != nil {
-				return
-			}
-			pendingSlowID = ""
 		}
 	}
 }
@@ -1036,6 +1069,8 @@ func buildNetconfReply(messageID string, inner string) string {
 		content = `<ok/><rpc-error><error-type>application</error-type><error-tag>data-missing</error-tag><error-severity>warning</error-severity><error-message>Partial data.</error-message></rpc-error>`
 	case strings.Contains(inner, "trigger-large"):
 		content = `<data><blob>` + strings.Repeat("x", 120000) + `</blob></data>`
+	case strings.Contains(inner, "trigger-multi-output"):
+		content = `<reply xmlns="urn:example:test">pong</reply><scheduled xmlns="urn:example:network">true</scheduled>`
 	default:
 		content = `<data><system xmlns="urn:example:test"><hostname>fake-router</hostname></system></data>`
 	}
@@ -1127,6 +1162,156 @@ func readNetconfChunked(reader *bufio.Reader) (string, error) {
 		output = append(output, chunk...)
 		chunkCount++
 	}
+}
+
+// writeSubsystemDiagnostics writes stderr noise larger than the channel receive window.
+func writeSubsystemDiagnostics(ch ssh.Channel, total int) {
+	line := []byte(strings.Repeat("diagnostic line\n", 256))
+	stderr := ch.Stderr()
+	remaining := total
+	for remaining > 0 {
+		chunk := line
+		if len(chunk) > remaining {
+			chunk = chunk[:remaining]
+		}
+		if _, err := stderr.Write(chunk); err != nil {
+			return
+		}
+		remaining -= len(chunk)
+	}
+}
+
+func writeNetconfMessageChunks(writer io.Writer, message string, chunkCount int) error {
+	data := []byte(message)
+	for i := 0; i < chunkCount; i++ {
+		remainingChunks := chunkCount - i
+		size := (len(data) + remainingChunks - 1) / remainingChunks
+		if size == 0 {
+			return fmt.Errorf("message too short for %d chunks", chunkCount)
+		}
+		if _, err := fmt.Fprintf(writer, "\n#%d\n", size); err != nil {
+			return err
+		}
+		if _, err := writer.Write(data[:size]); err != nil {
+			return err
+		}
+		data = data[size:]
+	}
+	_, err := io.WriteString(writer, "\n##\n")
+	return err
+}
+
+// handleSftp is a minimal SFTP v3 server for subsystem window and transfer tests.
+func handleSftp(ch ssh.Channel, verbose bool) {
+	defer ch.Close()
+	reader := bufio.NewReader(ch)
+	if verbose {
+		writeSubsystemDiagnostics(ch, 128*1024)
+	}
+	content := bytes.Repeat([]byte("x"), 70000)
+	for {
+		header := make([]byte, 4)
+		if _, err := io.ReadFull(reader, header); err != nil {
+			return
+		}
+		length := binary.BigEndian.Uint32(header)
+		if length == 0 || length > 16*1024*1024 {
+			return
+		}
+		packet := make([]byte, length)
+		if _, err := io.ReadFull(reader, packet); err != nil {
+			return
+		}
+		if len(packet) < 1 {
+			return
+		}
+		typ := packet[0]
+		if typ == 1 {
+			if _, err := ch.Write(appendSftpFrame([]byte{2, 0, 0, 0, 3})); err != nil {
+				return
+			}
+			continue
+		}
+		if len(packet) < 5 {
+			return
+		}
+		reqID := packet[1:5]
+		switch typ {
+		case 3: // OPEN
+			payload := append([]byte{102}, reqID...)
+			payload = appendSftpString(payload, []byte("h"))
+			if _, err := ch.Write(appendSftpFrame(payload)); err != nil {
+				return
+			}
+		case 4: // CLOSE
+			if _, err := ch.Write(appendSftpFrame(appendSftpStatus(reqID, 0))); err != nil {
+				return
+			}
+		case 5: // READ
+			body := packet[5:]
+			if len(body) < 4 {
+				if _, err := ch.Write(appendSftpFrame(appendSftpStatus(reqID, 1))); err != nil {
+					return
+				}
+				continue
+			}
+			handleLength := int(binary.BigEndian.Uint32(body[0:4]))
+			if handleLength < 0 || 4+handleLength+12 > len(body) {
+				return
+			}
+			offset := binary.BigEndian.Uint64(body[4+handleLength : 4+handleLength+8])
+			requested := binary.BigEndian.Uint32(body[4+handleLength+8 : 4+handleLength+12])
+			if offset >= uint64(len(content)) {
+				if _, err := ch.Write(appendSftpFrame(appendSftpStatus(reqID, 1))); err != nil {
+					return
+				}
+				continue
+			}
+			if verbose && offset == 0 {
+				writeSubsystemDiagnostics(ch, 96*1024)
+			}
+			remaining := content[offset:]
+			size := int(requested)
+			if size > len(remaining) {
+				size = len(remaining)
+			}
+			if size > 32768 {
+				size = 32768
+			}
+			payload := append([]byte{103}, reqID...)
+			payload = appendSftpString(payload, remaining[:size])
+			if _, err := ch.Write(appendSftpFrame(payload)); err != nil {
+				return
+			}
+		default:
+			if _, err := ch.Write(appendSftpFrame(appendSftpStatus(reqID, 8))); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func appendSftpFrame(payload []byte) []byte {
+	frame := make([]byte, 4+len(payload))
+	binary.BigEndian.PutUint32(frame[:4], uint32(len(payload)))
+	copy(frame[4:], payload)
+	return frame
+}
+
+func appendSftpStatus(reqID []byte, code uint32) []byte {
+	payload := append([]byte{101}, reqID...)
+	var status [4]byte
+	binary.BigEndian.PutUint32(status[:], code)
+	payload = append(payload, status[:]...)
+	payload = appendSftpString(payload, nil)
+	return appendSftpString(payload, nil)
+}
+
+func appendSftpString(dst []byte, value []byte) []byte {
+	var length [4]byte
+	binary.BigEndian.PutUint32(length[:], uint32(len(value)))
+	dst = append(dst, length[:]...)
+	return append(dst, value...)
 }
 
 func writeNetconfMessage(writer io.Writer, message string, chunked bool) error {
