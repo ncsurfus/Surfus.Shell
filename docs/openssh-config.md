@@ -48,20 +48,23 @@ other referenced path.
 - `IdentityFiles` replaces every configured `IdentityFile` collection, including an explicitly
   empty collection. When `IdentityFiles` is `null`, configured identity files are preserved in
   encounter order. Code-supplied identity paths are used literally without token or home expansion;
-  entries equal to `none` (case-insensitive) are skipped as sentinels.
+  entries equal to `none` (case-insensitive) are skipped as sentinels. When `IdentityFiles` is
+  non-null, configured `IdentityFile` directive syntax is still checked, but configured path tokens
+  and home syntax are not validated or expanded.
 
-With no code or configuration values, defaults are the original alias for `HostName`, port `22`,
-the local username for `User`, and no identity files. OpenSSH's default `~/.ssh/id_*` identities are
-never added. If all configured or code-supplied identity entries are `none` sentinels, or the code
-identity override is empty, `IdentityFiles` is empty and callers must choose an authentication
-method explicitly instead of indexing an assumed first key.
+With no code or configuration values, defaults are the original alias for `HostName` (normalized
+like OpenSSH by lowercasing non-address host names), port `22`, the local username for `User`, and no
+identity files. OpenSSH's default `~/.ssh/id_*` identities are never added. If all configured or
+code-supplied identity entries are `none` sentinels, or the code identity override is empty,
+`IdentityFiles` is empty and callers must choose an authentication method explicitly instead of
+indexing an assumed first key.
 
 ## Supported syntax
 
 - Keywords are case-insensitive; directive arguments are case-sensitive.
 - Whitespace separates keywords and arguments, `=` may separate the leading keyword from its value,
-  blank lines are ignored, `#` starts a comment at a token boundary, and double-quoted values are
-  supported.
+  blank lines are ignored, `#` starts a comment at a token boundary, single- and double-quoted values
+  are supported, and unquoted backslash-escaped spaces are accepted using OpenSSH escape rules.
 - `Host` supports multiple patterns per line, `*` and `?` wildcards, and `!pattern` vetoes. Host
   matching always uses the original alias, never a resolved or overridden `HostName`. Multiple
   matching blocks all participate.
@@ -86,8 +89,10 @@ method explicitly instead of indexing an assumed first key.
 `Include` is processed only when active for the current `Host`/`Match` state, at the point where the
 directive appears. Relative paths are always rooted at the explicit root configuration file's
 directory, not the including file's directory. Absolute paths and `~/` are supported; `~user` is
-rejected. `*` and `?` globs are expanded in deterministic ordinal path order. Missing files and
-unmatched globs are no-ops. Parent host state is restored after each included file.
+rejected. `*` and `?` globs are expanded in deterministic ordinal path order, filtering each segment
+to directories (or files for the final segment) before counting eligible matches against
+`MaxConfigFiles`; missing files and unmatched globs are no-ops. Parent host state is restored after
+each included file.
 
 Limits apply to both root and included files: maximum include depth `MaxIncludeDepth` (root depth
 zero), maximum configuration files read `MaxConfigFiles`, maximum bytes per file `MaxConfigFileBytes`,
@@ -108,9 +113,10 @@ value and `${ENV}` expansion in any selected value are rejected with source and 
 | `IdentityFile` | `%%`, `%d`, `%h`, `%n`, `%p`, `%r`, `%u` |
 | `Include` | `%%`, `%d`, `%n`, `%u` |
 
-`%n` is the original alias, `%h` is the final remote host name, `%p` is the final port, `%r` is the
-final remote user, `%d` is the local home directory, and `%u` is the local username. `IdentityFile`
-and `Include` paths also support `~/`.
+`%n` is the original alias, `%h` is the final remote host name (normalized like OpenSSH by
+lowercasing non-address host names; explicit code `HostName` overrides remain literal), `%p` is the
+final port, `%r` is the final remote user, `%d` is the local home directory, and `%u` is the local
+username. `IdentityFile` and `Include` paths also support `~/`.
 
 ## Scope and diagnostics
 

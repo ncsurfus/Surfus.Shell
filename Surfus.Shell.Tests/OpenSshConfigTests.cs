@@ -221,6 +221,30 @@ public sealed class OpenSshConfigTests : IDisposable
     }
 
     [Fact]
+    public void CodeIdentityOverridesSkipConfiguredIdentityPathValidation()
+    {
+        const string unsupportedToken = "Host alias\n  IdentityFile /keys/%q\n";
+        var tokenError = AssertConfigError(() => OpenSshConfig.Resolve("alias", unsupportedToken));
+        Assert.Equal(2, tokenError.LineNumber);
+
+        var literal = OpenSshConfig.Resolve("alias", unsupportedToken, new OpenSshHostOverrides { IdentityFiles = ["/code/literal"] });
+        Assert.Equal(["/code/literal"], literal.IdentityFiles);
+
+        var empty = OpenSshConfig.Resolve("alias", unsupportedToken, new OpenSshHostOverrides { IdentityFiles = [] });
+        Assert.Empty(empty.IdentityFiles);
+
+        const string unsupportedHome = "Host alias\n  IdentityFile ~root/key\n";
+        AssertConfigError(() => OpenSshConfig.Resolve("alias", unsupportedHome));
+        var homeOverride = OpenSshConfig.Resolve("alias", unsupportedHome, new OpenSshHostOverrides { IdentityFiles = [] });
+        Assert.Empty(homeOverride.IdentityFiles);
+
+        var syntaxError = AssertConfigError(() =>
+            OpenSshConfig.Resolve("alias", "Host alias\n  IdentityFile /a /b\n", new OpenSshHostOverrides { IdentityFiles = [] })
+        );
+        Assert.Equal(2, syntaxError.LineNumber);
+    }
+
+    [Fact]
     public void HostPatternsSupportWildcardsNegationAndAreCaseSensitive()
     {
         const string config = """
@@ -286,6 +310,41 @@ public sealed class OpenSshConfigTests : IDisposable
 
         Assert.Equal("%.example", settings.HostName);
         Assert.Equal("%n", settings.User);
+    }
+
+    [Fact]
+    public void HostNameTokensUseNormalizedConfigHostAndOriginalAliasWhileOverridesStayLiteral()
+    {
+        var config = """
+            Host MixedAlias
+              HostName MixedHost.Example
+              Port 2222
+              User %h_%n_%p
+              IdentityFile /keys/%h/%n/%p/%r
+            """;
+
+        var settings = OpenSshConfig.Resolve("MixedAlias", config);
+        Assert.Equal("mixedhost.example", settings.HostName);
+        Assert.Equal("mixedhost.example_MixedAlias_2222", settings.User);
+        Assert.Equal(["/keys/mixedhost.example/MixedAlias/2222/mixedhost.example_MixedAlias_2222"], settings.IdentityFiles);
+
+        var aliasOnly = OpenSshConfig.Resolve("MixedAlias", "Host MixedAlias\n  User %h_%n\n  IdentityFile /keys/%h_%n\n");
+        Assert.Equal("mixedalias", aliasOnly.HostName);
+        Assert.Equal("mixedalias_MixedAlias", aliasOnly.User);
+        Assert.Equal(["/keys/mixedalias_MixedAlias"], aliasOnly.IdentityFiles);
+
+        var address = OpenSshConfig.Resolve("MixedAlias", "Host MixedAlias\n  HostName 2001:DB8::1\n  User %h_%n\n");
+        Assert.Equal("2001:DB8::1", address.HostName);
+        Assert.Equal("2001:DB8::1_MixedAlias", address.User);
+
+        var literalOverride = OpenSshConfig.Resolve(
+            "MixedAlias",
+            "Host MixedAlias\n  HostName ignored.example\n  User %h_%n\n  IdentityFile /keys/%h_%n\n",
+            new OpenSshHostOverrides { HostName = "MixedOverride.Example" }
+        );
+        Assert.Equal("MixedOverride.Example", literalOverride.HostName);
+        Assert.Equal("MixedOverride.Example_MixedAlias", literalOverride.User);
+        Assert.Equal(["/keys/MixedOverride.Example_MixedAlias"], literalOverride.IdentityFiles);
     }
 
     [Fact]
@@ -653,6 +712,79 @@ public sealed class OpenSshConfigTests : IDisposable
     }
 
     [Fact]
+    public void SyntaxSupportsSingleQuotesAndBackslashEscapedSpaces()
+    {
+        var config = """
+            Host alias
+              HostName 'quoted.example'
+              User 'quoted user'
+              IdentityFile '/keys/single quoted/key'
+              IdentityFile "/keys/double quoted/key"
+              IdentityFile /keys/unquoted\ escaped\ space/key
+              IdentityFile '/keys/escaped\'quote'
+              IdentityFile '/keys/literal\ space'
+            """;
+
+        var settings = OpenSshConfig.Resolve("alias", config);
+
+        Assert.Equal("quoted.example", settings.HostName);
+        Assert.Equal("quoted user", settings.User);
+        Assert.Equal(
+            [
+                "/keys/single quoted/key",
+                "/keys/double quoted/key",
+                "/keys/unquoted escaped space/key",
+                "/keys/escaped'quote",
+                "/keys/literal\\ space",
+            ],
+            settings.IdentityFiles
+        );
+    }
+
+    [Fact]
+    public async Task IncludeLoadsQuotedPaths()
+    {
+        WriteConfig("quoted/inc dir/single file.conf", "IdentityFile /keys/single\n");
+        WriteConfig("quoted/inc dir/double file.conf", "IdentityFile /keys/double\n");
+        WriteConfig("quoted/inc dir/escaped file.conf", "IdentityFile /keys/escaped\n");
+        var root = WriteConfig(
+            "quoted/config",
+            """
+            Host alias
+              Include 'inc dir/single file.conf' "inc dir/double file.conf" inc\ dir/escaped\ file.conf
+            """
+        );
+
+        var settings = await OpenSshConfig.ResolveFileAsync("alias", root);
+
+        Assert.Equal(["/keys/single", "/keys/double", "/keys/escaped"], settings.IdentityFiles);
+    }
+
+    [Fact]
+    public async Task IncludeGlobCountsOnlyEligibleEntryTypes()
+    {
+        WriteConfig("eligible/inc/loaded.conf", "Port 2222\n");
+        for (var i = 0; i < OpenSshConfig.MaxConfigFiles + 8; i++)
+        {
+            Directory.CreateDirectory(Path.Combine(_dir, "eligible", "inc", $"directory-{i:000}"));
+        }
+        var root = WriteConfig("eligible/config", "Host alias\n  Include inc/*\n");
+
+        var settings = await OpenSshConfig.ResolveFileAsync("alias", root);
+        Assert.Equal(2222, settings.Port);
+
+        for (var i = 0; i < OpenSshConfig.MaxConfigFiles + 8; i++)
+        {
+            WriteConfig($"intermediate/inc/ignored-{i:000}.txt", "Port 9999\n");
+        }
+        WriteConfig("intermediate/inc/sub/loaded.conf", "Port 2223\n");
+        var intermediateRoot = WriteConfig("intermediate/config", "Host alias\n  Include inc/*/loaded.conf\n");
+
+        var intermediateSettings = await OpenSshConfig.ResolveFileAsync("alias", intermediateRoot);
+        Assert.Equal(2223, intermediateSettings.Port);
+    }
+
+    [Fact]
     public void CommentMarkerInsideQuotedUserIsPreserved()
     {
         var settings = OpenSshConfig.Resolve("alias", "Host alias\n  User \"u#ser\" # tail\n");
@@ -738,6 +870,7 @@ public sealed class OpenSshConfigTests : IDisposable
     [InlineData("Host alias\n  User \"\"\n")]
     [InlineData("Host alias\n  IdentityFile \"\"\n")]
     [InlineData("Host alias\n  HostName \"unterminated\n")]
+    [InlineData("Host alias\n  User 'unterminated\n")]
     public void MalformedActiveDirectivesReportLineInfo(string config)
     {
         var error = AssertConfigError(() => OpenSshConfig.Resolve("alias", config));
