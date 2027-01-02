@@ -31,7 +31,7 @@ public class ClientLifecycleTests
                 tcp.Dispose();
                 return ValueTask.CompletedTask;
             }));
-        });
+        }) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
 
@@ -67,7 +67,7 @@ public class ClientLifecycleTests
                 tcp.Dispose();
                 return ValueTask.CompletedTask;
             }));
-        });
+        }) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
 
@@ -89,7 +89,7 @@ public class ClientLifecycleTests
     public async Task Close_DuringConnect_LeavesStateClosed()
     {
         var stream = new FakeTransportStream(Array.Empty<byte>(), endOfStreamWhenDrained: false);
-        var client = new SshClient(_ => Task.FromResult<(Stream, Func<ValueTask>?)>((stream, () => ValueTask.CompletedTask)));
+        var client = new SshClient(_ => Task.FromResult<(Stream, Func<ValueTask>?)>((stream, () => ValueTask.CompletedTask))) { HostKeyCallback = TestHostKeys.AcceptAny };
         using var connectCts = new CancellationTokenSource();
 
         var connectTask = client.ConnectAsync(connectCts.Token);

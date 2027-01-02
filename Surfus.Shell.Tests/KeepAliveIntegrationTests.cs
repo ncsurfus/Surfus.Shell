@@ -17,7 +17,7 @@ public class KeepAliveIntegrationTests
     public async Task DefaultClient_SendsNoKeepAliveRequests()
     {
         await using var server = await SshTestServer.StartAsync(keepAliveMode: "reply");
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
 
@@ -35,6 +35,7 @@ public class KeepAliveIntegrationTests
         await using var server = await SshTestServer.StartAsync(keepAliveMode: "reply");
         await using var client = new SshClient("127.0.0.1", (ushort)server.Port)
         {
+            HostKeyCallback = server.HostKeyVerifier,
             KeepAlive = new KeepAliveOptions(TimeSpan.FromMilliseconds(100), countMax: 2),
         };
         var handler = new RecordingHandler();
@@ -63,6 +64,7 @@ public class KeepAliveIntegrationTests
         await using var server = await SshTestServer.StartAsync(keepAliveMode: "ignore");
         await using var client = new SshClient("127.0.0.1", (ushort)server.Port)
         {
+            HostKeyCallback = server.HostKeyVerifier,
             KeepAlive = new KeepAliveOptions(TimeSpan.FromMilliseconds(100), countMax: 2),
         };
         var handler = new RecordingHandler();
@@ -92,6 +94,7 @@ public class KeepAliveIntegrationTests
         await using var server = await SshTestServer.StartAsync(keepAliveMode: "ignore");
         await using var client = new SshClient("127.0.0.1", (ushort)server.Port)
         {
+            HostKeyCallback = server.HostKeyVerifier,
             KeepAlive = new KeepAliveOptions(TimeSpan.FromMilliseconds(500), countMax: 2),
         };
         var handler = new RecordingHandler();
@@ -115,6 +118,7 @@ public class KeepAliveIntegrationTests
         await using var server = await SshTestServer.StartAsync(keepAliveMode: "reply");
         await using var client = new SshClient("127.0.0.1", (ushort)server.Port)
         {
+            HostKeyCallback = server.HostKeyVerifier,
             KeepAlive = new KeepAliveOptions(TimeSpan.FromMilliseconds(100), countMax: 2),
         };
         await client.ConnectAsync(Timeout());

@@ -15,7 +15,7 @@ public class GlobalRequestTests
             TestPacketBuilder.BuildGlobalRequestPayload("keepalive@openssh.com", wantReply)
         );
         var stream = new FakeTransportStream(packet, endOfStreamWhenDrained: false, captureWrites: true);
-        var client = new SshClient(stream);
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         typeof(SshClient).GetField("_stream", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(client, stream);
         typeof(SshClient)
             .GetField("_sshClientState", BindingFlags.NonPublic | BindingFlags.Instance)!

@@ -2,51 +2,13 @@ using System.Net.Sockets;
 using System.Text;
 using Surfus.Shell.Authentication;
 using Surfus.Shell.Exceptions;
+using static Surfus.Shell.Tests.TestAlgorithms;
 
 namespace Surfus.Shell.Tests;
 
 [Collection("OpenSSH")]
 public sealed class SshSecureClientTests : IDisposable
 {
-    private static readonly string[] ModernEncryption =
-    [
-        "aes256-gcm@openssh.com",
-        "aes128-gcm@openssh.com",
-        "aes256-ctr",
-        "aes192-ctr",
-        "aes128-ctr",
-    ];
-
-    private static readonly string[] ModernMac =
-    [
-        "hmac-sha2-512-etm@openssh.com",
-        "hmac-sha2-256-etm@openssh.com",
-        "hmac-sha2-512",
-        "hmac-sha2-256",
-    ];
-
-    private static readonly string[] ModernCompression = ["none"];
-
-    private static readonly string[] ModernHostKey =
-    [
-        "rsa-sha2-512",
-        "rsa-sha2-256",
-        "ecdsa-sha2-nistp256",
-        "ecdsa-sha2-nistp384",
-        "ecdsa-sha2-nistp521",
-    ];
-
-    private static readonly string[] ModernKeyExchange =
-    [
-        "ecdh-sha2-nistp256",
-        "ecdh-sha2-nistp384",
-        "ecdh-sha2-nistp521",
-        "diffie-hellman-group-exchange-sha256",
-        "diffie-hellman-group14-sha256",
-        "diffie-hellman-group16-sha512",
-        "diffie-hellman-group18-sha512",
-    ];
-
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "surfus-secure-tests-" + Guid.NewGuid().ToString("N"));
     private readonly string _path;
 
@@ -75,28 +37,6 @@ public sealed class SshSecureClientTests : IDisposable
 
     private static string[] KeyExchangeNames(SshAlgorithms algorithms) => algorithms.KeyExchange.Select(d => d.Name).ToArray();
 
-    private static async Task<string> HostKeyLineAsync(OpenSshTestServer server, string hostPattern)
-    {
-        var line = (await File.ReadAllTextAsync(server.HostKeyPath + ".pub")).Trim();
-        var fields = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        return $"{hostPattern} {fields[0]} {fields[1]}";
-    }
-
-    private async Task<string> GenerateOtherHostKeyLineAsync(string hostPattern)
-    {
-        var keyPath = Path.Combine(_dir, "other_host_key");
-        var tools = OpenSshTestServer.ResolveTools();
-        await OpenSshTestServer.RunAsync(tools.SshKeygen, ["-t", "ecdsa", "-b", "256", "-f", keyPath, "-N", ""]);
-        var line = (await File.ReadAllTextAsync(keyPath + ".pub")).Trim();
-        var fields = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        return $"{hostPattern} {fields[0]} {fields[1]}";
-    }
-
-    private async Task WriteKnownHostsAsync(params string[] lines)
-    {
-        await File.WriteAllLinesAsync(_path, lines, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-    }
-
     [Fact]
     public void CreateModern_OffersExactModernAlgorithmsInExistingOrder()
     {
@@ -116,66 +56,91 @@ public sealed class SshSecureClientTests : IDisposable
     }
 
     [Fact]
-    public async Task ExistingClientDefaultsAndNullHostKeyCallback_RemainUnchanged()
+    public async Task DefaultClientAlgorithms_AreModernIsolatedAndDoNotIncludeLegacyOptions()
     {
         var algorithms = new SshAlgorithms();
-        Assert.Equal(
-            [
-                "aes256-gcm@openssh.com",
-                "aes128-gcm@openssh.com",
-                "aes256-ctr",
-                "aes192-ctr",
-                "aes128-ctr",
-                "aes256-cbc",
-                "aes192-cbc",
-                "aes128-cbc",
-                "3des-cbc",
-            ],
-            Names(algorithms.Encryption)
-        );
-        Assert.Equal(
-            [
-                "hmac-sha2-512-etm@openssh.com",
-                "hmac-sha2-256-etm@openssh.com",
-                "hmac-sha2-512",
-                "hmac-sha2-256",
-                "hmac-sha1-96",
-                "hmac-sha1",
-            ],
-            Names(algorithms.Mac)
-        );
-        Assert.Equal(
-            [
-                "rsa-sha2-512",
-                "rsa-sha2-256",
-                "ecdsa-sha2-nistp256",
-                "ecdsa-sha2-nistp384",
-                "ecdsa-sha2-nistp521",
-                "ssh-rsa",
-            ],
-            Names(algorithms.HostKey)
-        );
-        Assert.Equal(
-            [
-                "ecdh-sha2-nistp256",
-                "ecdh-sha2-nistp384",
-                "ecdh-sha2-nistp521",
-                "diffie-hellman-group-exchange-sha256",
-                "diffie-hellman-group14-sha256",
-                "diffie-hellman-group16-sha512",
-                "diffie-hellman-group18-sha512",
-                "diffie-hellman-group-exchange-sha1",
-                "diffie-hellman-group14-sha1",
-            ],
-            KeyExchangeNames(algorithms)
-        );
+        var second = new SshAlgorithms();
+        Assert.Equal(ModernEncryption, Names(algorithms.Encryption));
+        Assert.Equal(ModernMac, Names(algorithms.Mac));
+        Assert.Equal(ModernCompression, Names(algorithms.Compression));
+        Assert.Equal(ModernHostKey, Names(algorithms.HostKey));
+        Assert.Equal(ModernKeyExchange, KeyExchangeNames(algorithms));
+        Assert.DoesNotContain("3des-cbc", Names(algorithms.Encryption));
+        Assert.DoesNotContain("hmac-sha1", Names(algorithms.Mac));
+        Assert.DoesNotContain("ssh-rsa", Names(algorithms.HostKey));
+        Assert.DoesNotContain("diffie-hellman-group14-sha1", KeyExchangeNames(algorithms));
+        Assert.NotSame(algorithms.Encryption, second.Encryption);
+        Assert.NotSame(algorithms.Mac, second.Mac);
+        Assert.NotSame(algorithms.Compression, second.Compression);
+        Assert.NotSame(algorithms.HostKey, second.HostKey);
+        Assert.NotSame(algorithms.KeyExchange, second.KeyExchange);
+        Assert.NotSame(algorithms.Encryption, SshAlgorithms.DefaultEncryption);
+        Assert.NotSame(algorithms.Mac, SshAlgorithms.DefaultMac);
+        Assert.NotSame(algorithms.Compression, SshAlgorithms.DefaultCompression);
+        Assert.NotSame(algorithms.HostKey, SshAlgorithms.DefaultHostKey);
+        Assert.NotSame(algorithms.KeyExchange, SshAlgorithms.DefaultKeyExchange);
 
         await using var client = new SshClient("127.0.0.1", 65535);
         Assert.Null(client.HostKeyCallback);
-        Assert.Same(SshAlgorithms.DefaultEncryption, client.Algorithms.Encryption);
-        Assert.Same(SshAlgorithms.DefaultMac, client.Algorithms.Mac);
-        Assert.Same(SshAlgorithms.DefaultHostKey, client.Algorithms.HostKey);
-        Assert.Same(SshAlgorithms.DefaultKeyExchange, client.Algorithms.KeyExchange);
+        Assert.NotSame(SshAlgorithms.DefaultEncryption, client.Algorithms.Encryption);
+        Assert.Equal(ModernEncryption, Names(client.Algorithms.Encryption));
+
+        var legacy = SshAlgorithms.CreateLegacyCompatible();
+        algorithms.Encryption[0] = legacy.Encryption[^1];
+        algorithms.Mac[0] = legacy.Mac[^1];
+        algorithms.HostKey[0] = legacy.HostKey[^1];
+        algorithms.KeyExchange[0] = legacy.KeyExchange[^1];
+        Assert.Equal(ModernEncryption, Names(second.Encryption));
+        Assert.Equal(ModernMac, Names(second.Mac));
+        Assert.Equal(ModernHostKey, Names(second.HostKey));
+        Assert.Equal(ModernKeyExchange, KeyExchangeNames(second));
+        Assert.Equal(ModernEncryption, Names(client.Algorithms.Encryption));
+        Assert.Equal(ModernEncryption, Names(SshAlgorithms.DefaultEncryption));
+    }
+
+    [Fact]
+    public void CreateLegacyCompatible_OffersPreviousDefaultsInExistingOrderAndIsFresh()
+    {
+        var defaults = new SshAlgorithms();
+        var first = SshAlgorithms.CreateLegacyCompatible();
+        var second = SshAlgorithms.CreateLegacyCompatible();
+
+        Assert.Equal(LegacyCompatibleEncryption, Names(first.Encryption));
+        Assert.Equal(LegacyCompatibleMac, Names(first.Mac));
+        Assert.Equal(ModernCompression, Names(first.Compression));
+        Assert.Equal(LegacyCompatibleHostKey, Names(first.HostKey));
+        Assert.Equal(LegacyCompatibleKeyExchange, KeyExchangeNames(first));
+
+        Assert.NotSame(first, second);
+        Assert.NotSame(first.Encryption, second.Encryption);
+        Assert.NotSame(first.Mac, second.Mac);
+        Assert.NotSame(first.Compression, second.Compression);
+        Assert.NotSame(first.HostKey, second.HostKey);
+        Assert.NotSame(first.KeyExchange, second.KeyExchange);
+        Assert.NotSame(first.Encryption, SshAlgorithms.DefaultEncryption);
+        Assert.NotSame(first.Mac, SshAlgorithms.DefaultMac);
+        Assert.NotSame(first.Compression, SshAlgorithms.DefaultCompression);
+        Assert.NotSame(first.HostKey, SshAlgorithms.DefaultHostKey);
+        Assert.NotSame(first.KeyExchange, SshAlgorithms.DefaultKeyExchange);
+
+        first.Encryption[0] = SshAlgorithms.DefaultEncryption[0];
+        first.Mac[0] = SshAlgorithms.DefaultMac[0];
+        first.Compression[0] = SshAlgorithms.DefaultCompression[0];
+        first.HostKey[0] = SshAlgorithms.DefaultHostKey[0];
+        first.KeyExchange[0] = SshAlgorithms.DefaultKeyExchange[0];
+
+        Assert.Equal(LegacyCompatibleEncryption, Names(second.Encryption));
+        Assert.Equal(LegacyCompatibleMac, Names(second.Mac));
+        Assert.Equal(LegacyCompatibleHostKey, Names(second.HostKey));
+        Assert.Equal(LegacyCompatibleKeyExchange, KeyExchangeNames(second));
+        Assert.Equal(ModernEncryption, Names(SshAlgorithms.DefaultEncryption));
+        Assert.Equal(ModernMac, Names(SshAlgorithms.DefaultMac));
+        Assert.Equal(ModernHostKey, Names(SshAlgorithms.DefaultHostKey));
+        Assert.Equal(ModernKeyExchange, Names(SshAlgorithms.DefaultKeyExchange));
+        Assert.Equal(Names(defaults.Encryption), Names(new SshAlgorithms().Encryption));
+        Assert.Equal(Names(defaults.Mac), Names(new SshAlgorithms().Mac));
+        Assert.Equal(Names(defaults.HostKey), Names(new SshAlgorithms().HostKey));
+        Assert.Equal(KeyExchangeNames(defaults), KeyExchangeNames(new SshAlgorithms()));
     }
 
     [Fact]
@@ -233,8 +198,10 @@ public sealed class SshSecureClientTests : IDisposable
         first.Algorithms.KeyExchange[0] = SshAlgorithms.DefaultKeyExchange[^1];
         Assert.Equal(ModernEncryption, Names(second.Algorithms.Encryption));
         Assert.Equal(ModernKeyExchange, KeyExchangeNames(second.Algorithms));
-        Assert.Equal("3des-cbc", SshAlgorithms.DefaultEncryption[^1].Name);
-        Assert.Equal("diffie-hellman-group14-sha1", SshAlgorithms.DefaultKeyExchange[^1].Name);
+        Assert.Equal("aes128-ctr", SshAlgorithms.DefaultEncryption[^1].Name);
+        Assert.Equal("diffie-hellman-group18-sha512", SshAlgorithms.DefaultKeyExchange[^1].Name);
+        Assert.DoesNotContain("3des-cbc", Names(SshAlgorithms.DefaultEncryption));
+        Assert.DoesNotContain("diffie-hellman-group14-sha1", Names(SshAlgorithms.DefaultKeyExchange));
     }
 
     [Theory]
@@ -294,7 +261,7 @@ public sealed class SshSecureClientTests : IDisposable
     {
         await using var server = await OpenSshTestServer.StartAsync();
         var port = (ushort)server.Port;
-        await WriteKnownHostsAsync(await HostKeyLineAsync(server, $"[127.0.0.1]:{port}"));
+        await TestHostKeys.WriteKnownHostsAsync(_path, await TestHostKeys.HostKeyLineAsync(server, $"[127.0.0.1]:{port}"));
         var before = await File.ReadAllBytesAsync(_path);
 
         await using var client = SshSecureClient.CreateHostClient("127.0.0.1", port, _path);
@@ -332,7 +299,7 @@ public sealed class SshSecureClientTests : IDisposable
     {
         await using var server = await OpenSshTestServer.StartAsync();
         var port = (ushort)server.Port;
-        await WriteKnownHostsAsync(await GenerateOtherHostKeyLineAsync($"[127.0.0.1]:{port}"));
+        await TestHostKeys.WriteKnownHostsAsync(_path, await TestHostKeys.GenerateOtherHostKeyLineAsync(_dir, $"[127.0.0.1]:{port}"));
         var before = await File.ReadAllBytesAsync(_path);
 
         await using var client = SshSecureClient.CreateHostClient("127.0.0.1", port, _path);
@@ -350,7 +317,7 @@ public sealed class SshSecureClientTests : IDisposable
     {
         await using var server = await OpenSshTestServer.StartAsync();
         var port = (ushort)server.Port;
-        await WriteKnownHostsAsync(await HostKeyLineAsync(server, "127.0.0.1"));
+        await TestHostKeys.WriteKnownHostsAsync(_path, await TestHostKeys.HostKeyLineAsync(server, "127.0.0.1"));
         var before = await File.ReadAllBytesAsync(_path);
 
         await using (var wrongPort = SshSecureClient.CreateHostClient("127.0.0.1", port, _path))
@@ -360,7 +327,7 @@ public sealed class SshSecureClientTests : IDisposable
         }
         Assert.Equal(before, await File.ReadAllBytesAsync(_path));
 
-        await WriteKnownHostsAsync(await HostKeyLineAsync(server, $"[127.0.0.1]:{port}"));
+        await TestHostKeys.WriteKnownHostsAsync(_path, await TestHostKeys.HostKeyLineAsync(server, $"[127.0.0.1]:{port}"));
         before = await File.ReadAllBytesAsync(_path);
         await using var rightPort = SshSecureClient.CreateHostClient("127.0.0.1", port, _path);
         await rightPort.ConnectAsync(Timeout());
@@ -414,7 +381,7 @@ public sealed class SshSecureClientTests : IDisposable
     {
         await using var server = await OpenSshTestServer.StartAsync();
         var port = (ushort)server.Port;
-        await WriteKnownHostsAsync(await HostKeyLineAsync(server, $"[127.0.0.1]:{port}"));
+        await TestHostKeys.WriteKnownHostsAsync(_path, await TestHostKeys.HostKeyLineAsync(server, $"[127.0.0.1]:{port}"));
         var before = await File.ReadAllBytesAsync(_path);
 
         await using var client = new SshClient("127.0.0.1", port)
@@ -429,28 +396,51 @@ public sealed class SshSecureClientTests : IDisposable
     }
 
     [Fact]
-    public async Task OptInProfile_DoesNotFallBackToLegacyAlgorithmsWhileExistingClientStillConnects()
+    public async Task LegacyOnlyServer_FailsWithDefaults_AndConnectsOnlyWithLegacyCompatibilityAndTrust()
     {
         await using var server = await OpenSshTestServer.StartAsync(kexAlgorithms: "diffie-hellman-group14-sha1");
         var port = (ushort)server.Port;
-        await WriteKnownHostsAsync(await HostKeyLineAsync(server, $"[127.0.0.1]:{port}"));
+        var pin = KnownHosts.CreateCallback("127.0.0.1", port, knownHostsPath: _path);
+        await TestHostKeys.WriteKnownHostsAsync(_path, await TestHostKeys.HostKeyLineAsync(server, $"[127.0.0.1]:{port}"));
         var before = await File.ReadAllBytesAsync(_path);
 
-        await using (var legacy = new SshClient("127.0.0.1", port)
+        await using (var secure = new SshClient("127.0.0.1", port) { HostKeyCallback = pin })
         {
-            HostKeyCallback = KnownHosts.CreateCallback("127.0.0.1", port, knownHostsPath: _path),
-        })
-        {
-            await legacy.ConnectAsync(Timeout());
-            Assert.True(legacy.IsConnected);
-        }
-
-        await using (var secure = SshSecureClient.CreateHostClient("127.0.0.1", port, _path))
-        {
-            await Assert.ThrowsAnyAsync<Exception>(() => secure.ConnectAsync(Timeout()));
+            var error = await Assert.ThrowsAsync<SshException>(() => secure.ConnectAsync(Timeout()));
+            Assert.Contains("No common key exchange algorithm", error.Message);
             Assert.False(secure.IsConnected);
         }
+
+        var legacy = SshAlgorithms.CreateLegacyCompatible();
+        var singleLegacyKex = new SshAlgorithms
+        {
+            KeyExchange = legacy.KeyExchange.Where(d => d.Name == "diffie-hellman-group14-sha1").ToArray(),
+        };
+        await using (var compatible = new SshClient("127.0.0.1", port)
+        {
+            HostKeyCallback = pin,
+            Algorithms = singleLegacyKex,
+        })
+        {
+            await compatible.ConnectAsync(Timeout());
+            Assert.True(compatible.IsConnected);
+        }
+
+        var missingPath = Path.Combine(_dir, "missing_known_hosts");
+        await using (var untrusted = new SshClient("127.0.0.1", port)
+        {
+            HostKeyCallback = KnownHosts.CreateCallback("127.0.0.1", port, knownHostsPath: missingPath),
+            Algorithms = singleLegacyKex,
+        })
+        {
+            var error = await Assert.ThrowsAsync<SshException>(() => untrusted.ConnectAsync(Timeout()));
+            Assert.Contains("Rejected Host Key", error.Message);
+            Assert.False(untrusted.IsConnected);
+        }
+
+        Assert.False(File.Exists(missingPath));
         Assert.Equal(before, await File.ReadAllBytesAsync(_path));
+        Assert.DoesNotContain("userauth", server.Stderr, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -458,7 +448,7 @@ public sealed class SshSecureClientTests : IDisposable
     {
         await using var server = await OpenSshTestServer.StartAsync();
         var port = (ushort)server.Port;
-        await WriteKnownHostsAsync(await HostKeyLineAsync(server, $"[127.0.0.1]:{port}"));
+        await TestHostKeys.WriteKnownHostsAsync(_path, await TestHostKeys.HostKeyLineAsync(server, $"[127.0.0.1]:{port}"));
         var before = await File.ReadAllBytesAsync(_path);
 
         using var tcp = new TcpClient();

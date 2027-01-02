@@ -67,7 +67,7 @@ public class MacSendTests
     public async Task WriteMessageAsync_MacConnection_WritesPacketAndMacInOneCall(Type macType)
     {
         var stream = new FakeTransportStream(Encoding.ASCII.GetBytes("SSH-2.0-TestServer\r\n"), captureWrites: true);
-        await using var client = new SshClient(stream);
+        await using var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         await Assert.ThrowsAnyAsync<Exception>(() => client.ConnectAsync(Timeout()));
         var transport = AttachFreshTransport(client);
 
@@ -96,7 +96,7 @@ public class MacSendTests
     public async Task WriteMessageAsync_NonEtmMac_HashesPlaintextBeforeEncryption()
     {
         var stream = new FakeTransportStream(Encoding.ASCII.GetBytes("SSH-2.0-TestServer\r\n"), captureWrites: true);
-        await using var client = new SshClient(stream);
+        await using var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         await Assert.ThrowsAnyAsync<Exception>(() => client.ConnectAsync(Timeout()));
         var transport = AttachFreshTransport(client);
 
@@ -140,7 +140,7 @@ public class MacSendTests
     public async Task WriteMessageAsync_EtmMac_HashesCiphertextAfterEncryption()
     {
         var stream = new FakeTransportStream(Encoding.ASCII.GetBytes("SSH-2.0-TestServer\r\n"), captureWrites: true);
-        await using var client = new SshClient(stream);
+        await using var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         await Assert.ThrowsAnyAsync<Exception>(() => client.ConnectAsync(Timeout()));
         var transport = AttachFreshTransport(client);
 

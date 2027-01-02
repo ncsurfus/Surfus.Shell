@@ -5,6 +5,7 @@ using Surfus.Shell.Exceptions;
 
 namespace Surfus.Shell.Tests;
 
+[Collection("OpenSSH")]
 public sealed class OpenSshConfigTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "surfus-openssh-config-" + Guid.NewGuid().ToString("N"));
@@ -899,10 +900,12 @@ public sealed class OpenSshConfigTests : IDisposable
     }
 
     [Fact]
-    public void PublicClientDefaultsRemainUnchanged()
+    public void PublicClientDefaultsUseModernAlgorithmsAndResolveTrustAtConnect()
     {
         var client = new SshClient("example", 22);
 
         Assert.Null(client.HostKeyCallback);
+        Assert.DoesNotContain("3des-cbc", client.Algorithms.Encryption.Select(d => d.Name));
+        Assert.DoesNotContain("ssh-rsa", client.Algorithms.HostKey.Select(d => d.Name));
     }
 }

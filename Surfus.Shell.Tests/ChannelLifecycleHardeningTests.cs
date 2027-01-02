@@ -363,7 +363,7 @@ public class ChannelLifecycleHardeningTests
     public async Task OpenChannelAsync_CancellationThenLateConfirmation_ClosesServerChannelAndUnregisters()
     {
         var stream = new FakeTransportStream(Array.Empty<byte>(), endOfStreamWhenDrained: false, captureWrites: true);
-        var client = new SshClient(stream);
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetClientConnected(client, stream);
         try
         {
@@ -401,7 +401,7 @@ public class ChannelLifecycleHardeningTests
     public async Task OpenChannelAsync_Cancellation_UnregistersAbandonedHandlerOnClientTeardown()
     {
         var stream = new FakeTransportStream(Array.Empty<byte>(), endOfStreamWhenDrained: false, captureWrites: true);
-        var client = new SshClient(stream);
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetClientConnected(client, stream);
         try
         {
@@ -578,7 +578,7 @@ public class ChannelLifecycleHardeningTests
             using var accepted = await acceptTask.WaitAsync(TimeSpan.FromSeconds(2));
 
             var transport = new ThrowingWriteStream();
-            var client = new SshClient(transport);
+            var client = new SshClient(transport) { HostKeyCallback = TestHostKeys.AcceptAny };
             SetClientConnected(client, transport);
 
             var method = typeof(SshClientExtensions).GetMethod("ForwardConnectionAsync", BindingFlags.NonPublic | BindingFlags.Static)!;
@@ -606,7 +606,7 @@ public class ChannelLifecycleHardeningTests
     private static async Task<(SshClient Client, FakeTransportStream Stream, SshChannel Channel)> OpenChannelWithRealClientAsync()
     {
         var stream = new FakeTransportStream(Array.Empty<byte>(), endOfStreamWhenDrained: false, captureWrites: true);
-        var client = new SshClient(stream);
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetClientConnected(client, stream);
 
         var channel = new SshChannel(1);

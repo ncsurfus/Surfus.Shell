@@ -183,7 +183,7 @@ public class TerminalModeIntegrationTests
     public async Task Terminal_NoModes_ServerReceivesTerminatorOnly()
     {
         await using var server = await SshTestServer.StartAsync(shellMode: "echo");
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
 
@@ -199,7 +199,7 @@ public class TerminalModeIntegrationTests
     public async Task Terminal_EchoFalse_ServerReceivesCorrectModes()
     {
         await using var server = await SshTestServer.StartAsync(shellMode: "echo");
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
 
@@ -215,7 +215,7 @@ public class TerminalModeIntegrationTests
     public async Task Terminal_MultipleModesSet_ServerReceivesAll()
     {
         await using var server = await SshTestServer.StartAsync(shellMode: "echo");
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
 
@@ -237,7 +237,7 @@ public class TerminalModeIntegrationTests
     public async Task Terminal_RawTerminalModes_ServerReceivesVerbatim()
     {
         await using var server = await SshTestServer.StartAsync(shellMode: "echo");
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
 
@@ -255,7 +255,7 @@ public class TerminalModeIntegrationTests
     public async Task Command_WithTerminalModes_ServerReceivesModes()
     {
         await using var server = await SshTestServer.StartAsync(shellMode: "echo");
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
 

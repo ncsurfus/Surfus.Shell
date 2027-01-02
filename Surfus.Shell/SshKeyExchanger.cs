@@ -119,14 +119,42 @@ namespace Surfus.Shell
                 var kexResult = new KexInitExchangeResult(
                     clientKexInit,
                     serverMsg.RawMessage.Slice(0, 1 + serverView.BytesConsumed),
-                    keyExchangeAlgorithm: NegotiateAlgorithm(clientKexInit.KexAlgorithms, serverView.KexAlgorithms),
-                    serverHostKeyAlgorithm: NegotiateAlgorithm(clientKexInit.ServerHostKeyAlgorithms, serverView.ServerHostKeyAlgorithms),
-                    encryptionClientToServer: NegotiateAlgorithm(clientKexInit.EncryptionClientToServer, serverView.EncryptionClientToServer),
-                    encryptionServerToClient: NegotiateAlgorithm(clientKexInit.EncryptionServerToClient, serverView.EncryptionServerToClient),
-                    messageAuthenticationClientToServer: NegotiateAlgorithm(clientKexInit.MacClientToServer, serverView.MacClientToServer),
-                    messageAuthenticationServerToClient: NegotiateAlgorithm(clientKexInit.MacServerToClient, serverView.MacServerToClient),
-                    compressionClientToServer: NegotiateAlgorithm(clientKexInit.CompressionClientToServer, serverView.CompressionClientToServer),
-                    compressionServerToClient: NegotiateAlgorithm(clientKexInit.CompressionServerToClient, serverView.CompressionServerToClient)
+                    keyExchangeAlgorithm: NegotiateAlgorithm("key exchange", clientKexInit.KexAlgorithms, serverView.KexAlgorithms),
+                    serverHostKeyAlgorithm: NegotiateAlgorithm(
+                        "server host key",
+                        clientKexInit.ServerHostKeyAlgorithms,
+                        serverView.ServerHostKeyAlgorithms
+                    ),
+                    encryptionClientToServer: NegotiateAlgorithm(
+                        "client-to-server encryption",
+                        clientKexInit.EncryptionClientToServer,
+                        serverView.EncryptionClientToServer
+                    ),
+                    encryptionServerToClient: NegotiateAlgorithm(
+                        "server-to-client encryption",
+                        clientKexInit.EncryptionServerToClient,
+                        serverView.EncryptionServerToClient
+                    ),
+                    messageAuthenticationClientToServer: NegotiateAlgorithm(
+                        "client-to-server MAC",
+                        clientKexInit.MacClientToServer,
+                        serverView.MacClientToServer
+                    ),
+                    messageAuthenticationServerToClient: NegotiateAlgorithm(
+                        "server-to-client MAC",
+                        clientKexInit.MacServerToClient,
+                        serverView.MacServerToClient
+                    ),
+                    compressionClientToServer: NegotiateAlgorithm(
+                        "client-to-server compression",
+                        clientKexInit.CompressionClientToServer,
+                        serverView.CompressionClientToServer
+                    ),
+                    compressionServerToClient: NegotiateAlgorithm(
+                        "server-to-client compression",
+                        clientKexInit.CompressionServerToClient,
+                        serverView.CompressionServerToClient
+                    )
                 );
 
                 var discardGuessedKexPacket = IsKexGuessWrong(
@@ -237,7 +265,7 @@ namespace Surfus.Shell
             return false;
         }
 
-        private static string NegotiateAlgorithm(NameList client, SshNameList server)
+        private static string NegotiateAlgorithm(string category, NameList client, SshNameList server)
         {
             foreach (var name in client.Names)
             {
@@ -249,7 +277,8 @@ namespace Surfus.Shell
                     return name;
             }
             throw new Exceptions.SshException(
-                $"No common cipher was found. Key exchange failed.\r\nClient Supports: {client.AsString}.\r\nServer Supports: {server.ToString()}"
+                $"No common {category} algorithm was found. Key exchange failed.\r\n"
+                    + $"Client Supports: {client.AsString}.\r\nServer Supports: {server.ToString()}"
             );
         }
 

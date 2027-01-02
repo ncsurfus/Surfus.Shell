@@ -14,7 +14,7 @@ public class ChannelInputStreamTimeoutTests
     public async Task DisposeAsync_TransportWriteTimeout_FailsEvenWhenPoisonClosesChannel()
     {
         var stream = new BlockingWriteTransportStream();
-        var client = new SshClient(stream);
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetField(client, "_stream", stream);
         SetField(client, "_sshClientState", SshClient.State.Authenticated);
 

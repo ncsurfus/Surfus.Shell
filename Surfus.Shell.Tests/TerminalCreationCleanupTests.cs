@@ -19,7 +19,7 @@ public class TerminalCreationCleanupTests
         using var tcp = new TcpClient();
         await tcp.ConnectAsync("127.0.0.1", server.Port, Timeout());
         var transport = new BlockingWriteStream(tcp.GetStream());
-        await using var client = new SshClient(transport);
+        await using var client = new SshClient(transport) { HostKeyCallback = TestHostKeys.AcceptAny };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
 

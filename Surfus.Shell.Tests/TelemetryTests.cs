@@ -54,7 +54,7 @@ public class TelemetryTests
         using var root = new Activity("caller-root").Start();
 
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
         var result = await client.RunCommandAsync("printf trace-ok", Timeout());
@@ -110,7 +110,7 @@ public class TelemetryTests
 
         const string secretPassword = "hunter2-secret-password";
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         var exception = await Assert.ThrowsAsync<SshInvalidCredentials>(() => client.AuthenticateAsync(User, secretPassword, Timeout()));
         root.Stop();
@@ -149,7 +149,7 @@ public class TelemetryTests
         using var root = new Activity("caller-root").Start();
 
         const string rawExceptionMessage = "SENSITIVE_RAW_EXCEPTION_MARKER_72";
-        await using var client = new SshClient(_ => throw new IOException(rawExceptionMessage));
+        await using var client = new SshClient(_ => throw new IOException(rawExceptionMessage)) { HostKeyCallback = TestHostKeys.AcceptAny };
         var exception = await Assert.ThrowsAsync<IOException>(() => client.ConnectAsync(Timeout()));
         Assert.Equal(rawExceptionMessage, exception.Message);
         root.Stop();
@@ -182,7 +182,7 @@ public class TelemetryTests
         using var root = new Activity("caller-root").Start();
 
         var stream = new FakeTransportStream(Array.Empty<byte>(), endOfStreamWhenDrained: false);
-        await using var client = new SshClient(stream);
+        await using var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(150));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.ConnectAsync(cts.Token));
         root.Stop();
@@ -210,7 +210,7 @@ public class TelemetryTests
         using var root = new Activity("caller-root").Start();
 
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
 
@@ -270,7 +270,7 @@ public class TelemetryTests
         using var root = new Activity("caller-root").Start();
 
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
         await client.RunCommandAsync("printf SENSITIVE_COMMAND_A", Timeout());
@@ -392,7 +392,7 @@ public class TelemetryTests
         using var collector = new TelemetryCollector();
         using var root = new Activity("caller-root").Start();
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
 
         var blocked = new TrackingAuthMethodList([new PasswordAuth(Pass)]);
         await Assert.ThrowsAsync<SshException>(() => client.AuthenticateAsync(User, blocked, Timeout()));
@@ -418,7 +418,7 @@ public class TelemetryTests
     public async Task DisabledTelemetry_ListAuthenticationReadsCollectionOnceAndSucceeds()
     {
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         var methods = new TrackingAuthMethodList([new PasswordAuth(Pass)]);
 
@@ -500,6 +500,7 @@ public class TelemetryTests
         await using var server = await SshTestServer.StartAsync();
         await using var client = new SshClient("127.0.0.1", (ushort)server.Port)
         {
+            HostKeyCallback = server.HostKeyVerifier,
             KeepAlive = new KeepAliveOptions(TimeSpan.FromMilliseconds(50), 2),
         };
         await client.ConnectAsync(Timeout());
@@ -550,7 +551,7 @@ public class TelemetryTests
         using var root = new Activity("caller-root").Start();
 
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
         var result = await client.RunCommandAsync("printf listener-started-ok", Timeout());
@@ -561,7 +562,7 @@ public class TelemetryTests
         Assert.All(started, activity => Assert.True(activity.IsStopped));
 
         var countBeforeFailure = started.Count;
-        await using var failingClient = new SshClient(_ => throw new IOException("original started failure"));
+        await using var failingClient = new SshClient(_ => throw new IOException("original started failure")) { HostKeyCallback = TestHostKeys.AcceptAny };
         var exception = await Assert.ThrowsAsync<IOException>(() => failingClient.ConnectAsync(Timeout()));
         Assert.Equal("original started failure", exception.Message);
         Assert.Same(root, Activity.Current);
@@ -699,7 +700,7 @@ public class TelemetryTests
         const string dummyWrongPassword = "synthetic-wrong-dummy";
         using var collector = telemetryEnabled ? new TelemetryCollector() : null;
         await using var server = await SshTestServer.StartAsync(user: dummyUser, pass: dummyPassword);
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         var wrongMethod = new PasswordAuth(dummyWrongPassword);
         var correctMethod = new PasswordAuth(dummyPassword);
@@ -847,14 +848,14 @@ public class TelemetryTests
         ActivitySource.AddActivityListener(listener);
 
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
         var result = await client.RunCommandAsync("printf listener-start-ok", Timeout());
         Assert.Equal("listener-start-ok", result.StandardOutput);
         Assert.True(client.IsConnected);
 
-        await using var failingClient = new SshClient(_ => throw new IOException("original connect failure"));
+        await using var failingClient = new SshClient(_ => throw new IOException("original connect failure")) { HostKeyCallback = TestHostKeys.AcceptAny };
         var exception = await Assert.ThrowsAsync<IOException>(() => failingClient.ConnectAsync(Timeout()));
         Assert.Equal("original connect failure", exception.Message);
     }
@@ -895,7 +896,7 @@ public class TelemetryTests
         ActivitySource.AddActivityListener(listener);
 
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         var original = await Assert.ThrowsAsync<SshInvalidCredentials>(() => client.AuthenticateAsync(User, "wrong", Timeout()));
         Assert.Equal("The credentials were rejected.", original.Message);
@@ -941,7 +942,7 @@ public class TelemetryTests
         listener.Start();
 
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         var original = await Assert.ThrowsAsync<SshInvalidCredentials>(() => client.AuthenticateAsync(User, "wrong", Timeout()));
         Assert.Equal("The credentials were rejected.", original.Message);
@@ -960,7 +961,7 @@ public class TelemetryTests
         using var collector = new TelemetryCollector();
         using var root = new Activity("caller-root").Start();
         var stream = new SlowDisposeFailureStream();
-        await using var client = new SshClient(stream);
+        await using var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
 
         var stopwatch = Stopwatch.StartNew();
         await Assert.ThrowsAsync<IOException>(() => client.ConnectAsync(Timeout()));

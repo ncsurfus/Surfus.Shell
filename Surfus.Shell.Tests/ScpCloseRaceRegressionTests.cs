@@ -61,7 +61,7 @@ public class ScpCloseRaceRegressionTests
                     {
                         for (var round = 0; round < 5; round++)
                         {
-                            await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+                            await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
                             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
                             await client.ConnectAsync(cts.Token);
                             await client.AuthenticateAsync(User, Pass, cts.Token);

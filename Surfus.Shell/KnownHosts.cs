@@ -10,12 +10,13 @@ using System.Threading.Tasks;
 namespace Surfus.Shell
 {
     /// <summary>
-    /// Opt-in OpenSSH known_hosts verifier for <see cref="SshClient.HostKeyCallback"/>.
+    /// OpenSSH known_hosts verifier for <see cref="SshClient.HostKeyCallback"/>.
     /// Supports the key formats Surfus.Shell supports (RSA and ECDSA, not ssh-ed25519). Plain entries and
-    /// OpenSSH |1| (HMAC-SHA1) hashed entries are supported. @revoked entries reject matching keys;
-    /// other @-marker entries such as @cert-authority are ignored rather than treated as pinned host keys.
-    /// Setting addNewHosts: true appends keys only for hosts that have no entries yet (first-use trust);
-    /// hosts that already have entries presenting a non-matching key are rejected without file changes.
+    /// OpenSSH |1| (HMAC-SHA1) hashed entries are supported. @revoked entries reject a matching key regardless
+    /// of their host field; other @-marker entries such as @cert-authority are ignored rather than treated as
+    /// pinned host keys. Setting addNewHosts: true appends keys only for hosts that have no entries yet
+    /// (first-use trust); hosts that already have entries presenting a non-matching key are rejected without
+    /// file changes.
     /// </summary>
     public static class KnownHosts
     {
@@ -250,10 +251,6 @@ namespace Surfus.Shell
 
                 var hostsField = fields[offset];
                 var lineKeyType = fields[offset + 1];
-                if (!HostFieldMatches(hostsField, hostPattern, hostPatternBytes))
-                {
-                    continue;
-                }
 
                 byte[] storedKey;
                 try
@@ -265,16 +262,20 @@ namespace Surfus.Shell
                     continue;
                 }
 
-                hostHasEntries = true;
-                var keyMatches = fields[offset + 1] == keyType && storedKey.AsSpan().SequenceEqual(keyBlob);
+                var keyMatches = lineKeyType == keyType && storedKey.AsSpan().SequenceEqual(keyBlob);
                 if (isRevoked)
                 {
                     revoked |= keyMatches;
+                    continue;
                 }
-                else
+
+                if (!HostFieldMatches(hostsField, hostPattern, hostPatternBytes))
                 {
-                    matched |= keyMatches;
+                    continue;
                 }
+
+                hostHasEntries = true;
+                matched |= keyMatches;
             }
 
             return (revoked, matched, hostHasEntries);

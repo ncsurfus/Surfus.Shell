@@ -271,7 +271,7 @@ public class AuthenticationInboxLifecycleTests
     public async Task ClientDisposeAsync_DisposesCachedAuthAndDrainsQueuedEvents()
     {
         await using var server = await SshTestServer.StartAsync();
-        var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout(10));
         await client.AuthenticateAsync("testuser", "testpass", Timeout(10));
 

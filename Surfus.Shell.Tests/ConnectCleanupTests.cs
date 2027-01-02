@@ -12,7 +12,7 @@ public class ConnectCleanupTests
     public async Task ConnectFailure_CancelsReadLoopAndDisposesStream_WhenNoCloseCallback()
     {
         var stream = new FakeTransportStream(BuildServerBytesWithUnsupportedKex(), endOfStreamWhenDrained: false);
-        var client = new SshClient(stream);
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
 
         await Assert.ThrowsAnyAsync<Exception>(() => client.ConnectAsync(Timeout()));
 

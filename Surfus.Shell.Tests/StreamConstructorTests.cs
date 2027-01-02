@@ -23,7 +23,7 @@ public class StreamConstructorTests
             var tcp = new TcpClient();
             await tcp.ConnectAsync("127.0.0.1", server.Port, ct);
             return ((Stream)tcp.GetStream(), (Func<ValueTask>)(() => { tcp.Dispose(); return ValueTask.CompletedTask; }));
-        });
+        }) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
         Assert.True(client.IsConnected);
@@ -44,7 +44,7 @@ public class StreamConstructorTests
                 tcp.Dispose();
                 return ValueTask.CompletedTask;
             }));
-        });
+        }) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
         await client.DisposeAsync();
@@ -67,7 +67,7 @@ public class StreamConstructorTests
                 pair.ClientTcp.Dispose();
                 return ValueTask.CompletedTask;
             }));
-        });
+        }) { HostKeyCallback = TestHostKeys.AcceptAny };
 
         await Assert.ThrowsAnyAsync<Exception>(() => client.ConnectAsync(Timeout()));
         await client.DisposeAsync();
@@ -81,7 +81,7 @@ public class StreamConstructorTests
         await using var server = await SshTestServer.StartAsync();
         var tcp = new TcpClient();
         await tcp.ConnectAsync("127.0.0.1", server.Port);
-        await using var client = new SshClient(tcp.GetStream());
+        await using var client = new SshClient(tcp.GetStream()) { HostKeyCallback = TestHostKeys.AcceptAny };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
         Assert.True(client.IsConnected);
@@ -94,7 +94,7 @@ public class StreamConstructorTests
         await using var server = await SshTestServer.StartAsync();
         var tcp = new TcpClient();
         await tcp.ConnectAsync("127.0.0.1", server.Port);
-        await using var client = new SshClient(tcp.GetStream());
+        await using var client = new SshClient(tcp.GetStream()) { HostKeyCallback = TestHostKeys.AcceptAny };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
         var command = await client.CreateCommandAsync(Timeout());
@@ -110,13 +110,13 @@ public class StreamConstructorTests
     public void NullStreamFactory_ThrowsArgumentNullException()
     {
         Assert.Throws<ArgumentNullException>(() =>
-            new SshClient((Func<CancellationToken, Task<(Stream, Func<ValueTask>?)>>)null!));
+            new SshClient((Func<CancellationToken, Task<(Stream, Func<ValueTask>?)>>)null!) { HostKeyCallback = TestHostKeys.AcceptAny });
     }
 
     [Fact]
     public void NullStream_ThrowsArgumentNullException()
     {
-        Assert.Throws<ArgumentNullException>(() => new SshClient((Stream)null!));
+        Assert.Throws<ArgumentNullException>(() => new SshClient((Stream)null!) { HostKeyCallback = TestHostKeys.AcceptAny });
     }
 
     [Fact]
@@ -128,7 +128,7 @@ public class StreamConstructorTests
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
         listener.Stop();
 
-        await using var client = new SshClient("127.0.0.1", (ushort)port);
+        await using var client = new SshClient("127.0.0.1", (ushort)port) { HostKeyCallback = TestHostKeys.AcceptAny };
         await Assert.ThrowsAnyAsync<Exception>(() => client.ConnectAsync(Timeout()));
     }
 
@@ -145,7 +145,7 @@ public class StreamConstructorTests
                 pair.ServerTcp.Dispose();
                 return ValueTask.CompletedTask;
             }));
-        });
+        }) { HostKeyCallback = TestHostKeys.AcceptAny };
 
         using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.ConnectAsync(cts.Token));

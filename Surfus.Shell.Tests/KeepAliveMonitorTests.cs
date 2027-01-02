@@ -451,7 +451,7 @@ public class KeepAliveMonitorTests
     public async Task CustomGlobalRequest_IsRejectedWhenKeepAliveEnabled()
     {
         var stream = new ScriptedTransportStream();
-        var client = new SshClient(stream) { KeepAlive = new KeepAliveOptions(TimeSpan.FromMilliseconds(100), 2) };
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny, KeepAlive = new KeepAliveOptions(TimeSpan.FromMilliseconds(100), 2) };
         SetField(client, "_stream", stream);
         SetField(client, "_sshClientState", SshClient.State.Authenticated);
         try
@@ -472,7 +472,7 @@ public class KeepAliveMonitorTests
     public async Task CustomGlobalRequest_IsAllowedWhenKeepAliveDisabled()
     {
         var stream = new ScriptedTransportStream();
-        var client = new SshClient(stream);
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetField(client, "_stream", stream);
         SetField(client, "_sshClientState", SshClient.State.Authenticated);
         try
@@ -490,7 +490,7 @@ public class KeepAliveMonitorTests
 
     private static SshClient CreateClient(Stream stream, TimeSpan interval, int countMax)
     {
-        var client = new SshClient(stream) { KeepAlive = new KeepAliveOptions(interval, countMax) };
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny, KeepAlive = new KeepAliveOptions(interval, countMax) };
         SetField(client, "_stream", stream);
         SetField(client, "_sshClientState", SshClient.State.Authenticated);
         return client;

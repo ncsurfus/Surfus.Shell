@@ -70,7 +70,7 @@ public class ReplyBackpressureTests
         input.AddRange(TestPacketBuilder.BuildWirePacket(MessageType.SSH_MSG_IGNORE, Array.Empty<byte>()));
 
         var stream = new StallingTransportStream(input.ToArray());
-        var client = new SshClient(stream);
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetField(client, "_stream", stream);
         SetField(client, "_sshClientState", SshClient.State.Connected);
         var handler = new MarkerHandler();
@@ -120,7 +120,7 @@ public class ReplyBackpressureTests
         remaining.AddRange(TestPacketBuilder.BuildWirePacket(MessageType.SSH_MSG_IGNORE, Array.Empty<byte>()));
 
         var stream = new StallingTransportStream(firstRequest);
-        var client = new SshClient(stream);
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetField(client, "_stream", stream);
         SetField(client, "_sshClientState", SshClient.State.Connected);
         var handler = new MarkerHandler();
@@ -178,7 +178,7 @@ public class ReplyBackpressureTests
         input.AddRange(TestPacketBuilder.BuildWirePacket(MessageType.SSH_MSG_IGNORE, Array.Empty<byte>()));
 
         var stream = new StallingTransportStream(input.ToArray());
-        var client = new SshClient(stream);
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetField(client, "_stream", stream);
         SetField(client, "_sshClientState", SshClient.State.Authenticated);
         var handler = new MarkerHandler();
@@ -236,7 +236,7 @@ public class ReplyBackpressureTests
         remaining.AddRange(TestPacketBuilder.BuildWirePacket(MessageType.SSH_MSG_IGNORE, Array.Empty<byte>()));
 
         var stream = new StallingTransportStream(firstRequest);
-        var client = new SshClient(stream);
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetField(client, "_stream", stream);
         SetField(client, "_sshClientState", SshClient.State.Authenticated);
         var handler = new MarkerHandler();
@@ -287,7 +287,7 @@ public class ReplyBackpressureTests
         }
 
         var stream = new StallingTransportStream(firstRequest);
-        var client = new SshClient(stream);
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetField(client, "_stream", stream);
         SetField(client, "_sshClientState", SshClient.State.Connected);
         var handler = new StalledWriteHandler(stream);
@@ -330,7 +330,7 @@ public class ReplyBackpressureTests
         }
 
         var stream = new StallingTransportStream(firstRequest);
-        var client = new SshClient(stream);
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetField(client, "_stream", stream);
         SetField(client, "_sshClientState", SshClient.State.Authenticated);
         var handler = new MarkerHandler();
@@ -378,7 +378,7 @@ public class ReplyBackpressureTests
     public async Task WriteFailure_CloseCallbackWaitingOnChannelDoesNotBlockHandlerError()
     {
         var stream = new StallingTransportStream(Array.Empty<byte>());
-        var client = new SshClient(stream);
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetField(client, "_stream", stream);
         SetField(client, "_sshClientState", SshClient.State.Authenticated);
         var handler = new MarkerHandler();

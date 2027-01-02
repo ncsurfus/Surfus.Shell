@@ -32,7 +32,7 @@ public class ExitCodeAndTerminalOptionsTests
     public async Task ExecCommand_ExitCode_Success()
     {
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
 
@@ -47,7 +47,7 @@ public class ExitCodeAndTerminalOptionsTests
     public async Task ExecCommand_ExitCode_Failure()
     {
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
 
@@ -62,7 +62,7 @@ public class ExitCodeAndTerminalOptionsTests
     public async Task ExecCommand_ExitCode_NonZeroPreserved()
     {
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
 
@@ -77,7 +77,7 @@ public class ExitCodeAndTerminalOptionsTests
     public async Task ExecCommand_ExitCode_SignaledProcessMapsTo128PlusSignal()
     {
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
 
@@ -92,7 +92,7 @@ public class ExitCodeAndTerminalOptionsTests
     public async Task ExecCommand_ExitCode_NullBeforeCompletion()
     {
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
 
@@ -106,7 +106,7 @@ public class ExitCodeAndTerminalOptionsTests
     public async Task Terminal_DefaultOptions()
     {
         await using var server = await SshTestServer.StartAsync(shellMode: "echo");
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
 
@@ -123,7 +123,7 @@ public class ExitCodeAndTerminalOptionsTests
     public async Task Terminal_CustomOptions()
     {
         await using var server = await SshTestServer.StartAsync(shellMode: "echo");
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
 
@@ -149,7 +149,7 @@ public class ExitCodeAndTerminalOptionsTests
     public async Task Command_RequestPseudoTerminal_BeforeStart()
     {
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
 
@@ -168,7 +168,7 @@ public class ExitCodeAndTerminalOptionsTests
     public async Task Terminal_ExitCode_OnExit()
     {
         await using var server = await SshTestServer.StartAsync(shellMode: "echo");
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
 

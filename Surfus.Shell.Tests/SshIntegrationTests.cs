@@ -41,7 +41,7 @@ public class SshIntegrationTests
     public async Task ConnectAndAuthenticate_Password()
     {
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
         Assert.True(client.IsConnected);
@@ -51,7 +51,7 @@ public class SshIntegrationTests
     public async Task ConnectAndAuthenticate_KeyboardInteractive()
     {
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, (prompt, ct) => Task.FromResult(Pass), Timeout());
         Assert.True(client.IsConnected);
@@ -61,7 +61,7 @@ public class SshIntegrationTests
     public async Task InvalidKeyboardInteractiveAnswer_Throws()
     {
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await Assert.ThrowsAsync<Exceptions.SshInvalidCredentials>(() => client.AuthenticateAsync(User, (prompt, ct) => Task.FromResult("wrong"), Timeout()));
     }
@@ -70,7 +70,7 @@ public class SshIntegrationTests
     public async Task InvalidPassword_Throws()
     {
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await Assert.ThrowsAsync<Exceptions.SshInvalidCredentials>(() => client.AuthenticateAsync(User, "wrong", Timeout()));
     }
@@ -79,7 +79,7 @@ public class SshIntegrationTests
     public async Task AuthRetry_WrongThenRight()
     {
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
 
         await Assert.ThrowsAsync<Exceptions.SshInvalidCredentials>(() => client.AuthenticateAsync(User, "wrong", Timeout()));
@@ -92,7 +92,7 @@ public class SshIntegrationTests
     public async Task ListAuthenticate_InvalidLists_FailWithoutCredentialsAndAllowRetry()
     {
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
 
         await Assert.ThrowsAsync<ArgumentException>(() =>
@@ -118,7 +118,7 @@ public class SshIntegrationTests
     public async Task ExecChannel_ReturnsOutput()
     {
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
         var command = await client.CreateCommandAsync(Timeout());
@@ -131,7 +131,7 @@ public class SshIntegrationTests
     public async Task ExecChannel_StderrSeparate()
     {
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
         var command = await client.CreateCommandAsync(Timeout());
@@ -147,7 +147,7 @@ public class SshIntegrationTests
     public async Task ExecChannel_StderrCombined()
     {
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
         var command = await client.CreateCommandAsync(Timeout(), combineStderr: true);
@@ -163,7 +163,7 @@ public class SshIntegrationTests
     public async Task ExecChannel_StderrOnly()
     {
         await using var server = await SshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
         var command = await client.CreateCommandAsync(Timeout());
@@ -178,7 +178,7 @@ public class SshIntegrationTests
     public async Task ShellChannel_CanWriteAndRead()
     {
         await using var server = await SshTestServer.StartAsync(shellMode: "echo");
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
         var terminal = await client.CreateTerminalAsync(Timeout());
@@ -197,7 +197,7 @@ public class SshIntegrationTests
     public async Task ShellChannel_WindowChange()
     {
         await using var server = await SshTestServer.StartAsync(shellMode: "echo");
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
         var terminal = await client.CreateTerminalAsync(Timeout());
@@ -219,7 +219,7 @@ public class SshIntegrationTests
     public async Task ShellChannel_ProcessesSeveralLinesInOneChunk()
     {
         await using var server = await SshTestServer.StartAsync(shellMode: "echo");
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
         var terminal = await client.CreateTerminalAsync(Timeout());
@@ -237,7 +237,7 @@ public class SshIntegrationTests
     public async Task ShellChannel_HandlesCrLfSplitAcrossChunks()
     {
         await using var server = await SshTestServer.StartAsync(shellMode: "echo");
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
         var terminal = await client.CreateTerminalAsync(Timeout());
@@ -294,7 +294,7 @@ public class SshIntegrationTests
     public async Task HostKeyType(string hostKeyType)
     {
         await using var server = await SshTestServer.StartAsync(hostKey: hostKeyType);
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
         Assert.True(client.IsConnected);
@@ -317,10 +317,12 @@ public class SshIntegrationTests
         await using var server = await SshTestServer.StartAsync(kex: kex);
         await using var client = new SshClient("127.0.0.1", (ushort)server.Port)
         {
+            HostKeyCallback = server.HostKeyVerifier,
             Algorithms = new SshAlgorithms
             {
                 KeyExchange = SshAlgorithms
-                    .DefaultKeyExchange.Append(
+                    .CreateLegacyCompatible()
+                    .KeyExchange.Append(
                         new KeyExchangeDescriptor(
                             "diffie-hellman-group1-sha1",
                             (ctx, k) => new KeyExchange.DiffieHellman.DiffieHellmanGroup1Sha1(ctx, k)
@@ -346,8 +348,16 @@ public class SshIntegrationTests
     {
         // Go's x/crypto/ssh has a bug with ETM+CBC, so force non-ETM MAC for CBC ciphers.
         var mac = cipher.Contains("cbc") ? "hmac-sha2-256" : null;
+        var encryption = cipher.Contains("cbc") ? SshAlgorithms.CreateLegacyCompatible().Encryption : SshAlgorithms.DefaultEncryption;
         await using var server = await SshTestServer.StartAsync(ciphers: cipher, macs: mac);
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port)
+        {
+            HostKeyCallback = server.HostKeyVerifier,
+            Algorithms = new SshAlgorithms
+            {
+                Encryption = encryption.Where(d => d.Name == cipher).ToArray(),
+            },
+        };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
         Assert.True(client.IsConnected);
@@ -364,8 +374,18 @@ public class SshIntegrationTests
     [InlineData("hmac-sha1-96")]
     public async Task Mac(string mac)
     {
+        var macs = mac.StartsWith("hmac-sha1", StringComparison.Ordinal)
+            ? SshAlgorithms.CreateLegacyCompatible().Mac
+            : SshAlgorithms.DefaultMac;
         await using var server = await SshTestServer.StartAsync(macs: mac);
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port)
+        {
+            HostKeyCallback = server.HostKeyVerifier,
+            Algorithms = new SshAlgorithms
+            {
+                Mac = macs.Where(d => d.Name == mac).ToArray(),
+            },
+        };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync(User, Pass, Timeout());
         Assert.True(client.IsConnected);

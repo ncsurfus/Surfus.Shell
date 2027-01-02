@@ -239,7 +239,7 @@ public class OpenSshTestServerTests
         {
             await using var server = await OpenSshTestServer.StartCoreAsync(
                 OpenSshTestServer.ResolveTools(), null, null, null, null, tempParent, TimeSpan.FromSeconds(10));
-            await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+            await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             await client.ConnectAsync(cts.Token);
             var key = new PrivateKeyAuth(await File.ReadAllTextAsync(server.PrivateKeyPath));

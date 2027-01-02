@@ -56,7 +56,7 @@ public sealed class StrictKexTests
     public async Task MockServer_StrictKex_ResetsBothSequenceNumbersAtNewKeys()
     {
         await using var harness = new MockKexHarness(advertiseStrict: true);
-        await using var client = new SshClient("127.0.0.1", (ushort)harness.Port) { Algorithms = harness.ClientAlgorithms };
+        await using var client = new SshClient("127.0.0.1", (ushort)harness.Port) { HostKeyCallback = TestHostKeys.AcceptAny, Algorithms = harness.ClientAlgorithms };
 
         await client.ConnectAsync(Timeout());
         Assert.True(client.ConnectionInfo.StrictKeyExchange);
@@ -77,7 +77,7 @@ public sealed class StrictKexTests
     public async Task MockServer_NonStrictKex_DoesNotResetSequenceNumbers_AndAcceptsIgnoreDuringKex()
     {
         await using var harness = new MockKexHarness(advertiseStrict: false, injectDuringKex: MessageType.SSH_MSG_IGNORE);
-        await using var client = new SshClient("127.0.0.1", (ushort)harness.Port) { Algorithms = harness.ClientAlgorithms };
+        await using var client = new SshClient("127.0.0.1", (ushort)harness.Port) { HostKeyCallback = TestHostKeys.AcceptAny, Algorithms = harness.ClientAlgorithms };
 
         await client.ConnectAsync(Timeout());
         Assert.False(client.ConnectionInfo.StrictKeyExchange);
@@ -102,7 +102,7 @@ public sealed class StrictKexTests
     public async Task MockServer_StrictKex_RejectsNonKexMessageBetweenKexInitAndNewKeys(MessageType injected)
     {
         await using var harness = new MockKexHarness(advertiseStrict: true, injectDuringKex: injected);
-        await using var client = new SshClient("127.0.0.1", (ushort)harness.Port) { Algorithms = harness.ClientAlgorithms };
+        await using var client = new SshClient("127.0.0.1", (ushort)harness.Port) { HostKeyCallback = TestHostKeys.AcceptAny, Algorithms = harness.ClientAlgorithms };
 
         // Strict rejection tears down transport; ConnectAsync must fail (SshException or stream disposal error).
         await Assert.ThrowsAnyAsync<Exception>(() => client.ConnectAsync(Timeout()));
@@ -339,7 +339,7 @@ public sealed class StrictKexOpenSshTests
     {
         await using var server = await OpenSshTestServer.StartAsync(ciphers: "aes128-ctr", macs: "hmac-sha2-256", rekeyLimit: "64K");
 
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         Assert.True(client.ConnectionInfo.StrictKeyExchange);
 
@@ -373,7 +373,7 @@ public sealed class StrictKexOpenSshTests
     public async Task OpenSsh_DefaultAlgorithms_NegotiatesStrictKexAndConnects()
     {
         await using var server = await OpenSshTestServer.StartAsync();
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         Assert.True(client.ConnectionInfo.StrictKeyExchange);
         Assert.True(client.IsConnected);

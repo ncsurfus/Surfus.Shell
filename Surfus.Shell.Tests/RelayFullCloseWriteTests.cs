@@ -18,7 +18,7 @@ public class RelayFullCloseWriteTests
     public async Task Relay_FullRemoteCloseDuringCommittedDataWrite_PreservesDownloadAndKeepsClientUsable()
     {
         var stream = new GatedTransportStream();
-        await using var client = new SshClient(stream);
+        await using var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         SetAuthenticated(client, stream);
         var channelA = await OpenSyntheticChannelAsync(client, stream, clientId: 1, senderId: 7);
         try

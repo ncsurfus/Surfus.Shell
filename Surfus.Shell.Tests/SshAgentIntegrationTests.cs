@@ -79,7 +79,7 @@ public class SshAgentIntegrationTests : IAsyncLifetime
         using var agent = await SshAgentClient.ConnectAsync(_agentSocket, Timeout());
         var keys = await agent.ListKeysAsync(Timeout());
 
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync("testuser", agent, keys[0], Timeout());
 
@@ -92,7 +92,7 @@ public class SshAgentIntegrationTests : IAsyncLifetime
         await using var server = await SshTestServer.StartAsync(authorizedKeyPath: _pubKeyPath);
         using var agent = await SshAgentClient.ConnectAsync(_agentSocket, Timeout());
 
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync("testuser", agent, Timeout());
 
@@ -106,7 +106,7 @@ public class SshAgentIntegrationTests : IAsyncLifetime
         using var agent = await SshAgentClient.ConnectAsync(_agentSocket, Timeout());
         var keys = await agent.ListKeysAsync(Timeout());
 
-        await using var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync("testuser", agent, keys[0], Timeout());
 

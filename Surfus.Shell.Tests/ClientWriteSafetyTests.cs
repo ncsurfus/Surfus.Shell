@@ -19,6 +19,7 @@ public class ClientWriteSafetyTests
         await using var server = await SshTestServer.StartAsync();
         FaultingWriteStream? faulting = null;
         var closeCount = 0;
+        var closeSignaled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var client = new SshClient(async ct =>
         {
             var tcp = new TcpClient();
@@ -27,10 +28,11 @@ public class ClientWriteSafetyTests
             return (faulting, (Func<ValueTask>)(() =>
             {
                 Interlocked.Increment(ref closeCount);
+                closeSignaled.TrySetResult();
                 tcp.Dispose();
                 return ValueTask.CompletedTask;
             }));
-        });
+        }) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync("testuser", "testpass", Timeout());
 
@@ -48,6 +50,7 @@ public class ClientWriteSafetyTests
         Assert.Equal(SshClient.State.Error, GetState(client));
         Assert.NotNull(handler.Error);
         Assert.True(faulting.IsDisposed);
+        await closeSignaled.Task.WaitAsync(Timeout());
         Assert.Equal(1, Volatile.Read(ref closeCount));
         Assert.Equal(sequenceBefore, client.ConnectionInfo.OutboundPacketSequence);
 
@@ -78,7 +81,7 @@ public class ClientWriteSafetyTests
                 tcp.Dispose();
                 return ValueTask.CompletedTask;
             }));
-        });
+        }) { HostKeyCallback = server.HostKeyVerifier };
         await client.ConnectAsync(Timeout());
         await client.AuthenticateAsync("testuser", "testpass", Timeout());
 
@@ -107,7 +110,7 @@ public class ClientWriteSafetyTests
     public async Task CancellationBeforeEncryption_DoesNotPoisonConnection()
     {
         var stream = new FakeTransportStream(Encoding.ASCII.GetBytes("SSH-2.0-TestServer\r\n"));
-        await using var client = new SshClient(stream);
+        await using var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         await Assert.ThrowsAnyAsync<Exception>(() => client.ConnectAsync(Timeout()));
         stream = AttachFreshTransport(client);
 
@@ -133,7 +136,7 @@ public class ClientWriteSafetyTests
     public async Task FailedNewKeysComplete_DoesNotOpenWriteGateAndPoisonsWrites()
     {
         var stream = new FakeTransportStream(Encoding.ASCII.GetBytes("SSH-2.0-TestServer\r\n"));
-        await using var client = new SshClient(stream);
+        await using var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
         await Assert.ThrowsAnyAsync<Exception>(() => client.ConnectAsync(Timeout()));
         stream = AttachFreshTransport(client);
 

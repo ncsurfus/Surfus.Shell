@@ -76,11 +76,11 @@ namespace Surfus.Shell
     /// </summary>
     public record SshAlgorithms
     {
-        public AlgorithmDescriptor<CryptoAlgorithm>[] Encryption { get; init; } = DefaultEncryption;
-        public AlgorithmDescriptor<MacAlgorithm>[] Mac { get; init; } = DefaultMac;
-        public AlgorithmDescriptor<CompressionAlgorithm>[] Compression { get; init; } = DefaultCompression;
-        public SignerDescriptor[] HostKey { get; init; } = DefaultHostKey;
-        public KeyExchangeDescriptor[] KeyExchange { get; init; } = DefaultKeyExchange;
+        public AlgorithmDescriptor<CryptoAlgorithm>[] Encryption { get; init; } = CreateModernEncryption();
+        public AlgorithmDescriptor<MacAlgorithm>[] Mac { get; init; } = CreateModernMac();
+        public AlgorithmDescriptor<CompressionAlgorithm>[] Compression { get; init; } = CreateModernCompression();
+        public SignerDescriptor[] HostKey { get; init; } = CreateModernHostKey();
+        public KeyExchangeDescriptor[] KeyExchange { get; init; } = CreateModernKeyExchange();
 
         /// <summary>
         /// Creates a fresh algorithm configuration with only the modern defaults in their existing order.
@@ -89,65 +89,112 @@ namespace Surfus.Shell
         public static SshAlgorithms CreateModern() =>
             new()
             {
-                Encryption = new[]
-                {
-                    new AlgorithmDescriptor<CryptoAlgorithm>("aes256-gcm@openssh.com", () => new AesGcmCryptoAlgorithm(256)),
-                    new AlgorithmDescriptor<CryptoAlgorithm>("aes128-gcm@openssh.com", () => new AesGcmCryptoAlgorithm(128)),
-                    new AlgorithmDescriptor<CryptoAlgorithm>("aes256-ctr", () => new AesCtrCryptoAlgorithm(256)),
-                    new AlgorithmDescriptor<CryptoAlgorithm>("aes192-ctr", () => new AesCtrCryptoAlgorithm(192)),
-                    new AlgorithmDescriptor<CryptoAlgorithm>("aes128-ctr", () => new AesCtrCryptoAlgorithm(128)),
-                },
-                Mac = new[]
-                {
-                    new AlgorithmDescriptor<MacAlgorithm>("hmac-sha2-512-etm@openssh.com", () => new HmacSha512EtmMacAlgorithm()),
-                    new AlgorithmDescriptor<MacAlgorithm>("hmac-sha2-256-etm@openssh.com", () => new HmacSha256EtmMacAlgorithm()),
-                    new AlgorithmDescriptor<MacAlgorithm>("hmac-sha2-512", () => new HmacSha512MacAlgorithm()),
-                    new AlgorithmDescriptor<MacAlgorithm>("hmac-sha2-256", () => new HmacSha256MacAlgorithm()),
-                },
-                Compression = new[]
-                {
-                    new AlgorithmDescriptor<CompressionAlgorithm>("none", () => new NoCompression()),
-                },
-                HostKey = new[]
-                {
-                    new SignerDescriptor("rsa-sha2-512", key => new RsaSha512(key)),
-                    new SignerDescriptor("rsa-sha2-256", key => new RsaSha256(key)),
-                    new SignerDescriptor("ecdsa-sha2-nistp256", key => new ECDsaSha2Nistp256(key)),
-                    new SignerDescriptor("ecdsa-sha2-nistp384", key => new ECDsaSha2Nistp384(key)),
-                    new SignerDescriptor("ecdsa-sha2-nistp521", key => new ECDsaSha2Nistp521(key)),
-                },
-                KeyExchange = new[]
-                {
-                    new KeyExchangeDescriptor(
-                        "ecdh-sha2-nistp256",
-                        (ctx, kex) => new KeyExchange.Ecdh.EcdhKeyExchange(ctx, kex, ECCurve.NamedCurves.nistP256, HashAlgorithmName.SHA256)
-                    ),
-                    new KeyExchangeDescriptor(
-                        "ecdh-sha2-nistp384",
-                        (ctx, kex) => new KeyExchange.Ecdh.EcdhKeyExchange(ctx, kex, ECCurve.NamedCurves.nistP384, HashAlgorithmName.SHA384)
-                    ),
-                    new KeyExchangeDescriptor(
-                        "ecdh-sha2-nistp521",
-                        (ctx, kex) => new KeyExchange.Ecdh.EcdhKeyExchange(ctx, kex, ECCurve.NamedCurves.nistP521, HashAlgorithmName.SHA512)
-                    ),
-                    new KeyExchangeDescriptor(
-                        "diffie-hellman-group-exchange-sha256",
-                        (ctx, kex) => new DiffieHellmanGroupKeyExchange(ctx, kex, "SHA256")
-                    ),
-                    new KeyExchangeDescriptor(
-                        "diffie-hellman-group14-sha256",
-                        (ctx, kex) => new DiffieHellmanGroup14Sha256(ctx, kex)
-                    ),
-                    new KeyExchangeDescriptor(
-                        "diffie-hellman-group16-sha512",
-                        (ctx, kex) => new DiffieHellmanGroup16Sha512(ctx, kex)
-                    ),
-                    new KeyExchangeDescriptor(
-                        "diffie-hellman-group18-sha512",
-                        (ctx, kex) => new DiffieHellmanGroup18Sha512(ctx, kex)
-                    ),
-                },
+                Encryption = CreateModernEncryption(),
+                Mac = CreateModernMac(),
+                Compression = CreateModernCompression(),
+                HostKey = CreateModernHostKey(),
+                KeyExchange = CreateModernKeyExchange(),
             };
+
+        /// <summary>
+        /// Creates a fresh algorithm configuration with the legacy-compatible ordered defaults, including
+        /// CBC/3DES ciphers, SHA-1 MACs and key exchanges, and ssh-rsa host signatures.
+        /// Use only for endpoints that cannot negotiate modern algorithms, and select only the descriptors
+        /// required by that endpoint when possible.
+        /// </summary>
+        public static SshAlgorithms CreateLegacyCompatible() =>
+            new()
+            {
+                Encryption = CreateLegacyCompatibleEncryption(),
+                Mac = CreateLegacyCompatibleMac(),
+                Compression = CreateModernCompression(),
+                HostKey = CreateLegacyCompatibleHostKey(),
+                KeyExchange = CreateLegacyCompatibleKeyExchange(),
+            };
+
+        private static AlgorithmDescriptor<CryptoAlgorithm>[] CreateModernEncryption() =>
+            [
+                new AlgorithmDescriptor<CryptoAlgorithm>("aes256-gcm@openssh.com", () => new AesGcmCryptoAlgorithm(256)),
+                new AlgorithmDescriptor<CryptoAlgorithm>("aes128-gcm@openssh.com", () => new AesGcmCryptoAlgorithm(128)),
+                new AlgorithmDescriptor<CryptoAlgorithm>("aes256-ctr", () => new AesCtrCryptoAlgorithm(256)),
+                new AlgorithmDescriptor<CryptoAlgorithm>("aes192-ctr", () => new AesCtrCryptoAlgorithm(192)),
+                new AlgorithmDescriptor<CryptoAlgorithm>("aes128-ctr", () => new AesCtrCryptoAlgorithm(128)),
+            ];
+
+        private static AlgorithmDescriptor<MacAlgorithm>[] CreateModernMac() =>
+            [
+                new AlgorithmDescriptor<MacAlgorithm>("hmac-sha2-512-etm@openssh.com", () => new HmacSha512EtmMacAlgorithm()),
+                new AlgorithmDescriptor<MacAlgorithm>("hmac-sha2-256-etm@openssh.com", () => new HmacSha256EtmMacAlgorithm()),
+                new AlgorithmDescriptor<MacAlgorithm>("hmac-sha2-512", () => new HmacSha512MacAlgorithm()),
+                new AlgorithmDescriptor<MacAlgorithm>("hmac-sha2-256", () => new HmacSha256MacAlgorithm()),
+            ];
+
+        private static AlgorithmDescriptor<CompressionAlgorithm>[] CreateModernCompression() =>
+            [new AlgorithmDescriptor<CompressionAlgorithm>("none", () => new NoCompression())];
+
+        private static SignerDescriptor[] CreateModernHostKey() =>
+            [
+                new SignerDescriptor("rsa-sha2-512", key => new RsaSha512(key)),
+                new SignerDescriptor("rsa-sha2-256", key => new RsaSha256(key)),
+                new SignerDescriptor("ecdsa-sha2-nistp256", key => new ECDsaSha2Nistp256(key)),
+                new SignerDescriptor("ecdsa-sha2-nistp384", key => new ECDsaSha2Nistp384(key)),
+                new SignerDescriptor("ecdsa-sha2-nistp521", key => new ECDsaSha2Nistp521(key)),
+            ];
+
+        private static KeyExchangeDescriptor[] CreateModernKeyExchange() =>
+            [
+                new KeyExchangeDescriptor(
+                    "ecdh-sha2-nistp256",
+                    (ctx, kex) => new KeyExchange.Ecdh.EcdhKeyExchange(ctx, kex, ECCurve.NamedCurves.nistP256, HashAlgorithmName.SHA256)
+                ),
+                new KeyExchangeDescriptor(
+                    "ecdh-sha2-nistp384",
+                    (ctx, kex) => new KeyExchange.Ecdh.EcdhKeyExchange(ctx, kex, ECCurve.NamedCurves.nistP384, HashAlgorithmName.SHA384)
+                ),
+                new KeyExchangeDescriptor(
+                    "ecdh-sha2-nistp521",
+                    (ctx, kex) => new KeyExchange.Ecdh.EcdhKeyExchange(ctx, kex, ECCurve.NamedCurves.nistP521, HashAlgorithmName.SHA512)
+                ),
+                new KeyExchangeDescriptor(
+                    "diffie-hellman-group-exchange-sha256",
+                    (ctx, kex) => new DiffieHellmanGroupKeyExchange(ctx, kex, "SHA256")
+                ),
+                new KeyExchangeDescriptor("diffie-hellman-group14-sha256", (ctx, kex) => new DiffieHellmanGroup14Sha256(ctx, kex)),
+                new KeyExchangeDescriptor("diffie-hellman-group16-sha512", (ctx, kex) => new DiffieHellmanGroup16Sha512(ctx, kex)),
+                new KeyExchangeDescriptor("diffie-hellman-group18-sha512", (ctx, kex) => new DiffieHellmanGroup18Sha512(ctx, kex)),
+            ];
+
+        private static AlgorithmDescriptor<CryptoAlgorithm>[] CreateLegacyCompatibleEncryption() =>
+            [
+                .. CreateModernEncryption(),
+                new AlgorithmDescriptor<CryptoAlgorithm>("aes256-cbc", () => new AesCryptoAlgorithm(256, CipherMode.CBC)),
+                new AlgorithmDescriptor<CryptoAlgorithm>("aes192-cbc", () => new AesCryptoAlgorithm(192, CipherMode.CBC)),
+                new AlgorithmDescriptor<CryptoAlgorithm>("aes128-cbc", () => new AesCryptoAlgorithm(128, CipherMode.CBC)),
+                new AlgorithmDescriptor<CryptoAlgorithm>("3des-cbc", () => new TripleDesCryptoAlgorithm()),
+            ];
+
+        private static AlgorithmDescriptor<MacAlgorithm>[] CreateLegacyCompatibleMac() =>
+            [
+                .. CreateModernMac(),
+                new AlgorithmDescriptor<MacAlgorithm>("hmac-sha1-96", () => new HmacSha1B96MacAlgorithm()),
+                new AlgorithmDescriptor<MacAlgorithm>("hmac-sha1", () => new HmacSha1MacAlgorithm()),
+            ];
+
+        private static SignerDescriptor[] CreateLegacyCompatibleHostKey() =>
+            [.. CreateModernHostKey(), new SignerDescriptor("ssh-rsa", key => new SshRsa(key))];
+
+        private static KeyExchangeDescriptor[] CreateLegacyCompatibleKeyExchange() =>
+            [
+                .. CreateModernKeyExchange(),
+                new KeyExchangeDescriptor(
+                    "diffie-hellman-group-exchange-sha1",
+                    (ctx, kex) => new DiffieHellmanGroupKeyExchange(ctx, kex, "SHA1")
+                ),
+                new KeyExchangeDescriptor(
+                    "diffie-hellman-group14-sha1",
+                    (ctx, kex) => new DiffieHellmanGroup14Sha1(ctx, kex)
+                ),
+            ];
 
         internal string[] EncryptionNames => Array.ConvertAll(Encryption, a => a.Name);
         internal string[] MacNames => Array.ConvertAll(Mac, a => a.Name);
@@ -192,63 +239,14 @@ namespace Surfus.Shell
             throw new Exceptions.SshException($"Algorithm '{name}' is not configured.");
         }
 
-        // --- Defaults ---
+        public static readonly AlgorithmDescriptor<CryptoAlgorithm>[] DefaultEncryption = CreateModernEncryption();
 
-        public static readonly AlgorithmDescriptor<CryptoAlgorithm>[] DefaultEncryption = new[]
-        {
-            new AlgorithmDescriptor<CryptoAlgorithm>("aes256-gcm@openssh.com", () => new AesGcmCryptoAlgorithm(256)),
-            new AlgorithmDescriptor<CryptoAlgorithm>("aes128-gcm@openssh.com", () => new AesGcmCryptoAlgorithm(128)),
-            new AlgorithmDescriptor<CryptoAlgorithm>("aes256-ctr", () => new AesCtrCryptoAlgorithm(256)),
-            new AlgorithmDescriptor<CryptoAlgorithm>("aes192-ctr", () => new AesCtrCryptoAlgorithm(192)),
-            new AlgorithmDescriptor<CryptoAlgorithm>("aes128-ctr", () => new AesCtrCryptoAlgorithm(128)),
-            new AlgorithmDescriptor<CryptoAlgorithm>("aes256-cbc", () => new AesCryptoAlgorithm(256, CipherMode.CBC)),
-            new AlgorithmDescriptor<CryptoAlgorithm>("aes192-cbc", () => new AesCryptoAlgorithm(192, CipherMode.CBC)),
-            new AlgorithmDescriptor<CryptoAlgorithm>("aes128-cbc", () => new AesCryptoAlgorithm(128, CipherMode.CBC)),
-            new AlgorithmDescriptor<CryptoAlgorithm>("3des-cbc", () => new TripleDesCryptoAlgorithm()),
-        };
+        public static readonly AlgorithmDescriptor<MacAlgorithm>[] DefaultMac = CreateModernMac();
 
-        public static readonly AlgorithmDescriptor<MacAlgorithm>[] DefaultMac = new[]
-        {
-            new AlgorithmDescriptor<MacAlgorithm>("hmac-sha2-512-etm@openssh.com", () => new HmacSha512EtmMacAlgorithm()),
-            new AlgorithmDescriptor<MacAlgorithm>("hmac-sha2-256-etm@openssh.com", () => new HmacSha256EtmMacAlgorithm()),
-            new AlgorithmDescriptor<MacAlgorithm>("hmac-sha2-512", () => new HmacSha512MacAlgorithm()),
-            new AlgorithmDescriptor<MacAlgorithm>("hmac-sha2-256", () => new HmacSha256MacAlgorithm()),
-            new AlgorithmDescriptor<MacAlgorithm>("hmac-sha1-96", () => new HmacSha1B96MacAlgorithm()),
-            new AlgorithmDescriptor<MacAlgorithm>("hmac-sha1", () => new HmacSha1MacAlgorithm()),
-        };
+        public static readonly AlgorithmDescriptor<CompressionAlgorithm>[] DefaultCompression = CreateModernCompression();
 
-        public static readonly AlgorithmDescriptor<CompressionAlgorithm>[] DefaultCompression = new[]
-        {
-            new AlgorithmDescriptor<CompressionAlgorithm>("none", () => new NoCompression()),
-        };
+        public static readonly SignerDescriptor[] DefaultHostKey = CreateModernHostKey();
 
-        public static readonly SignerDescriptor[] DefaultHostKey = new[]
-        {
-            new SignerDescriptor("rsa-sha2-512", key => new RsaSha512(key)),
-            new SignerDescriptor("rsa-sha2-256", key => new RsaSha256(key)),
-            new SignerDescriptor("ecdsa-sha2-nistp256", key => new ECDsaSha2Nistp256(key)),
-            new SignerDescriptor("ecdsa-sha2-nistp384", key => new ECDsaSha2Nistp384(key)),
-            new SignerDescriptor("ecdsa-sha2-nistp521", key => new ECDsaSha2Nistp521(key)),
-            new SignerDescriptor("ssh-rsa", key => new SshRsa(key)),
-        };
-
-        public static readonly KeyExchangeDescriptor[] DefaultKeyExchange = new[]
-        {
-            new KeyExchangeDescriptor("ecdh-sha2-nistp256", (ctx, kex) => new KeyExchange.Ecdh.EcdhKeyExchange(ctx, kex, ECCurve.NamedCurves.nistP256, HashAlgorithmName.SHA256)),
-            new KeyExchangeDescriptor("ecdh-sha2-nistp384", (ctx, kex) => new KeyExchange.Ecdh.EcdhKeyExchange(ctx, kex, ECCurve.NamedCurves.nistP384, HashAlgorithmName.SHA384)),
-            new KeyExchangeDescriptor("ecdh-sha2-nistp521", (ctx, kex) => new KeyExchange.Ecdh.EcdhKeyExchange(ctx, kex, ECCurve.NamedCurves.nistP521, HashAlgorithmName.SHA512)),
-            new KeyExchangeDescriptor(
-                "diffie-hellman-group-exchange-sha256",
-                (ctx, kex) => new DiffieHellmanGroupKeyExchange(ctx, kex, "SHA256")
-            ),
-            new KeyExchangeDescriptor("diffie-hellman-group14-sha256", (ctx, kex) => new DiffieHellmanGroup14Sha256(ctx, kex)),
-            new KeyExchangeDescriptor("diffie-hellman-group16-sha512", (ctx, kex) => new DiffieHellmanGroup16Sha512(ctx, kex)),
-            new KeyExchangeDescriptor("diffie-hellman-group18-sha512", (ctx, kex) => new DiffieHellmanGroup18Sha512(ctx, kex)),
-            new KeyExchangeDescriptor(
-                "diffie-hellman-group-exchange-sha1",
-                (ctx, kex) => new DiffieHellmanGroupKeyExchange(ctx, kex, "SHA1")
-            ),
-            new KeyExchangeDescriptor("diffie-hellman-group14-sha1", (ctx, kex) => new DiffieHellmanGroup14Sha1(ctx, kex)),
-        };
+        public static readonly KeyExchangeDescriptor[] DefaultKeyExchange = CreateModernKeyExchange();
     }
 }
