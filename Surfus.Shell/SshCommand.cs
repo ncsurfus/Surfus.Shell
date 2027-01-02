@@ -55,6 +55,16 @@ namespace Surfus.Shell
         /// </summary>
         public Task Completion => _channel.Completion;
 
+        // Completion succeeds even on channel failure; this keeps the failure for callers to observe.
+        // Completion succeeds even on channel failure; this keeps the failure for callers to observe.
+        internal Exception? CompletionError => _channel.CloseError;
+
+        internal void SetReadObserver(Action<int> observer)
+        {
+            _channel.Stdout.OnRead = observer;
+            _channel.Stderr.OnRead = observer;
+        }
+
         /// <summary>
         /// Wraps an already-opened session channel as a command.
         /// </summary>

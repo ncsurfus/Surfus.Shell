@@ -53,6 +53,7 @@ namespace Surfus.Shell
         // Completed by the read loop on CHANNEL_OPEN_CONFIRMATION (or failure/close) before OpenAsync resumes.
         private readonly TaskCompletionSource _openTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _closedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private Exception? _closeError;
         private readonly object _openLock = new();
         private readonly CancellationTokenSource _closeCts = new();
         private RequestReplyDispatcher? _localReplyDispatcher;
@@ -85,6 +86,12 @@ namespace Surfus.Shell
         /// Completes when the channel closes, whether or not the server provided an exit status.
         /// </summary>
         internal Task Completion => _closedTcs.Task;
+
+        /// <summary>
+        /// The first failure that closed the channel, or null for a clean close.
+        /// Completion itself succeeds on failure, so callers need this to tell the two apart.
+        /// </summary>
+        internal Exception? CloseError => Volatile.Read(ref _closeError);
 
         /// <summary>
         /// The exit code returned by the remote process, or null if not yet received.
@@ -228,6 +235,10 @@ namespace Surfus.Shell
         private void CloseState(Exception? error, bool releaseBuffered, bool unregister = true)
         {
             var closeError = error ?? new SshException("Channel closed.");
+            if (error != null)
+            {
+                Interlocked.CompareExchange(ref _closeError, error, null);
+            }
             lock (_openLock)
             {
                 Interlocked.Exchange(ref _closed, 1);
