@@ -44,6 +44,14 @@ namespace Surfus.Shell
         private readonly object _disposablesLock = new();
 
         /// <summary>
+        /// Listeners owned by this client's current lease lifetime. Retiring a pooled client disposes them.
+        /// </summary>
+        private readonly List<IAsyncDisposable> _listeners = new();
+
+        /// <summary>Guards _listeners.</summary>
+        private readonly object _listenersLock = new();
+
+        /// <summary>
         /// _isDisposed holds the disposed state of the SshClient.
         /// </summary>
         private int _isDisposed;
@@ -351,6 +359,28 @@ namespace Surfus.Shell
             );
         }
 
+        private sealed class ListenerRegistration : IDisposable
+        {
+            private readonly SshClient _client;
+            private readonly IAsyncDisposable _listener;
+            private int _disposed;
+
+            public ListenerRegistration(SshClient client, IAsyncDisposable listener)
+            {
+                _client = client;
+                _listener = listener;
+            }
+
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                {
+                    return;
+                }
+                _client.RemoveListener(_listener);
+            }
+        }
+
         private sealed class HandlerRegistration : IDisposable, IAsyncDisposable
         {
             private readonly SshClient _client;
@@ -527,10 +557,19 @@ namespace Surfus.Shell
         internal bool IsAuthenticated =>
             !_disconnectReceived && Volatile.Read(ref _isDisposed) == 0 && _sshClientState == State.Authenticated;
 
+        internal CancellationToken ClosedToken => _closeCts.Token;
+
         internal bool HasActiveLeaseResources
         {
             get
             {
+                lock (_listenersLock)
+                {
+                    if (_listeners.Count != 0)
+                    {
+                        return true;
+                    }
+                }
                 lock (_handlersLock)
                 {
                     foreach (var handler in _messageHandlers)
@@ -542,6 +581,62 @@ namespace Surfus.Shell
                     }
                     return false;
                 }
+            }
+        }
+
+        internal IDisposable TrackListener(IAsyncDisposable listener)
+        {
+            ArgumentNullException.ThrowIfNull(listener);
+            lock (_listenersLock)
+            {
+                _listeners.Add(listener);
+            }
+            return new ListenerRegistration(this, listener);
+        }
+
+        private void RemoveListener(IAsyncDisposable listener)
+        {
+            lock (_listenersLock)
+            {
+                _listeners.Remove(listener);
+            }
+        }
+
+        private IAsyncDisposable[] SnapshotListeners()
+        {
+            lock (_listenersLock)
+            {
+                return _listeners.ToArray();
+            }
+        }
+
+        private async Task DisposeListenersAsync()
+        {
+            foreach (var listener in SnapshotListeners())
+            {
+                try
+                {
+                    await listener.DisposeAsync().ConfigureAwait(false);
+                }
+                catch { }
+                RemoveListener(listener);
+            }
+        }
+
+        private void DisposeListenersBestEffort()
+        {
+            foreach (var listener in SnapshotListeners())
+            {
+                try
+                {
+                    var pending = listener.DisposeAsync();
+                    if (!pending.IsCompletedSuccessfully)
+                    {
+                        Observe(pending.AsTask());
+                    }
+                }
+                catch { }
+                RemoveListener(listener);
             }
         }
 
@@ -1891,6 +1986,7 @@ namespace Surfus.Shell
             catch { }
 
             InvokeHandlerError(notification);
+            DisposeListenersBestEffort();
             DisposeDisposablesBestEffort();
             DisposeAuthentication();
             DisposeKeyExchanger();
@@ -2087,6 +2183,8 @@ namespace Surfus.Shell
                     }
                     catch { }
                 }
+
+                await DisposeListenersAsync().ConfigureAwait(false);
 
                 Task? readLoop;
                 lock (_lifecycleLock)

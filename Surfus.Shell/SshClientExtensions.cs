@@ -330,10 +330,11 @@ namespace Surfus.Shell
 
         /// <summary>
         /// Listens on a local TCP port and forwards each accepted connection through the SSH server
-        /// to the specified remote host and port. Runs until the cancellation token is triggered.
-        /// On cancellation stops the listener, closes local sockets, and waits boundedly for
-        /// connection settlement before observing any remaining background cleanup. Returns when
-        /// cancelled; does not throw <see cref="OperationCanceledException"/> for cancellation.
+        /// to the specified remote host and port. Runs until the cancellation token is triggered or
+        /// the client is closed. On cancellation stops the listener, closes local sockets, and waits
+        /// boundedly for connection settlement before observing any remaining background cleanup.
+        /// Returns when cancelled; does not throw <see cref="OperationCanceledException"/> for cancellation.
+        /// A pooled client with an active listener is retired rather than reused.
         /// </summary>
         public static async Task ForwardLocalPortAsync(
             this SshClient client,
@@ -343,12 +344,15 @@ namespace Surfus.Shell
             CancellationToken cancellationToken,
             IPAddress? localAddress = null)
         {
+            ArgumentNullException.ThrowIfNull(client);
             localAddress ??= IPAddress.Loopback;
             var listener = new TcpListener(localAddress, localPort);
             listener.Start();
-            using var stopCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            using var stopCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, client.ClosedToken);
             var connectionToken = stopCts.Token;
             var connections = new ConnectionTracker();
+            var lifetime = new LocalListenerLifetime(listener, stopCts);
+            using var registration = client.TrackListener(lifetime);
             try
             {
                 while (!connectionToken.IsCancellationRequested)
@@ -362,9 +366,51 @@ namespace Surfus.Shell
             {
                 listener.Stop();
                 stopCts.Cancel();
-                await TaskHelpers
-                    .WaitBoundedAsync(Task.WhenAll(connections.Snapshot()), BackgroundSettlementTimeout)
-                    .ConfigureAwait(false);
+                try
+                {
+                    await TaskHelpers
+                        .WaitBoundedAsync(Task.WhenAll(connections.Snapshot()), BackgroundSettlementTimeout)
+                        .ConfigureAwait(false);
+                }
+                finally
+                {
+                    lifetime.Complete();
+                    registration.Dispose();
+                }
+            }
+        }
+
+        private sealed class LocalListenerLifetime : IAsyncDisposable
+        {
+            private readonly TcpListener _listener;
+            private readonly CancellationTokenSource _stopCts;
+            private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            private int _stopped;
+
+            public LocalListenerLifetime(TcpListener listener, CancellationTokenSource stopCts)
+            {
+                _listener = listener;
+                _stopCts = stopCts;
+            }
+
+            public void Complete() => _completion.TrySetResult();
+
+            public async ValueTask DisposeAsync()
+            {
+                if (Interlocked.Exchange(ref _stopped, 1) == 0)
+                {
+                    try
+                    {
+                        _stopCts.Cancel();
+                    }
+                    catch (ObjectDisposedException) { }
+                    try
+                    {
+                        _listener.Stop();
+                    }
+                    catch (ObjectDisposedException) { }
+                }
+                await _completion.Task.ConfigureAwait(false);
             }
         }
 

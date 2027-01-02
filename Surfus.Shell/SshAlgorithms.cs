@@ -96,6 +96,16 @@ namespace Surfus.Shell
                 KeyExchange = CreateModernKeyExchange(),
             };
 
+        internal SshAlgorithms Snapshot() =>
+            new()
+            {
+                Encryption = [.. Encryption],
+                Mac = [.. Mac],
+                Compression = [.. Compression],
+                HostKey = [.. HostKey],
+                KeyExchange = [.. KeyExchange],
+            };
+
         /// <summary>
         /// Creates a fresh algorithm configuration with the legacy-compatible ordered defaults, including
         /// CBC/3DES ciphers, SHA-1 MACs and key exchanges, and ssh-rsa host signatures.
