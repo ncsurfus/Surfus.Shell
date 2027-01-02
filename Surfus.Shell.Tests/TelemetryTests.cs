@@ -647,8 +647,10 @@ public class TelemetryTests
         }
     }
 
-    [Fact]
-    public void InstrumentPublicationListenerFailure_AttemptsEachInstrumentOnce()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void InstrumentPublicationFailure_AttemptsEachInstrumentOnce_AndHealthyListenerReceivesRemainingInstrument(bool failOperations)
     {
         try
         {
@@ -656,62 +658,27 @@ public class TelemetryTests
             var armed = false;
             var operationPublications = 0;
             var durationPublications = 0;
-            using var listener = new MeterListener
-            {
-                InstrumentPublished = (instrument, _) =>
-                {
-                    if (armed && instrument.Meter.Name == MeterName)
-                    {
-                        if (instrument.Name == OperationsInstrument)
-                        {
-                            Interlocked.Increment(ref operationPublications);
-                            throw new InvalidOperationException("synthetic instrument publication failure");
-                        }
-                        if (instrument.Name == DurationInstrument)
-                        {
-                            Interlocked.Increment(ref durationPublications);
-                            throw new InvalidOperationException("synthetic instrument publication failure");
-                        }
-                    }
-                },
-            };
-            listener.Start();
-            armed = true;
-
-            using (var first = SshTelemetry.Start(SshOperation.Connect))
-            {
-                Assert.False(first.IsEnabled);
-                first.Succeed();
-            }
-            using (var second = SshTelemetry.Start(SshOperation.Connect))
-            {
-                Assert.False(second.IsEnabled);
-            }
-            Assert.Equal(1, operationPublications);
-            Assert.Equal(1, durationPublications);
-        }
-        finally
-        {
-            SshTelemetry.ResetForTests();
-        }
-    }
-
-    [Fact]
-    public void ThrowingCounterPublicationListener_DoesNotBlockHealthyListenerFromReceivingDurations()
-    {
-        try
-        {
-            SshTelemetry.ResetForTests();
-            var armed = false;
-            var counterPublications = 0;
+            var failingInstrument = failOperations ? OperationsInstrument : DurationInstrument;
+            var healthyInstrument = failOperations ? DurationInstrument : OperationsInstrument;
             using var throwingListener = new MeterListener
             {
                 InstrumentPublished = (instrument, _) =>
                 {
-                    if (armed && instrument.Meter.Name == MeterName && instrument.Name == OperationsInstrument)
+                    if (!armed || instrument.Meter.Name != MeterName)
                     {
-                        Interlocked.Increment(ref counterPublications);
-                        throw new InvalidOperationException("synthetic counter publication failure");
+                        return;
+                    }
+                    if (instrument.Name == OperationsInstrument)
+                    {
+                        Interlocked.Increment(ref operationPublications);
+                    }
+                    if (instrument.Name == DurationInstrument)
+                    {
+                        Interlocked.Increment(ref durationPublications);
+                    }
+                    if (instrument.Name == failingInstrument)
+                    {
+                        throw new InvalidOperationException("synthetic instrument publication failure");
                     }
                 },
             };
@@ -719,16 +686,38 @@ public class TelemetryTests
             using var healthyListener = new TelemetryCollector(enableActivities: false);
             armed = true;
 
-            using (var scope = SshTelemetry.Start(SshOperation.Connect))
+            using (var first = SshTelemetry.Start(SshOperation.Connect))
             {
-                scope.Succeed();
+                Assert.True(first.IsEnabled);
+                first.Succeed();
+            }
+            using (var second = SshTelemetry.Start(SshOperation.Connect))
+            {
+                Assert.True(second.IsEnabled);
+                second.Succeed();
             }
 
-            Assert.Equal(1, counterPublications);
-            var duration = Assert.Single(healthyListener.MeasurementsFor(DurationInstrument));
-            Assert.Equal("connect", duration.Tags["ssh.operation"]);
-            Assert.Equal("success", duration.Tags["ssh.outcome"]);
-            Assert.True(duration.Value >= 0);
+            Assert.Equal(1, operationPublications);
+            Assert.Equal(1, durationPublications);
+            Assert.Empty(healthyListener.MeasurementsFor(failingInstrument));
+            var measurements = healthyListener.MeasurementsFor(healthyInstrument);
+            Assert.Equal(2, measurements.Count);
+            Assert.All(
+                measurements,
+                measurement =>
+                {
+                    Assert.Equal("connect", measurement.Tags["ssh.operation"]);
+                    Assert.Equal("success", measurement.Tags["ssh.outcome"]);
+                    if (failOperations)
+                    {
+                        Assert.True(measurement.Value >= 0);
+                    }
+                    else
+                    {
+                        Assert.Equal(1, measurement.Value);
+                    }
+                }
+            );
         }
         finally
         {
@@ -909,25 +898,32 @@ public class TelemetryTests
     [Fact]
     public void ThrowingActivityShouldListenListener_DoesNotBreakStart()
     {
-        var armed = false;
-        using var listener = new ActivityListener
+        try
         {
-            ShouldListenTo = source =>
+            var armed = false;
+            using var listener = new ActivityListener
             {
-                if (armed)
+                ShouldListenTo = source =>
                 {
-                    throw new InvalidOperationException("synthetic should-listen failure");
-                }
-                return source.Name == SourceName;
-            },
-            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
-        };
-        ActivitySource.AddActivityListener(listener);
-        armed = true;
+                    if (armed)
+                    {
+                        throw new InvalidOperationException("synthetic should-listen failure");
+                    }
+                    return source.Name == SourceName;
+                },
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            };
+            ActivitySource.AddActivityListener(listener);
+            armed = true;
 
-        using var scope = SshTelemetry.Start(SshOperation.Connect);
-        scope.Succeed();
-        scope.Fail(new InvalidOperationException("ignored operation failure"));
+            using var scope = SshTelemetry.Start(SshOperation.Connect);
+            scope.Succeed();
+            scope.Fail(new InvalidOperationException("ignored operation failure"));
+        }
+        finally
+        {
+            SshTelemetry.ResetForTests();
+        }
     }
 
     [Fact]
