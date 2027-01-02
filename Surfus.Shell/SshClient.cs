@@ -503,6 +503,24 @@ namespace Surfus.Shell
         internal bool IsAuthenticated =>
             !_disconnectReceived && Volatile.Read(ref _isDisposed) == 0 && _sshClientState == State.Authenticated;
 
+        internal bool HasActiveLeaseResources
+        {
+            get
+            {
+                lock (_handlersLock)
+                {
+                    foreach (var handler in _messageHandlers)
+                    {
+                        if (handler is not SshKeyExchanger)
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+
         /// <summary>
         /// Details of the server's disconnect, once received.
         /// </summary>
