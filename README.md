@@ -10,6 +10,7 @@ Surfus.Shell is an asynchronous SSH client library for .NET. Use it to connect t
 - SCP file transfers (upload and download, files or streams)
 - SFTP v3 directory browsing, stream and file transfers, and basic filesystem operations
 - NETCONF-over-SSH sessions with hello/capability negotiation, RPCs, and structured errors
+- Bounded authenticated SSH connection pooling with reusable operation leases
 - Local and reverse port forwarding, dynamic SOCKS5 port forwarding, and direct TCP/IP channels
 - Password, private-key, OpenSSH user-certificate, SSH-agent, and keyboard-interactive authentication
 - Host-key verification with OpenSSH `known_hosts` entries, host certificates, and certificate authorities
@@ -327,6 +328,31 @@ The client tries methods in the order you pass them and stops at the first succe
 If no method succeeds, the last method's failure is thrown directly: `SshPartialSuccessException` when another factor is still required, or `SshInvalidCredentials` when credentials are rejected. Both expose the server's `AllowedMethods` list. A single-method call (or a single-method list) that receives partial success therefore throws `SshPartialSuccessException`, and you can continue on the same connected client with a follow-up `AuthenticateAsync` call for the remaining factor.
 
 You can also call the single-method overloads directly, or `AuthenticateAsync("user", agent, ct)` to try the agent's keys in the order returned by `ListKeysAsync` until one succeeds.
+
+### Connection Pooling
+
+Reuse authenticated connections across repeated operations with `SshConnectionPool`. Each acquisition returns an exclusive lease whose `Client` works with existing command, channel, terminal, SCP, NETCONF, and forwarding APIs. Capacity and wait time are bounded by `SshConnectionPoolOptions`; healthy connections return to the pool on lease disposal, while failed, closed, or retired connections are evicted and replaced.
+
+```csharp
+await using var pool = new SshConnectionPool(
+    host,
+    port,
+    authenticateAsync: (client, token) => client.AuthenticateAsync("user", password, token),
+    options: new SshConnectionPoolOptions
+    {
+        MaxConnections = 4,
+        AcquireTimeout = TimeSpan.FromSeconds(10),
+    }
+);
+
+await using (var lease = await pool.AcquireAsync(ct))
+{
+    var result = await lease.Client.RunCommandAsync("uptime", ct);
+    Console.WriteLine(result.StandardOutput);
+}
+```
+
+The constructor without a host-key verifier verifies strictly against `~/.ssh/known_hosts` without enrolling new hosts, and pooled clients use modern algorithms by default. Use the verifier overload with `KnownHosts.CreateCallback(host, port, knownHostsPath: path)` for a custom `known_hosts` path or custom verification; assign `SshConnectionPoolOptions.Algorithms` only when an endpoint explicitly requires legacy algorithms. `AcquireAsync` reuses healthy idle connections, enforces `MaxConnections`, applies `AcquireTimeout` to capacity waits and connection setup, and cleans up partial connections on timeout, cancellation, authentication failure, or pool disposal. Disposing a lease with `Retire()`, after the connection fails, or with leftover open channels or handlers excludes it from reuse and closes those resources; disposing the pool closes idle and leased connections and their channels. See [SSH Connection Pooling](docs/connection-pooling.md) for full behavior and lifecycle notes.
 
 ## Observability
 
