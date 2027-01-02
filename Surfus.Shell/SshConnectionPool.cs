@@ -82,12 +82,19 @@ namespace Surfus.Shell
             _options = options;
             _authenticateAsync = authenticateAsync;
             _clientFactory = () =>
-                new SshClient(host, (ushort)port)
+            {
+                var client = new SshClient(host, (ushort)port)
                 {
                     HostKeyCallback = hostKeyVerifier,
                     Algorithms = options.Algorithms,
                     KeepAlive = options.KeepAlive,
                 };
+                if (!options.AlgorithmsExplicitlyConfigured)
+                {
+                    client.UseDefaultAlgorithmPolicy();
+                }
+                return client;
+            };
         }
 
         internal SshConnectionPool(

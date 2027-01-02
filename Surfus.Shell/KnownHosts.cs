@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
@@ -42,6 +43,25 @@ namespace Surfus.Shell
         public static string DefaultFilePath =>
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ssh", "known_hosts");
 
+        private sealed class CallbackState
+        {
+            public CallbackState(string hostPattern, string bareHost, bool addNewHosts, string knownHostsPath)
+            {
+                HostPattern = hostPattern;
+                BareHost = bareHost;
+                AddNewHosts = addNewHosts;
+                KnownHostsPath = knownHostsPath;
+            }
+
+            public string HostPattern { get; }
+            public string BareHost { get; }
+            public bool AddNewHosts { get; }
+            public string KnownHostsPath { get; }
+
+            public Task<bool> VerifyAsync(ReadOnlyMemory<byte> keyBlob, CancellationToken cancellationToken) =>
+                VerifyCoreAsync(HostPattern, BareHost, keyBlob, AddNewHosts, KnownHostsPath, cancellationToken);
+        }
+
         /// <summary>
         /// Creates a <see cref="SshClient.HostKeyCallback"/> delegate bound to the given host and port.
         /// HostKeyCallback supplies only the key blob, so host and port are captured here explicitly.
@@ -58,9 +78,25 @@ namespace Surfus.Shell
         )
         {
             var (hostPattern, bareHost) = BuildHost(host, port);
-            var resolvedPath = ResolvePath(knownHostsPath);
-            return (keyBlob, cancellationToken) =>
-                VerifyCoreAsync(hostPattern, bareHost, keyBlob, addNewHosts, resolvedPath, cancellationToken);
+            var state = new CallbackState(hostPattern, bareHost, addNewHosts, ResolvePath(knownHostsPath));
+            return state.VerifyAsync;
+        }
+
+        /// <summary>
+        /// True when the callback was created by <see cref="CreateCallback"/> and its known_hosts file has a
+        /// matching non-revoked @cert-authority entry whose key type this library can verify.
+        /// </summary>
+        internal static bool PrefersCertificates(Func<ReadOnlyMemory<byte>, CancellationToken, Task<bool>>? hostKeyCallback)
+        {
+            if (hostKeyCallback?.Target is not CallbackState state)
+            {
+                return false;
+            }
+            if (!TryReadLines(Path.GetFullPath(state.KnownHostsPath), out var lines))
+            {
+                return false;
+            }
+            return HasMatchingCertAuthority(lines, state.HostPattern);
         }
 
         /// <summary>
@@ -256,6 +292,108 @@ namespace Surfus.Shell
             }
         }
 
+        private readonly record struct ParsedLine(LineMarker Marker, string HostsField, string KeyType, byte[] KeyBlob);
+
+        private static bool TryParseLine(string rawLine, out ParsedLine parsed)
+        {
+            parsed = default;
+            var trimmed = rawLine.TrimStart();
+            if (trimmed.Length == 0 || trimmed[0] == '#')
+            {
+                return false;
+            }
+
+            var fields = trimmed.Split(FieldSeparators, StringSplitOptions.RemoveEmptyEntries);
+            var offset = 0;
+            var marker = LineMarker.None;
+            if (fields[0].StartsWith('@'))
+            {
+                if (fields[0].Equals("@revoked", StringComparison.Ordinal))
+                {
+                    marker = LineMarker.Revoked;
+                }
+                else if (fields[0].Equals("@cert-authority", StringComparison.Ordinal))
+                {
+                    marker = LineMarker.CertAuthority;
+                }
+                else
+                {
+                    return false;
+                }
+                offset = 1;
+            }
+
+            if (fields.Length < offset + 3)
+            {
+                return false;
+            }
+
+            byte[] storedKey;
+            try
+            {
+                storedKey = Convert.FromBase64String(fields[offset + 2]);
+            }
+            catch (FormatException)
+            {
+                return false;
+            }
+
+            parsed = new ParsedLine(marker, fields[offset], fields[offset + 1], storedKey);
+            return true;
+        }
+
+        // Reject unsupported CA key types before preferring certificate host keys, so plain pins still work when a CA is unusable.
+        private static bool IsSupportedCertificateAuthorityKeyType(string keyType) =>
+            keyType
+                is "ssh-rsa"
+                    or "ecdsa-sha2-nistp256"
+                    or "ecdsa-sha2-nistp384"
+                    or "ecdsa-sha2-nistp521";
+
+        private static bool HasMatchingCertAuthority(string[] lines, string hostPattern)
+        {
+            var hostPatternBytes = Encoding.UTF8.GetBytes(hostPattern);
+            var candidates = new List<ParsedLine>();
+            var revoked = new List<ParsedLine>();
+            foreach (var rawLine in lines)
+            {
+                if (!TryParseLine(rawLine, out var line))
+                {
+                    continue;
+                }
+                if (line.Marker == LineMarker.Revoked)
+                {
+                    revoked.Add(line);
+                }
+                else if (
+                    line.Marker == LineMarker.CertAuthority
+                    && IsSupportedCertificateAuthorityKeyType(line.KeyType)
+                    && HostFieldMatches(line.HostsField, hostPattern, hostPatternBytes)
+                )
+                {
+                    candidates.Add(line);
+                }
+            }
+
+            foreach (var candidate in candidates)
+            {
+                var isRevoked = false;
+                foreach (var revokedLine in revoked)
+                {
+                    isRevoked = KeyLineMatches(revokedLine.KeyType, revokedLine.KeyBlob, candidate.KeyType, candidate.KeyBlob);
+                    if (isRevoked)
+                    {
+                        break;
+                    }
+                }
+                if (!isRevoked)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         private static (bool Revoked, bool Matched, bool HostHasEntries) Evaluate(
             string[] lines,
             string hostPattern,
@@ -274,51 +412,16 @@ namespace Surfus.Shell
 
             foreach (var rawLine in lines)
             {
-                var trimmed = rawLine.TrimStart();
-                if (trimmed.Length == 0 || trimmed[0] == '#')
+                if (!TryParseLine(rawLine, out var line))
                 {
                     continue;
                 }
 
-                var fields = trimmed.Split(FieldSeparators, StringSplitOptions.RemoveEmptyEntries);
-                var offset = 0;
-                var marker = LineMarker.None;
-                if (fields[0].StartsWith('@'))
-                {
-                    if (fields[0].Equals("@revoked", StringComparison.Ordinal))
-                    {
-                        marker = LineMarker.Revoked;
-                    }
-                    else if (fields[0].Equals("@cert-authority", StringComparison.Ordinal))
-                    {
-                        marker = LineMarker.CertAuthority;
-                    }
-                    else
-                    {
-                        continue;
-                    }
-                    offset = 1;
-                }
+                var hostsField = line.HostsField;
+                var lineKeyType = line.KeyType;
+                var storedKey = line.KeyBlob;
 
-                if (fields.Length < offset + 3)
-                {
-                    continue;
-                }
-
-                var hostsField = fields[offset];
-                var lineKeyType = fields[offset + 1];
-
-                byte[] storedKey;
-                try
-                {
-                    storedKey = Convert.FromBase64String(fields[offset + 2]);
-                }
-                catch (FormatException)
-                {
-                    continue;
-                }
-
-                if (marker == LineMarker.Revoked)
+                if (line.Marker == LineMarker.Revoked)
                 {
                     revoked |= KeyLineMatches(lineKeyType, storedKey, keyType, keyBlob);
                     if (certificate != null)
@@ -329,7 +432,7 @@ namespace Surfus.Shell
                     continue;
                 }
 
-                if (marker == LineMarker.CertAuthority)
+                if (line.Marker == LineMarker.CertAuthority)
                 {
                     if (!HostFieldMatches(hostsField, hostPattern, hostPatternBytes))
                     {

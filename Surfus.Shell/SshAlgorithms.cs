@@ -238,6 +238,43 @@ namespace Surfus.Shell
         internal KeyExchangeAlgorithm CreateKeyExchange(string name, KexContext ctx, KexInitExchangeResult kex) =>
             FindDescriptor(KeyExchange, name).Factory(ctx, kex);
 
+        internal SshAlgorithms WithCertificatesPreferred()
+        {
+            var certificateCount = 0;
+            foreach (var descriptor in HostKey)
+            {
+                if (Authentication.OpenSshCertificate.IsCertificateKeyType(descriptor.Name))
+                {
+                    certificateCount++;
+                }
+            }
+            if (certificateCount == 0 || certificateCount == HostKey.Length)
+            {
+                return this;
+            }
+
+            var ordered = new SignerDescriptor[HostKey.Length];
+            var certificateIndex = 0;
+            var plainIndex = certificateCount;
+            var plainBeforeCertificate = false;
+            var plainSeen = false;
+            foreach (var descriptor in HostKey)
+            {
+                var isCertificate = Authentication.OpenSshCertificate.IsCertificateKeyType(descriptor.Name);
+                if (!isCertificate)
+                {
+                    plainSeen = true;
+                    ordered[plainIndex++] = descriptor;
+                }
+                else
+                {
+                    plainBeforeCertificate |= plainSeen;
+                    ordered[certificateIndex++] = descriptor;
+                }
+            }
+            return plainBeforeCertificate ? this with { HostKey = ordered } : this;
+        }
+
         private static AlgorithmDescriptor<T> Find<T>(AlgorithmDescriptor<T>[] descriptors, string name)
         {
             foreach (var d in descriptors)

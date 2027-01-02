@@ -351,4 +351,53 @@ public sealed class KnownHostsCertificateTests : IDisposable
         Assert.True(await KnownHosts.VerifyAsync("unknown.example.com", 22, certBlob, knownHostsPath: _path));
         Assert.True(await KnownHosts.VerifyAsync("unknown.example.com", 22, hostKeyBlob, knownHostsPath: _path));
     }
+
+    [Fact]
+    public async Task CertAuthority_PreferenceRequiresMatchingSupportedNonRevokedEntry()
+    {
+        var (hostPublic, caPublic, _, _) = await CreateHostCertificateAsync("preference");
+        var caFields = caPublic.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var callback = KnownHosts.CreateCallback("example.com", 22, knownHostsPath: _path);
+
+        Assert.False(KnownHosts.PrefersCertificates(null));
+        Assert.False(KnownHosts.PrefersCertificates((_, _) => Task.FromResult(true)));
+        Assert.False(KnownHosts.PrefersCertificates(callback));
+
+        await OpenSshCertificateTestSupport.WriteLinesAsync(
+            _path,
+            OpenSshCertificateTestSupport.KnownHostsLine("example.com", hostPublic)
+        );
+        Assert.False(KnownHosts.PrefersCertificates(callback));
+
+        await OpenSshCertificateTestSupport.WriteLinesAsync(
+            _path,
+            OpenSshCertificateTestSupport.CertAuthorityKnownHostsLine("other.example.com", caPublic)
+        );
+        Assert.False(KnownHosts.PrefersCertificates(callback));
+
+        await OpenSshCertificateTestSupport.WriteLinesAsync(
+            _path,
+            OpenSshCertificateTestSupport.CertAuthorityKnownHostsLine("example.com", caPublic)
+        );
+        Assert.True(KnownHosts.PrefersCertificates(callback));
+
+        await OpenSshCertificateTestSupport.WriteLinesAsync(
+            _path,
+            OpenSshCertificateTestSupport.CertAuthorityKnownHostsLine("example.com", caPublic),
+            $"@revoked * {caFields[0]} {caFields[1]}"
+        );
+        Assert.False(KnownHosts.PrefersCertificates(callback));
+
+        await OpenSshCertificateTestSupport.WriteLinesAsync(_path, "@cert-authority example.com ssh-ed25519 AAAA");
+        Assert.False(KnownHosts.PrefersCertificates(callback));
+
+        await OpenSshCertificateTestSupport.WriteLinesAsync(
+            _path,
+            OpenSshCertificateTestSupport.CertAuthorityKnownHostsLine("!example.com,*.example.com", caPublic)
+        );
+        Assert.False(KnownHosts.PrefersCertificates(callback));
+        Assert.True(
+            KnownHosts.PrefersCertificates(KnownHosts.CreateCallback("api.example.com", 22, knownHostsPath: _path))
+        );
+    }
 }
