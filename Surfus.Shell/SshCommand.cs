@@ -46,8 +46,16 @@ namespace Surfus.Shell
 
         /// <summary>
         /// The exit code returned by the remote process, or null if not yet received.
+        /// For an exit-signal reply this is 128 plus the signal number in the fixed POSIX/Linux
+        /// numbering, or 255 for an unknown signal name.
         /// </summary>
         public int? ExitCode => _channel.ExitCode;
+
+        /// <summary>
+        /// The remote exit-signal name as reported by the server (normally without the SIG prefix),
+        /// or null if the server did not send exit-signal.
+        /// </summary>
+        public string? ExitSignal => _channel.ExitSignal;
 
         /// <summary>
         /// Completes when the command's channel closes, even if no exit status was sent.

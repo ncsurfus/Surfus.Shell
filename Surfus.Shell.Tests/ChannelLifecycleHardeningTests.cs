@@ -47,6 +47,71 @@ public class ChannelLifecycleHardeningTests
     }
 
     [Fact]
+    public async Task ChannelDisposeAsync_HeldSendGate_CompletesSingleCloseCleanupAfterGateRecovers()
+    {
+        var channel = await TestChannelFactory.OpenChannelAsync();
+        var sent = new List<IClientMessage>();
+        channel.Inbox.OnSend = (message, _) =>
+        {
+            lock (sent)
+            {
+                sent.Add(message);
+            }
+            return Task.CompletedTask;
+        };
+        var gate = GetPrivateField<SemaphoreSlim>(channel, "_sendGate");
+        await gate.WaitAsync();
+        Task? cleanupTask;
+        try
+        {
+            var stopwatch = Stopwatch.StartNew();
+            await channel.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(4));
+            Assert.Empty(sent);
+            cleanupTask = GetPrivateField<Task>(channel, "_closeCleanupTask");
+            Assert.False(cleanupTask.IsCompleted);
+        }
+        finally
+        {
+            gate.Release();
+        }
+
+        await cleanupTask!.WaitAsync(TimeSpan.FromSeconds(2));
+        var close = Assert.IsType<ChannelClose>(Assert.Single(sent));
+        Assert.Equal(7u, close.RecipientChannel);
+
+        await channel.DisposeAsync();
+        await channel.CloseAsync(CancellationToken.None);
+        Assert.Single(sent);
+    }
+
+    [Fact]
+    public async Task ChannelDisposeAsync_RekeyGateHeld_ReturnsWithinBoundAndSendsCloseAfterRekey()
+    {
+        var (client, stream, channel) = await OpenChannelWithRealClientAsync();
+        await using var _ = client;
+
+        var writesBefore = stream.Writes!.Count;
+        await client.WriteMessageAsync(new KexInit(new SshAlgorithms()), CancellationToken.None);
+
+        var stopwatch = Stopwatch.StartNew();
+        await channel.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(4));
+        var cleanupTask = GetPrivateField<Task>(channel, "_closeCleanupTask");
+        Assert.False(cleanupTask.IsCompleted);
+        Assert.DoesNotContain(MessageType.SSH_MSG_CHANNEL_CLOSE, GetWrittenTypes(stream, writesBefore));
+
+        await client.WriteMessageAsync(new NewKeys(), CancellationToken.None);
+        await client.WriteMessageAsync(new NewKeysComplete(), CancellationToken.None);
+        await cleanupTask.WaitAsync(TimeSpan.FromSeconds(2));
+
+        var types = GetWrittenTypes(stream, writesBefore);
+        Assert.Single(types, type => type == MessageType.SSH_MSG_CHANNEL_CLOSE);
+        await channel.DisposeAsync();
+        Assert.Single(GetWrittenTypes(stream, writesBefore), type => type == MessageType.SSH_MSG_CHANNEL_CLOSE);
+    }
+
+    [Fact]
     public async Task ChannelInputStreamDisposeAsync_HeldSendGate_FailsWithinBoundAndAllowsRetry()
     {
         var channel = await TestChannelFactory.OpenChannelAsync();
@@ -440,6 +505,9 @@ public class ChannelLifecycleHardeningTests
         await ((IMessageHandler)channel).ProcessMessageAsync(request);
 
         Assert.Equal(expectedExitCode, channel.ExitCode);
+        Assert.Equal(signal, channel.ExitSignal);
+        Assert.Equal(signal, new SshCommand(channel).ExitSignal);
+        Assert.Equal(signal, new SshTerminal(channel).ExitSignal);
         Assert.True(channel.IsOpen);
         await channel.DisposeAsync();
     }
@@ -456,35 +524,29 @@ public class ChannelLifecycleHardeningTests
         await ((IMessageHandler)channel).ProcessMessageAsync(request);
 
         Assert.Equal(255, channel.ExitCode);
+        Assert.Equal("VENDOR", channel.ExitSignal);
         await channel.DisposeAsync();
     }
 
-    [Fact]
-    public async Task ExitSignal_UsesPlatformSignalNumbersForDivergentNames()
+    [Theory]
+    [InlineData("USR1", 138)]
+    [InlineData("BUS", 135)]
+    [InlineData("CHLD", 145)]
+    [InlineData("TSTP", 148)]
+    [InlineData("SIGUSR1", 138)]
+    public async Task ExitSignal_UsesPlatformIndependentNumbering(string signal, int expectedExitCode)
     {
-        var isBsd =
-            OperatingSystem.IsMacOS()
-            || OperatingSystem.IsFreeBSD()
-            || OperatingSystem.IsIOS()
-            || OperatingSystem.IsTvOS()
-            || OperatingSystem.IsMacCatalyst();
-        var cases = isBsd
-            ? new (string Name, int ExitCode)[] { ("USR1", 158), ("BUS", 138), ("CHLD", 148), ("TSTP", 146) }
-            : new (string Name, int ExitCode)[] { ("USR1", 138), ("BUS", 135), ("CHLD", 145), ("TSTP", 148) };
+        var channel = await TestChannelFactory.OpenChannelAsync();
+        using var request = TestChannelFactory.CreateMessage(
+            MessageType.SSH_MSG_CHANNEL_REQUEST,
+            BuildExitSignalPayload(channel.ClientId, signal)
+        );
 
-        foreach (var (name, expected) in cases)
-        {
-            var channel = await TestChannelFactory.OpenChannelAsync();
-            using var request = TestChannelFactory.CreateMessage(
-                MessageType.SSH_MSG_CHANNEL_REQUEST,
-                BuildExitSignalPayload(channel.ClientId, name)
-            );
+        await ((IMessageHandler)channel).ProcessMessageAsync(request);
 
-            await ((IMessageHandler)channel).ProcessMessageAsync(request);
-
-            Assert.Equal(expected, channel.ExitCode);
-            await channel.DisposeAsync();
-        }
+        Assert.Equal(expectedExitCode, channel.ExitCode);
+        Assert.Equal(signal, channel.ExitSignal);
+        await channel.DisposeAsync();
     }
 
     [Fact]
@@ -498,6 +560,7 @@ public class ChannelLifecycleHardeningTests
 
         Assert.False(channel.IsOpen);
         Assert.Null(channel.ExitCode);
+        Assert.Null(channel.ExitSignal);
         await channel.DisposeAsync();
     }
 
@@ -523,6 +586,7 @@ public class ChannelLifecycleHardeningTests
 
         Assert.False(channel.IsOpen);
         Assert.Null(channel.ExitCode);
+        Assert.Null(channel.ExitSignal);
         await channel.DisposeAsync();
     }
 

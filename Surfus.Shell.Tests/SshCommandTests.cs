@@ -189,13 +189,23 @@ public class SshCommandTests
     [Fact]
     public void CommandResult_ToString_OmitsCapturedOutput()
     {
-        var result = new SshCommandResult("secret-out", "secret-err", 7);
+        var result = new SshCommandResult("secret-out", "secret-err", 7, "USR1");
 
         var text = result.ToString();
 
         Assert.DoesNotContain("secret-out", text);
         Assert.DoesNotContain("secret-err", text);
         Assert.Contains("7", text);
+        Assert.Contains("USR1", text);
+    }
+
+    [Fact]
+    public void CommandResult_ExposesExitSignal()
+    {
+        var result = new SshCommandResult("out", "err", 138, "USR1");
+
+        Assert.Equal(138, result.ExitCode);
+        Assert.Equal("USR1", result.ExitSignal);
     }
 
     [Fact]
