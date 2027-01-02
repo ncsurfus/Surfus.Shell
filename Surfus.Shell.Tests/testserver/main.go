@@ -296,8 +296,8 @@ func (m *tcpipForwardManager) handleTcpIpForward(req *ssh.Request) {
 	}
 
 	address := msg.BindAddress
-	if address == "" {
-		address = "0.0.0.0"
+	if address == "localhost" {
+		address = "127.0.0.1"
 	}
 	listener, err := net.Listen("tcp", net.JoinHostPort(address, strconv.FormatUint(uint64(msg.BindPort), 10)))
 	if err != nil {
@@ -429,8 +429,12 @@ func (m *tcpipForwardManager) handleForwardedConnection(conn net.Conn, entry *tc
 	if m.tcpipForwardMode == "wrong-port" {
 		portConnected++
 	}
+	addressConnected := entry.address
+	if localAddr, ok := conn.LocalAddr().(*net.TCPAddr); ok && localAddr.IP != nil {
+		addressConnected = localAddr.IP.String()
+	}
 	payload := ssh.Marshal(forwardedTcpIpMsg{
-		AddressConnected:  entry.address,
+		AddressConnected:  addressConnected,
 		PortConnected:     portConnected,
 		OriginatorAddress: originatorAddress,
 		OriginatorPort:    originatorPort,
