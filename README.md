@@ -269,6 +269,52 @@ For tunneled or custom stream transports, create the transport with `SshSecureCl
 
 Current host-key compatibility is RSA and ECDSA (P-256, P-384, P-521); Ed25519 host keys and OpenSSH certificates are not supported yet. `known_hosts` matching uses the key blob type (`ssh-rsa` for RSA keys even when negotiated with `rsa-sha2-256` or `rsa-sha2-512`, or the ECDSA key type), with bare `host` for port 22 and `[host]:port` for non-standard ports. Applications migrating to the opt-in profile need pre-provisioned `known_hosts` entries (or an explicit verifier) and servers that support at least one offered modern algorithm; existing constructors keep their current behavior for compatibility.
 
+## OpenSSH Config Resolution
+
+`OpenSshConfig` separately resolves a narrow four-setting subset of OpenSSH host configuration:
+`HostName`, `Port`, `User`, and `IdentityFile`. It requires either configuration text
+(`OpenSshConfig.Resolve(alias, configText, overrides)`) or an explicit root configuration path
+(`OpenSshConfig.ResolveFileAsync(alias, rootConfigPath, overrides, cancellationToken)`). It never
+implicitly reads `~/.ssh/config`, system configuration, private keys, agent sockets, `known_hosts`,
+or certificates, and never executes `Match exec` or environment expansion.
+
+Resolve first, verify the resolved host and port independently, create the client with those
+values, and then load and supply key contents and authentication explicitly:
+
+```csharp
+var settings = await OpenSshConfig.ResolveFileAsync("prod-db", "/etc/surfus/ssh-config", cancellationToken: ct);
+
+if (settings.IdentityFiles.Count == 0)
+{
+    throw new InvalidOperationException("No identity file configured; choose an authentication method explicitly.");
+}
+
+await using var client = new SshClient(settings.HostName, (ushort)settings.Port)
+{
+    HostKeyCallback = KnownHosts.CreateCallback(
+        settings.HostName,
+        settings.Port,
+        addNewHosts: false,
+        knownHostsPath: "/etc/surfus/known_hosts"
+    ),
+};
+await client.ConnectAsync(ct);
+
+var keyPem = await File.ReadAllTextAsync(settings.IdentityFiles[0], ct);
+await client.AuthenticateAsync(settings.User, new PrivateKeyAuth(keyPem), ct);
+```
+
+Supported syntax includes case-insensitive keywords, whitespace/`=`/quotes/comments, `Host`
+wildcards and negation matched against the original alias, first-obtained scalar precedence across
+matching blocks and includes, additive deduplicated `IdentityFile` entries with case-insensitive
+`none` sentinel skipped, active-root-relative `Include` globs with bounded depth/count/bytes/cycle
+handling, case-insensitive `Match all` only, and a per-directive narrow token allowlist. Code
+overrides win for scalars; a non-null `IdentityFiles` override replaces configured identities,
+including an explicitly empty list. Other directives such as `ProxyJump`, algorithm, host-key, and
+security options are unapplied, and this is not full `ssh -G` parity. See
+[Resolving OpenSSH Host Configuration](https://github.com/ncsurfus/Surfus.Shell/blob/master/docs/openssh-config.md)
+for the public API, syntax, token lists, limits, scope, and intentional differences from `ssh -G`.
+
 ## Advanced and Extending
 
 Use a custom stream transport when connecting through a proxy. Host-key verification must still target the SSH server, and `SshClient(Stream)` takes ownership of the stream.
