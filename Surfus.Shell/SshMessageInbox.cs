@@ -150,8 +150,14 @@ namespace Surfus.Shell
                 throw new InvalidOperationException("No send handler registered on this inbox.");
             }
             var sendTask = _onSend(message, cancellationToken);
-            onTransportWritten?.Invoke();
-            return sendTask;
+            // Custom senders have no write/flush split, so handoff waits for the send task to succeed.
+            return onTransportWritten == null ? sendTask : NotifyAfterSendSuccessAsync(sendTask, onTransportWritten);
+        }
+
+        private static async Task NotifyAfterSendSuccessAsync(Task sendTask, Action onTransportWritten)
+        {
+            await sendTask.ConfigureAwait(false);
+            onTransportWritten();
         }
 
         internal void Drain()
