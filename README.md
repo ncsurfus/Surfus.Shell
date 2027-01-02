@@ -11,6 +11,7 @@ Surfus.Shell is an asynchronous SSH client library for .NET. Use it to connect t
 - SFTP v3 directory browsing, stream and file transfers, and basic filesystem operations
 - NETCONF-over-SSH sessions with hello/capability negotiation, RPCs, and structured errors
 - Bounded authenticated SSH connection pooling with reusable operation leases
+- Network device profiles for Cisco IOS, Arista EOS, and Juniper Junos with privileged and configuration modes, paging suppression, and command error detection
 - Local and reverse port forwarding, dynamic SOCKS5 port forwarding, and direct TCP/IP channels
 - Password, private-key, OpenSSH user-certificate, SSH-agent, and keyboard-interactive authentication
 - Host-key verification with OpenSSH `known_hosts` entries, host certificates, and certificate authorities
@@ -218,6 +219,31 @@ await sftp.DeleteDirectoryAsync("/remote/newdir", ct);
 Local-path downloads stage a temporary sibling file and replace the destination only after a complete transfer; existing destination permissions are preserved on Unix, new files are created owner-only (0600), and the destination directory should not be writable by untrusted users. Failed or cancelled uploads can leave a partial remote file.
 
 `GetRealPathAsync`, `ReadLinkAsync`, and `CreateSymbolicLinkAsync` cover path resolution and links; `CreateSymbolicLinkAsync(linkPath, targetPath)` sends `targetPath` before `linkPath` on the wire to match OpenSSH servers. `GetAttributesAsync` and `SetAttributesAsync` read and update POSIX metadata; `UserId`/`GroupId` and `AccessedAt`/`ModifiedAt` must each be supplied in pairs. Server failures throw `SftpException`, with the server status in `StatusCode`. Disposing the client closes open handles and the subsystem channel.
+
+### Network Device Automation
+
+`Surfus.Shell.Network` drives interactive network device CLI sessions with reusable vendor profiles. A profile describes prompts, privileged and configuration modes, paging suppression commands, and command error patterns, so the same script can target Cisco IOS, Arista EOS, Juniper Junos, or a custom platform.
+
+```csharp
+using Surfus.Shell.Network;
+
+var device = await NetworkDeviceSession.InitializeAsync(
+    terminal,
+    new AristaEosProfile(),
+    new NetworkDeviceOptions { EnablePassword = enablePassword },
+    ct
+);
+
+var result = await device.RunCommandAsync("show version", ct);
+if (result.IsError)
+    throw new InvalidOperationException(result.Error);
+
+await device.EnterConfigurationModeAsync(ct);
+await device.RunCommandAsync("hostname edge-1", ct);
+await device.ExitConfigurationModeAsync(ct);
+```
+
+`RunCommandAsync` returns output without the echoed command or prompt and flags profile-defined error output through `NetworkCommandResult`. `EnterConfigurationModeAsync` and `ExitConfigurationModeAsync` track prompt and mode changes, including configuration submodes. Profiles are defined by subclassing `NetworkDeviceProfile`; see [Network Device Automation](docs/network-devices.md) for built-in profile behavior, custom profiles, limits, and the legacy Cisco extension compatibility notes.
 
 ### Local Port Forwarding
 
