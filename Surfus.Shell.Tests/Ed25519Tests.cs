@@ -156,37 +156,126 @@ public sealed class Ed25519Tests
         {
             var nonCanonical = new byte[32];
             Assert.True((PrimeP + delta).TryWriteBytes(nonCanonical, out _, isUnsigned: true, isBigEndian: false));
+            Assert.False(Ed25519.IsValidEncodedPoint(nonCanonical));
             Assert.False(Ed25519.IsValidPublicKey(nonCanonical));
             nonCanonical[31] |= 0x80;
+            Assert.False(Ed25519.IsValidEncodedPoint(nonCanonical));
             Assert.False(Ed25519.IsValidPublicKey(nonCanonical));
         }
 
-        // Identity point (0, 1) has x = 0: sign bit 0 is valid, sign bit 1 is non-canonical (RFC 8032 §5.1.3).
+        // Identity point (0, 1) has x = 0: valid curve point with sign bit 0, non-canonical with sign bit 1,
+        // and never a valid SSH public key.
         var identity = new byte[32];
         identity[0] = 1;
-        Assert.True(Ed25519.IsValidPublicKey(identity));
+        Assert.True(Ed25519.IsValidEncodedPoint(identity));
+        Assert.False(Ed25519.IsValidPublicKey(identity));
         identity[31] = 0x80;
+        Assert.False(Ed25519.IsValidEncodedPoint(identity));
         Assert.False(Ed25519.IsValidPublicKey(identity));
 
-        // Point (0, -1) = (0, p - 1) also has x = 0: sign bit 0 is valid, sign bit 1 is non-canonical.
+        // Point (0, -1) = (0, p - 1) has order 2 and x = 0: valid curve point with sign bit 0,
+        // non-canonical with sign bit 1, and never a valid SSH public key.
         var orderTwo = new byte[32];
         Assert.True((PrimeP - 1).TryWriteBytes(orderTwo, out _, isUnsigned: true, isBigEndian: false));
-        Assert.True(Ed25519.IsValidPublicKey(orderTwo));
+        Assert.True(Ed25519.IsValidEncodedPoint(orderTwo));
+        Assert.False(Ed25519.IsValidPublicKey(orderTwo));
         orderTwo[31] |= 0x80;
+        Assert.False(Ed25519.IsValidEncodedPoint(orderTwo));
         Assert.False(Ed25519.IsValidPublicKey(orderTwo));
 
-        // Non-square y (e.g. y = 2: u = 3, v = 4d + 1 -> check not on curve or find one).
+        // Non-square y (not on curve).
         var offCurveCount = 0;
         for (byte b = 2; b < 30; b++)
         {
             var candidate = new byte[32];
             candidate[0] = b;
-            if (!Ed25519.IsValidPublicKey(candidate))
+            if (!Ed25519.IsValidEncodedPoint(candidate))
             {
+                Assert.False(Ed25519.IsValidPublicKey(candidate));
                 offCurveCount++;
             }
         }
         Assert.True(offCurveCount > 0);
+    }
+
+    [Fact]
+    public void Ed25519_NonPrimeOrderPublicKeys_RejectedAtDirectVerificationAndCertificateBoundaries()
+    {
+        // Canonical curve points that are NOT non-identity prime-order keys:
+        // - identity (order 1): (0, 1)
+        // - order 2: (0, p - 1)
+        // - order 4: (sqrt(-1), 0)
+        // - order 8: standard small-order torsion point
+        // - mixed order 2L: B + (0, -1) = (-Bx, -By)
+        var identity = new byte[32];
+        identity[0] = 1;
+
+        var orderTwo = new byte[32];
+        Assert.True((PrimeP - 1).TryWriteBytes(orderTwo, out _, isUnsigned: true, isBigEndian: false));
+
+        var orderFour = new byte[32]; // y = 0, x = +sqrt(-1)
+        var orderEight = Convert.FromHexString("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a");
+
+        // Derive mixed-order point P = A + (0, -1) = (-Ax, -Ay) from a valid prime-order key A.
+        var validSeed = Convert.FromHexString("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+        var validPub = Ed25519.GetPublicKey(validSeed);
+        Assert.True(Ed25519.IsValidEncodedPoint(validPub));
+        Assert.True(Ed25519.IsValidPublicKey(validPub));
+
+        var validY = new BigInteger(validPub, isUnsigned: true, isBigEndian: false) & ((BigInteger.One << 255) - 1);
+        var validSign = (validPub[31] >> 7) & 1;
+        var negY = (PrimeP - validY) % PrimeP;
+        var mixedOrder = new byte[32];
+        Assert.True(negY.TryWriteBytes(mixedOrder, out _, isUnsigned: true, isBigEndian: false));
+        // Since x != 0 is odd iff -x = p - x is even (p is odd), sign bit flips for -x.
+        if (validSign == 0)
+        {
+            mixedOrder[31] |= 0x80;
+        }
+
+        byte[][] nonPrimeOrderPoints = [identity, orderTwo, orderFour, orderEight, mixedOrder];
+        var trivialForgery = new byte[64];
+        trivialForgery[0] = 1; // R = identity, S = 0
+
+        using var validCa = TestCertificates.Key.CreateEd25519();
+        using var validRsaSubject = TestCertificates.Key.CreateRsa();
+
+        foreach (var badKey in nonPrimeOrderPoints)
+        {
+            // Valid RFC 8032 curve point encoding, but NOT a valid SSH public key.
+            Assert.True(Ed25519.IsValidEncodedPoint(badKey));
+            Assert.False(Ed25519.IsValidPublicKey(badKey));
+
+            // 1. Direct verification boundary: Ed25519.Verify and SshEd25519 must reject.
+            Assert.False(Ed25519.Verify(badKey, "hello"u8, trivialForgery));
+            var badKeyBlob = BuildSshEd25519PublicKeyBlob(badKey);
+            Assert.Throws<SshException>(() => new SshEd25519(badKeyBlob));
+
+            // 2. Certificate boundary (subject key): Parse, ParseUnverified, and CertificateSigner must reject.
+            var certWithBadSubject = BuildRawEd25519HostCertificate(
+                subjectKeyBytes: badKey,
+                caKeyBlob: validCa.PublicKeyBlob,
+                sign: data => WrapSshSignature("ssh-ed25519", ((Ed25519PrivateKey)validCa.Algorithm).SignData(data))
+            );
+            Assert.Throws<SshException>(() => OpenSshCertificate.Parse(certWithBadSubject));
+            Assert.Throws<SshException>(() => OpenSshCertificate.ParseUnverified(certWithBadSubject));
+            Assert.Throws<SshException>(() => CertificateSigner.Create("ssh-ed25519-cert-v01@openssh.com", certWithBadSubject));
+
+            // 3. Certificate boundary (CA key): Parse must reject both Ed25519 and RSA subject certs signed by a non-prime-order Ed25519 CA.
+            var certWithBadCaEdSubject = BuildRawEd25519HostCertificate(
+                subjectKeyBytes: validPub,
+                caKeyBlob: badKeyBlob,
+                sign: _ => WrapSshSignature("ssh-ed25519", trivialForgery)
+            );
+            Assert.Throws<SshException>(() => OpenSshCertificate.Parse(certWithBadCaEdSubject));
+
+            var certWithBadCaRsaSubject = BuildRawRsaHostCertificateWithCustomCa(
+                rsaSubject: validRsaSubject,
+                caKeyBlob: badKeyBlob,
+                sign: _ => WrapSshSignature("ssh-ed25519", trivialForgery)
+            );
+            Assert.Throws<SshException>(() => OpenSshCertificate.Parse(certWithBadCaRsaSubject));
+        }
     }
 
     [Fact]
@@ -213,6 +302,17 @@ public sealed class Ed25519Tests
             var expected = new BigInteger(input, isUnsigned: true, isBigEndian: false) % GroupOrderL;
             Assert.Equal(expected, new BigInteger(actual, isUnsigned: true, isBigEndian: false));
         }
+
+        // Explicit boundary inputs for ScalarMulAdd (all-zero and all-0xFF max limbs).
+        Span<byte> allZero = stackalloc byte[32];
+        Span<byte> allMax = stackalloc byte[32];
+        allMax.Fill(0xFF);
+        Ed25519.ScalarMulAdd(allZero, allZero, allZero, actual);
+        Assert.Equal(BigInteger.Zero, new BigInteger(actual, isUnsigned: true, isBigEndian: false));
+
+        Ed25519.ScalarMulAdd(allMax, allMax, allMax, actual);
+        var max256 = (BigInteger.One << 256) - 1;
+        Assert.Equal((max256 * max256 + max256) % GroupOrderL, new BigInteger(actual, isUnsigned: true, isBigEndian: false));
 
         // Random 512-bit reductions and ScalarMulAdd checks.
         Span<byte> a = stackalloc byte[32];
@@ -546,6 +646,82 @@ public sealed class Ed25519Tests
     }
 
     [Fact]
+    public async Task KeyExchange_DualHostKeyServer_PreservesExistingRsaAndEcdsaPins()
+    {
+        var edSeed = RandomNumberGenerator.GetBytes(32);
+        var edHostKeyBlob = BuildSshEd25519PublicKeyBlob(Ed25519.GetPublicKey(edSeed));
+        using var rsaKey = TestCertificates.Key.CreateRsa();
+        using var ecdsaKey = TestCertificates.Key.CreateEcdsa();
+
+        var dir = Directory.CreateTempSubdirectory("surfus-dual-hostkey-pin-");
+        try
+        {
+            // 1. Server offers BOTH Ed25519 (listed first) and RSA; client pins ONLY the existing RSA key.
+            var rsaKnownHosts = Path.Combine(dir.FullName, "known_hosts_rsa");
+            await File.WriteAllTextAsync(rsaKnownHosts, $"dual-rsa.example.com {rsaKey.PublicKeyText}\n");
+
+            var dualRsaServerKex = BuildServerKexInit("ecdh-sha2-nistp256", "ssh-ed25519,rsa-sha2-512,rsa-sha2-256");
+            var (rsaCompleted, _, negotiatedRsaKey, negotiatedRsaAlg) = await RunInProcessNegotiatedKexAsync(
+                dualRsaServerKex,
+                alg =>
+                    alg switch
+                    {
+                        "rsa-sha2-512" => (
+                            rsaKey.PublicKeyBlob,
+                            h =>
+                                WrapSshSignature(
+                                    "rsa-sha2-512",
+                                    ((RSA)rsaKey.Algorithm).SignData(h, HashAlgorithmName.SHA512, RSASignaturePadding.Pkcs1)
+                                )
+                        ),
+                        "ssh-ed25519" => (edHostKeyBlob, h => WrapSshSignature("ssh-ed25519", Ed25519.Sign(edSeed, h))),
+                        _ => throw new InvalidOperationException($"Unexpected negotiated host key algorithm: {alg}"),
+                    },
+                KnownHosts.CreateCallback("dual-rsa.example.com", 22, knownHostsPath: rsaKnownHosts)
+            );
+            Assert.True(rsaCompleted);
+            Assert.Equal("rsa-sha2-512", negotiatedRsaAlg);
+            Assert.Equal(rsaKey.PublicKeyBlob, negotiatedRsaKey);
+
+            // 2. Server offers BOTH Ed25519 (listed first) and ECDSA; client pins ONLY the existing ECDSA key.
+            var ecdsaKnownHosts = Path.Combine(dir.FullName, "known_hosts_ecdsa");
+            await File.WriteAllTextAsync(ecdsaKnownHosts, $"dual-ecdsa.example.com {ecdsaKey.PublicKeyText}\n");
+
+            var dualEcdsaServerKex = BuildServerKexInit("ecdh-sha2-nistp256", "ssh-ed25519,ecdsa-sha2-nistp256");
+            var (ecCompleted, _, negotiatedEcKey, negotiatedEcAlg) = await RunInProcessNegotiatedKexAsync(
+                dualEcdsaServerKex,
+                alg =>
+                    alg switch
+                    {
+                        "ecdsa-sha2-nistp256" => (ecdsaKey.PublicKeyBlob, h => TestCertificates.Sign(h, ecdsaKey)),
+                        "ssh-ed25519" => (edHostKeyBlob, h => WrapSshSignature("ssh-ed25519", Ed25519.Sign(edSeed, h))),
+                        _ => throw new InvalidOperationException($"Unexpected negotiated host key algorithm: {alg}"),
+                    },
+                KnownHosts.CreateCallback("dual-ecdsa.example.com", 22, knownHostsPath: ecdsaKnownHosts)
+            );
+            Assert.True(ecCompleted);
+            Assert.Equal("ecdsa-sha2-nistp256", negotiatedEcAlg);
+            Assert.Equal(ecdsaKey.PublicKeyBlob, negotiatedEcKey);
+
+            // 3. Verification is not relaxed: if the server offers ONLY the unpinned Ed25519 key, it is rejected.
+            var edOnlyServerKex = BuildServerKexInit("ecdh-sha2-nistp256", "ssh-ed25519");
+            var rejected = await Assert.ThrowsAsync<SshException>(() =>
+                RunInProcessKexAsync(
+                    edOnlyServerKex,
+                    edHostKeyBlob,
+                    h => WrapSshSignature("ssh-ed25519", Ed25519.Sign(edSeed, h)),
+                    KnownHosts.CreateCallback("dual-rsa.example.com", 22, knownHostsPath: rsaKnownHosts)
+                )
+            );
+            Assert.Contains("Rejected Host Key", rejected.Message);
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task KnownHosts_Ed25519PlainHashedRevokedAndTofu_WorkEndToEnd()
     {
         var seed = RandomNumberGenerator.GetBytes(32);
@@ -829,6 +1005,25 @@ public sealed class Ed25519Tests
         Func<ReadOnlyMemory<byte>, CancellationToken, Task<bool>> hostKeyCallback
     )
     {
+        var (completed, certSize, hostKey, _) = await RunInProcessNegotiatedKexAsync(
+            serverKexInitPayload,
+            _ => (serverHostKeyBlob, signExchangeHash),
+            hostKeyCallback
+        );
+        return (completed, certSize, hostKey);
+    }
+
+    private static async Task<(
+        bool Completed,
+        int CertSize,
+        byte[] HostKey,
+        string NegotiatedHostKeyAlgorithm
+    )> RunInProcessNegotiatedKexAsync(
+        byte[] serverKexInitPayload,
+        Func<string, (byte[] HostKeyBlob, Func<byte[], byte[]> Sign)> selectServerHostKey,
+        Func<ReadOnlyMemory<byte>, CancellationToken, Task<bool>> hostKeyCallback
+    )
+    {
         const string clientVersion = "SSH-2.0-SurfusTestClient";
         const string serverVersion = "SSH-2.0-SurfusTestServer";
 
@@ -842,9 +1037,14 @@ public sealed class Ed25519Tests
         using var serverEcdh = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
         var qS = ExportUncompressedEcPoint(serverEcdh);
         byte[]? clientKexRaw = null;
+        string? negotiatedHostKeyAlgorithm = null;
         var serverKexRaw = new byte[1 + serverKexInitPayload.Length];
         serverKexRaw[0] = (byte)MessageType.SSH_MSG_KEXINIT;
         serverKexInitPayload.CopyTo(serverKexRaw, 1);
+
+        var serverHostKeyList = new Surfus.Shell.MessageViews.KeyExchange.KexInitView(serverKexInitPayload)
+            .ServerHostKeyAlgorithms.ToString()
+            .Split(',', StringSplitOptions.RemoveEmptyEntries);
 
         using var keyExchanger = new SshKeyExchanger(connInfo, hostKeyCallback, algorithms);
         using var closeCts = new CancellationTokenSource();
@@ -855,9 +1055,13 @@ public sealed class Ed25519Tests
             if (msg is KexInit kexInit)
             {
                 clientKexRaw = SerializeClientMessage(kexInit);
+                negotiatedHostKeyAlgorithm = kexInit.ServerHostKeyAlgorithms.Names.First(name =>
+                    serverHostKeyList.Contains(name, StringComparer.Ordinal)
+                );
             }
             else if (msg is EcdhInit ecdhInit)
             {
+                var (serverHostKeyBlob, signExchangeHash) = selectServerHostKey(negotiatedHostKeyAlgorithm!);
                 var qC = ecdhInit.ClientPublicKey.ToArray();
                 var shared = DeriveSharedSecret(serverEcdh, qC);
                 var k = new BigInt(new BigInteger(shared, isUnsigned: true, isBigEndian: true));
@@ -897,7 +1101,78 @@ public sealed class Ed25519Tests
             await kexLoop.WaitAsync(TimeSpan.FromSeconds(5));
         }
 
-        return (true, connInfo.ServerCertificateSize, connInfo.ServerCertificate.ToArray());
+        return (true, connInfo.ServerCertificateSize, connInfo.ServerCertificate.ToArray(), negotiatedHostKeyAlgorithm!);
+    }
+
+    private static byte[] BuildRawEd25519HostCertificate(byte[] subjectKeyBytes, byte[] caKeyBlob, Func<byte[], byte[]> sign)
+    {
+        var now = DateTimeOffset.UtcNow;
+        using var body = new MemoryStream();
+        WriteSshString(body, "ssh-ed25519-cert-v01@openssh.com");
+        WriteSshBytes(body, RandomNumberGenerator.GetBytes(32)); // nonce
+        WriteSshBytes(body, subjectKeyBytes);
+        WriteUInt64(body, 1); // serial
+        WriteUInt32(body, (uint)OpenSshCertificateType.Host);
+        WriteSshString(body, "bad-key-test");
+        WriteSshBytes(body, EncodeSshStringList(["host.example.com"]));
+        WriteUInt64(body, (ulong)now.AddHours(-1).ToUnixTimeSeconds());
+        WriteUInt64(body, (ulong)now.AddHours(1).ToUnixTimeSeconds());
+        WriteSshBytes(body, []); // critical options
+        WriteSshBytes(body, []); // extensions
+        WriteSshBytes(body, []); // reserved
+        WriteSshBytes(body, caKeyBlob);
+        var toSign = body.ToArray();
+        WriteSshBytes(body, sign(toSign));
+        return body.ToArray();
+    }
+
+    private static byte[] BuildRawRsaHostCertificateWithCustomCa(
+        TestCertificates.Key rsaSubject,
+        byte[] caKeyBlob,
+        Func<byte[], byte[]> sign
+    )
+    {
+        var now = DateTimeOffset.UtcNow;
+        var rsaReader = new SpanReader(rsaSubject.PublicKeyBlob);
+        _ = rsaReader.ReadAsciiString();
+        var exponent = rsaReader.ReadBinaryString().ToArray();
+        var modulus = rsaReader.ReadBinaryString().ToArray();
+
+        using var body = new MemoryStream();
+        WriteSshString(body, "ssh-rsa-cert-v01@openssh.com");
+        WriteSshBytes(body, RandomNumberGenerator.GetBytes(32)); // nonce
+        WriteSshBytes(body, exponent);
+        WriteSshBytes(body, modulus);
+        WriteUInt64(body, 1); // serial
+        WriteUInt32(body, (uint)OpenSshCertificateType.Host);
+        WriteSshString(body, "bad-ca-test");
+        WriteSshBytes(body, EncodeSshStringList(["host.example.com"]));
+        WriteUInt64(body, (ulong)now.AddHours(-1).ToUnixTimeSeconds());
+        WriteUInt64(body, (ulong)now.AddHours(1).ToUnixTimeSeconds());
+        WriteSshBytes(body, []); // critical options
+        WriteSshBytes(body, []); // extensions
+        WriteSshBytes(body, []); // reserved
+        WriteSshBytes(body, caKeyBlob);
+        var toSign = body.ToArray();
+        WriteSshBytes(body, sign(toSign));
+        return body.ToArray();
+    }
+
+    private static byte[] EncodeSshStringList(IEnumerable<string> items)
+    {
+        using var ms = new MemoryStream();
+        foreach (var item in items)
+        {
+            WriteSshString(ms, item);
+        }
+        return ms.ToArray();
+    }
+
+    private static void WriteUInt64(Stream s, ulong value)
+    {
+        Span<byte> buf = stackalloc byte[8];
+        BinaryPrimitives.WriteUInt64BigEndian(buf, value);
+        s.Write(buf);
     }
 
     private static byte[] BuildServerKexInit(string kex, string hostKey)

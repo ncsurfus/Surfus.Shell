@@ -124,7 +124,7 @@ internal static class TestCertificates
         return field.ToArray();
     }
 
-    private static byte[] Sign(byte[] data, Key ca, bool legacySha1)
+    internal static byte[] Sign(byte[] data, Key ca, bool legacySha1 = false)
     {
         switch (ca.Algorithm)
         {

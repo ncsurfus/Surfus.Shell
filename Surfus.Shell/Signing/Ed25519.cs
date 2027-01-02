@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 
 namespace Surfus.Shell.Signing
@@ -20,6 +21,43 @@ namespace Surfus.Shell.Signing
         private const ulong L1 = 0x14DEF9DEA2F79CD6UL;
         private const ulong L2 = 0x0000000000000000UL;
         private const ulong L3 = 0x1000000000000000UL;
+
+        // Group order L encoded in 32-byte little-endian form for prime-order subgroup validation ([L]A == O).
+        private static ReadOnlySpan<byte> GroupOrderLBytes =>
+            [
+                0xED,
+                0xD3,
+                0xF5,
+                0x5C,
+                0x1A,
+                0x63,
+                0x12,
+                0x58,
+                0xD6,
+                0x9C,
+                0xF7,
+                0xA2,
+                0xDE,
+                0xF9,
+                0xDE,
+                0x14,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x10,
+            ];
 
         internal static void GetPublicKey(ReadOnlySpan<byte> seed, Span<byte> publicKey)
         {
@@ -53,8 +91,37 @@ namespace Surfus.Shell.Signing
             return publicKey;
         }
 
-        internal static bool IsValidPublicKey(ReadOnlySpan<byte> publicKey) =>
-            publicKey.Length == PublicKeySize && ExtendedPoint.TryDecode(publicKey, out _);
+        /// <summary>
+        /// Checks whether <paramref name="encoded"/> is a canonical RFC 8032 §5.1.3 curve point encoding.
+        /// Note that valid curve points include the identity and small-order/mixed-order points; use
+        /// <see cref="IsValidPublicKey"/> to validate an SSH public key.
+        /// </summary>
+        internal static bool IsValidEncodedPoint(ReadOnlySpan<byte> encoded) =>
+            encoded.Length == PublicKeySize && ExtendedPoint.TryDecode(encoded, out _);
+
+        /// <summary>
+        /// Validates that <paramref name="publicKey"/> is a canonical curve point of exact prime order L
+        /// (non-identity, with no small-order torsion component).
+        /// </summary>
+        internal static bool IsValidPublicKey(ReadOnlySpan<byte> publicKey) => TryDecodePublicKey(publicKey, out _);
+
+        private static bool TryDecodePublicKey(ReadOnlySpan<byte> publicKey, out ExtendedPoint point)
+        {
+            if (!ExtendedPoint.TryDecode(publicKey, out point))
+            {
+                return false;
+            }
+
+            // Reject identity, small-order (order 2, 4, 8), and mixed-order (order 2L, 4L, 8L) points:
+            // on Ed25519 (#E = 8L, L prime), exact order L holds iff A != O and [L]A == O.
+            if (point.IsIdentity || !ExtendedPoint.ScalarMultiply(point, GroupOrderLBytes).IsIdentity)
+            {
+                point = default;
+                return false;
+            }
+
+            return true;
+        }
 
         internal static void Sign(ReadOnlySpan<byte> seed, ReadOnlySpan<byte> publicKey, ReadOnlySpan<byte> message, Span<byte> signature)
         {
@@ -141,8 +208,8 @@ namespace Surfus.Shell.Signing
                 return false;
             }
 
-            // RFC 8032 §5.1.7: reject non-canonical or off-curve public key A.
-            if (!ExtendedPoint.TryDecode(publicKey, out var aPoint))
+            // Require a canonical, non-identity, prime-order public key A.
+            if (!TryDecodePublicKey(publicKey, out var aPoint))
             {
                 return false;
             }
@@ -235,6 +302,8 @@ namespace Surfus.Shell.Signing
             Span<byte> wideBytes = stackalloc byte[64];
             try
             {
+                // Explicitly initialize every limb before the schoolbook multiplication reads acc[i + j].
+                acc.Clear();
                 for (var i = 0; i < 4; i++)
                 {
                     a[i] = BinaryPrimitives.ReadUInt64LittleEndian(a32.Slice(i * 8, 8));
@@ -242,7 +311,10 @@ namespace Surfus.Shell.Signing
                     acc[i] = BinaryPrimitives.ReadUInt64LittleEndian(c32.Slice(i * 8, 8));
                 }
 
-                // Schoolbook 256x256 + 256 -> 512-bit sum (a*b + c < 2^512 since a, b, c <= 2^256 - 1).
+                // Fixed-iteration schoolbook 256x256 + 256 -> 512-bit sum (a*b + c < 2^512).
+                // Before row i executes, acc[i + 4..7] are all zero, and each inner step produces
+                // prod <= (2^64 - 1)^2 + 2*(2^64 - 1) = 2^128 - 1, so the final carry fits in acc[i + 4]
+                // with no further carry propagation or secret-dependent loop iterations.
                 for (var i = 0; i < 4; i++)
                 {
                     UInt128 carry = 0;
@@ -252,14 +324,7 @@ namespace Surfus.Shell.Signing
                         acc[i + j] = (ulong)prod;
                         carry = prod >> 64;
                     }
-                    var k = i + 4;
-                    while (carry != 0 && k < 8)
-                    {
-                        var sum = (UInt128)acc[k] + carry;
-                        acc[k] = (ulong)sum;
-                        carry = sum >> 64;
-                        k++;
-                    }
+                    acc[i + 4] = (ulong)carry;
                 }
 
                 for (var i = 0; i < 8; i++)
@@ -271,9 +336,9 @@ namespace Surfus.Shell.Signing
             }
             finally
             {
-                a.Clear();
-                b.Clear();
-                acc.Clear();
+                CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(a));
+                CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(b));
+                CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(acc));
                 CryptographicOperations.ZeroMemory(wideBytes);
             }
         }
@@ -665,6 +730,8 @@ namespace Surfus.Shell.Signing
                 var f = FieldElement.Add(c, g);
                 return new ExtendedPoint(FieldElement.Mul(e, f), FieldElement.Mul(g, h), FieldElement.Mul(f, g), FieldElement.Mul(e, h));
             }
+
+            internal bool IsIdentity => _x.IsZero && _y.EqualsElement(_z);
 
             internal static ExtendedPoint Negate(ExtendedPoint p) => new(FieldElement.Neg(p._x), p._y, p._z, FieldElement.Neg(p._t));
 

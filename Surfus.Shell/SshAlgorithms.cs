@@ -145,11 +145,6 @@ namespace Surfus.Shell
         private static SignerDescriptor[] CreateModernHostKey() =>
             [
                 new SignerDescriptor(
-                    "ssh-ed25519-cert-v01@openssh.com",
-                    key => CertificateSigner.Create("ssh-ed25519-cert-v01@openssh.com", key)
-                ),
-                new SignerDescriptor("ssh-ed25519", key => new SshEd25519(key)),
-                new SignerDescriptor(
                     "rsa-sha2-512-cert-v01@openssh.com",
                     key => CertificateSigner.Create("rsa-sha2-512-cert-v01@openssh.com", key)
                 ),
@@ -174,6 +169,11 @@ namespace Surfus.Shell
                     key => CertificateSigner.Create("ecdsa-sha2-nistp521-cert-v01@openssh.com", key)
                 ),
                 new SignerDescriptor("ecdsa-sha2-nistp521", key => new ECDsaSha2Nistp521(key)),
+                new SignerDescriptor(
+                    "ssh-ed25519-cert-v01@openssh.com",
+                    key => CertificateSigner.Create("ssh-ed25519-cert-v01@openssh.com", key)
+                ),
+                new SignerDescriptor("ssh-ed25519", key => new SshEd25519(key)),
             ];
 
         private static KeyExchangeDescriptor[] CreateModernKeyExchange() =>

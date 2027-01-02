@@ -23,8 +23,6 @@ internal static class TestAlgorithms
 
     internal static readonly string[] ModernHostKey =
     [
-        "ssh-ed25519-cert-v01@openssh.com",
-        "ssh-ed25519",
         "rsa-sha2-512-cert-v01@openssh.com",
         "rsa-sha2-256-cert-v01@openssh.com",
         "rsa-sha2-512",
@@ -35,6 +33,8 @@ internal static class TestAlgorithms
         "ecdsa-sha2-nistp384",
         "ecdsa-sha2-nistp521-cert-v01@openssh.com",
         "ecdsa-sha2-nistp521",
+        "ssh-ed25519-cert-v01@openssh.com",
+        "ssh-ed25519",
     ];
 
     internal static readonly string[] ModernKeyExchange =
