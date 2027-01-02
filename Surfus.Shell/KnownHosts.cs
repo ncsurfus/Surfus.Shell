@@ -85,7 +85,7 @@ namespace Surfus.Shell
             return knownHostsPath;
         }
 
-        private static string BuildHostPattern(string host, int port)
+        internal static string BuildHostPattern(string host, int port)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(host);
             if (port < 1 || port > 65535)

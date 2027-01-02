@@ -82,6 +82,73 @@ namespace Surfus.Shell
         public SignerDescriptor[] HostKey { get; init; } = DefaultHostKey;
         public KeyExchangeDescriptor[] KeyExchange { get; init; } = DefaultKeyExchange;
 
+        /// <summary>
+        /// Creates a fresh algorithm configuration with only the modern defaults in their existing order.
+        /// CBC ciphers, 3DES, SHA-1 MACs, SHA-1 key exchanges, and ssh-rsa host signatures are omitted.
+        /// </summary>
+        public static SshAlgorithms CreateModern() =>
+            new()
+            {
+                Encryption = new[]
+                {
+                    new AlgorithmDescriptor<CryptoAlgorithm>("aes256-gcm@openssh.com", () => new AesGcmCryptoAlgorithm(256)),
+                    new AlgorithmDescriptor<CryptoAlgorithm>("aes128-gcm@openssh.com", () => new AesGcmCryptoAlgorithm(128)),
+                    new AlgorithmDescriptor<CryptoAlgorithm>("aes256-ctr", () => new AesCtrCryptoAlgorithm(256)),
+                    new AlgorithmDescriptor<CryptoAlgorithm>("aes192-ctr", () => new AesCtrCryptoAlgorithm(192)),
+                    new AlgorithmDescriptor<CryptoAlgorithm>("aes128-ctr", () => new AesCtrCryptoAlgorithm(128)),
+                },
+                Mac = new[]
+                {
+                    new AlgorithmDescriptor<MacAlgorithm>("hmac-sha2-512-etm@openssh.com", () => new HmacSha512EtmMacAlgorithm()),
+                    new AlgorithmDescriptor<MacAlgorithm>("hmac-sha2-256-etm@openssh.com", () => new HmacSha256EtmMacAlgorithm()),
+                    new AlgorithmDescriptor<MacAlgorithm>("hmac-sha2-512", () => new HmacSha512MacAlgorithm()),
+                    new AlgorithmDescriptor<MacAlgorithm>("hmac-sha2-256", () => new HmacSha256MacAlgorithm()),
+                },
+                Compression = new[]
+                {
+                    new AlgorithmDescriptor<CompressionAlgorithm>("none", () => new NoCompression()),
+                },
+                HostKey = new[]
+                {
+                    new SignerDescriptor("rsa-sha2-512", key => new RsaSha512(key)),
+                    new SignerDescriptor("rsa-sha2-256", key => new RsaSha256(key)),
+                    new SignerDescriptor("ecdsa-sha2-nistp256", key => new ECDsaSha2Nistp256(key)),
+                    new SignerDescriptor("ecdsa-sha2-nistp384", key => new ECDsaSha2Nistp384(key)),
+                    new SignerDescriptor("ecdsa-sha2-nistp521", key => new ECDsaSha2Nistp521(key)),
+                },
+                KeyExchange = new[]
+                {
+                    new KeyExchangeDescriptor(
+                        "ecdh-sha2-nistp256",
+                        (ctx, kex) => new KeyExchange.Ecdh.EcdhKeyExchange(ctx, kex, ECCurve.NamedCurves.nistP256, HashAlgorithmName.SHA256)
+                    ),
+                    new KeyExchangeDescriptor(
+                        "ecdh-sha2-nistp384",
+                        (ctx, kex) => new KeyExchange.Ecdh.EcdhKeyExchange(ctx, kex, ECCurve.NamedCurves.nistP384, HashAlgorithmName.SHA384)
+                    ),
+                    new KeyExchangeDescriptor(
+                        "ecdh-sha2-nistp521",
+                        (ctx, kex) => new KeyExchange.Ecdh.EcdhKeyExchange(ctx, kex, ECCurve.NamedCurves.nistP521, HashAlgorithmName.SHA512)
+                    ),
+                    new KeyExchangeDescriptor(
+                        "diffie-hellman-group-exchange-sha256",
+                        (ctx, kex) => new DiffieHellmanGroupKeyExchange(ctx, kex, "SHA256")
+                    ),
+                    new KeyExchangeDescriptor(
+                        "diffie-hellman-group14-sha256",
+                        (ctx, kex) => new DiffieHellmanGroup14Sha256(ctx, kex)
+                    ),
+                    new KeyExchangeDescriptor(
+                        "diffie-hellman-group16-sha512",
+                        (ctx, kex) => new DiffieHellmanGroup16Sha512(ctx, kex)
+                    ),
+                    new KeyExchangeDescriptor(
+                        "diffie-hellman-group18-sha512",
+                        (ctx, kex) => new DiffieHellmanGroup18Sha512(ctx, kex)
+                    ),
+                },
+            };
+
         internal string[] EncryptionNames => Array.ConvertAll(Encryption, a => a.Name);
         internal string[] MacNames => Array.ConvertAll(Mac, a => a.Name);
         internal string[] CompressionNames => Array.ConvertAll(Compression, a => a.Name);
