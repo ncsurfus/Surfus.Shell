@@ -56,6 +56,7 @@ namespace Surfus.Shell
         // Marks a server-opened channel whose open confirmation is sent by the client.
         private volatile bool _incomingAccepted;
         private Task? _openConfirmationTask;
+        private bool _confirmationHandedToTransport;
         private List<MessageEvent>? _pendingPreConfirmation;
         private long _pendingPreConfirmationBytes;
 
@@ -73,7 +74,8 @@ namespace Surfus.Shell
         internal RequestReplyDispatcher? ReplyDispatcher { get; set; }
 
         internal static readonly TimeSpan CloseSendTimeout = TimeSpan.FromSeconds(2);
-        private static readonly TimeSpan PendingOpenCleanupTimeout = TimeSpan.FromSeconds(10);
+        internal TimeSpan PendingOpenCleanupTimeout { get; set; } = TimeSpan.FromSeconds(10);
+        internal Action? OnAbandonedOpenCleanupExpired { get; set; }
         private static readonly TimeSpan PreCommitSettlementGrace = TimeSpan.FromMilliseconds(100);
 
         private volatile bool _opened;
@@ -495,14 +497,24 @@ namespace Surfus.Shell
                 return;
             }
 
-            Registration?.Dispose();
-            Inbox.Dispose();
+            UnregisterPendingOpen();
         }
 
         private async Task ReleasePendingOpenAfterTimeoutAsync()
         {
             await Task.Delay(PendingOpenCleanupTimeout).ConfigureAwait(false);
-            ReleasePendingOpen();
+            if (Interlocked.Exchange(ref _pendingOpenCanceled, 0) == 0)
+            {
+                return;
+            }
+            UnregisterPendingOpen();
+            OnAbandonedOpenCleanupExpired?.Invoke();
+        }
+
+        private void UnregisterPendingOpen()
+        {
+            Registration?.Dispose();
+            Inbox.Dispose();
         }
 
         private Task SendCloseOnceAsync(CancellationToken cancellationToken) =>
@@ -589,8 +601,8 @@ namespace Surfus.Shell
                 throw;
             }
 
-            // The server can close the channel immediately after confirming; never return a dead open channel.
-            if (!IsOpen)
+            // A graceful close after confirmation can still leave a buffered reply; only fail unopened channels.
+            if (!IsOpen && !_opened)
             {
                 throw new SshException("Channel closed while opening.");
             }
@@ -625,7 +637,8 @@ namespace Surfus.Shell
                             ChannelOpen.DefaultMaximumPacketSize
                         ),
                         cancellationToken,
-                        CancellationToken.None
+                        CancellationToken.None,
+                        OnOpenConfirmationHandedToTransport
                     );
                     _openConfirmationTask = sendTask;
                 }
@@ -642,6 +655,7 @@ namespace Surfus.Shell
                 lock (_openLock)
                 {
                     _opened = true;
+                    _confirmationHandedToTransport = true;
                     DrainPendingPreConfirmationLocked();
                 }
                 if (Volatile.Read(ref _closed) != 0)
@@ -654,6 +668,19 @@ namespace Surfus.Shell
             finally
             {
                 _sendGate.Release();
+            }
+        }
+
+        private void OnOpenConfirmationHandedToTransport()
+        {
+            lock (_openLock)
+            {
+                if (Volatile.Read(ref _closed) != 0 || _confirmationHandedToTransport)
+                {
+                    return;
+                }
+                _confirmationHandedToTransport = true;
+                DrainPendingPreConfirmationLocked();
             }
         }
 
@@ -938,7 +965,7 @@ namespace Surfus.Shell
                     messageEvent.Dispose();
                     return ValueTask.FromResult(true);
                 }
-                if (!_opened)
+                if (!_opened && !_confirmationHandedToTransport)
                 {
                     if (_openConfirmationTask is { IsCompletedSuccessfully: true })
                     {
