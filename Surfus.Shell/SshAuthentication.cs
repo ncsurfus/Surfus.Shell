@@ -35,12 +35,14 @@ namespace Surfus.Shell
 
         internal async Task LoginAsync(string username, IAuthMethod method, CancellationToken cancellationToken)
         {
+            ArgumentNullException.ThrowIfNull(method);
+            var candidates = GetMethodCandidates(method);
             var attempt = BeginAttempt(cancellationToken);
             try
             {
                 var token = attempt.Token;
                 await EnsureServiceAcceptedAsync(token).ConfigureAwait(false);
-                await AuthenticateWithMethodAsync(username, method, isLastMethod: true, token).ConfigureAwait(false);
+                await AuthenticateWithMethodGroupAsync(username, candidates, isLastMethod: true, token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (_connectionError is { } error && !cancellationToken.IsCancellationRequested)
             {
@@ -85,17 +87,22 @@ namespace Surfus.Shell
                 ValidatedAuthMethodCategory = SshTelemetry.ClassifyAuthSnapshot(snapshot);
             }
 
+            var groups = new IReadOnlyList<IAuthMethod>[snapshot.Length];
+            for (var i = 0; i < snapshot.Length; i++)
+            {
+                groups[i] = GetMethodCandidates(snapshot[i]);
+            }
             var attempt = BeginAttempt(cancellationToken);
             try
             {
                 var token = attempt.Token;
                 await EnsureServiceAcceptedAsync(token).ConfigureAwait(false);
 
-                for (var i = 0; i < snapshot.Length; i++)
+                for (var i = 0; i < groups.Length; i++)
                 {
                     token.ThrowIfCancellationRequested();
-                    var isLast = i == snapshot.Length - 1;
-                    if (await AuthenticateWithMethodAsync(username, snapshot[i], isLast, token).ConfigureAwait(false))
+                    var isLast = i == groups.Length - 1;
+                    if (await AuthenticateWithMethodGroupAsync(username, groups[i], isLast, token).ConfigureAwait(false))
                     {
                         return;
                     }
@@ -109,6 +116,19 @@ namespace Surfus.Shell
             {
                 EndAttempt(attempt);
             }
+        }
+
+        private static IReadOnlyList<IAuthMethod> GetMethodCandidates(IAuthMethod method)
+        {
+            if (method is IAuthMethodCandidates candidates)
+            {
+                var variants = candidates.CreateAuthenticationMethods();
+                if (variants.Count > 0)
+                {
+                    return variants;
+                }
+            }
+            return [method];
         }
 
         private CancellationTokenSource BeginAttempt(CancellationToken cancellationToken)
@@ -191,99 +211,121 @@ namespace Surfus.Shell
         }
 
         /// <summary>
-        /// Runs one authentication method. Returns true on success, or false when the
+        /// Runs one authentication method, trying its ordered algorithm candidates after
+        /// ordinary authentication failures. Returns true on success, or false when the
         /// method failed and another method may be tried. Throws when this is the last method.
         /// </summary>
-        private async Task<bool> AuthenticateWithMethodAsync(
+        private async Task<bool> AuthenticateWithMethodGroupAsync(
             string username,
-            IAuthMethod method,
+            IReadOnlyList<IAuthMethod> candidates,
             bool isLastMethod,
             CancellationToken cancellationToken
         )
         {
-            IClientMessage request;
-            try
+            for (var candidateIndex = 0; candidateIndex < candidates.Count; candidateIndex++)
             {
-                request = await method.CreateRequestAsync(username, cancellationToken).ConfigureAwait(false);
+                var method = candidates[candidateIndex];
+                IClientMessage request;
+                try
+                {
+                    request = await method.CreateRequestAsync(username, cancellationToken).ConfigureAwait(false);
+                }
+                catch (SshException ex) when (ex is not SshDisconnectException && !isLastMethod)
+                {
+                    return false;
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                await _inbox.SendAsync(request, cancellationToken).ConfigureAwait(false);
+                MarkAwaitingResponse();
+
+                var infoRequestRounds = 0;
+                var tryNextCandidate = false;
+                while (true)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    using var msg = await ReadAuthMessageAsync(cancellationToken).ConfigureAwait(false);
+
+                    switch (msg.Type)
+                    {
+                        case MessageType.SSH_MSG_USERAUTH_SUCCESS:
+                            return true;
+
+                        case MessageType.SSH_MSG_USERAUTH_FAILURE:
+                            var failure = new MessageViews.UserAuth.UserAuthFailureView(msg.Payload);
+                            if (failure.PartialSuccess)
+                            {
+                                if (!isLastMethod)
+                                {
+                                    return false;
+                                }
+
+                                throw new SshPartialSuccessException(failure.AllowedMethods.ToStringArray());
+                            }
+
+                            if (candidateIndex < candidates.Count - 1)
+                            {
+                                tryNextCandidate = true;
+                                break;
+                            }
+                            if (!isLastMethod)
+                            {
+                                return false;
+                            }
+
+                            throw new SshInvalidCredentials(failure.AllowedMethods.ToStringArray());
+
+                        case MessageType.SSH_MSG_USERAUTH_INFO_REQUEST:
+                            // Zero-prompt requests are auto-answered without user callbacks, so bound total rounds.
+                            if (++infoRequestRounds > MaxInfoRequestRounds)
+                            {
+                                throw new SshAuthenticationException("Server exceeded the maximum number of authentication prompt rounds.");
+                            }
+
+                            IClientMessage? response;
+                            try
+                            {
+                                response = await method
+                                    .HandleMessage60Async(username, _getSessionIdentifier(), msg, cancellationToken)
+                                    .ConfigureAwait(false);
+                            }
+                            catch (SshException ex) when (ex is not SshDisconnectException && !isLastMethod)
+                            {
+                                return false;
+                            }
+
+                            // A null response (e.g. password auth receiving message 60) means
+                            // the server is waiting for a reply that will never arrive.
+                            if (response == null)
+                            {
+                                if (!isLastMethod)
+                                {
+                                    return false;
+                                }
+                                throw new SshInvalidCredentials();
+                            }
+
+                            cancellationToken.ThrowIfCancellationRequested();
+                            await _inbox.SendAsync(response, cancellationToken).ConfigureAwait(false);
+                            MarkAwaitingResponse();
+                            continue;
+
+                        default:
+                            throw new SshException($"Unexpected message during authentication: {msg.Type}");
+                    }
+
+                    if (tryNextCandidate)
+                    {
+                        break;
+                    }
+                }
             }
-            catch (SshException ex) when (ex is not SshDisconnectException && !isLastMethod)
+
+            if (!isLastMethod)
             {
                 return false;
             }
-
-            cancellationToken.ThrowIfCancellationRequested();
-            await _inbox.SendAsync(request, cancellationToken).ConfigureAwait(false);
-            MarkAwaitingResponse();
-
-            var infoRequestRounds = 0;
-            while (true)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                using var msg = await ReadAuthMessageAsync(cancellationToken).ConfigureAwait(false);
-
-                switch (msg.Type)
-                {
-                    case MessageType.SSH_MSG_USERAUTH_SUCCESS:
-                        return true;
-
-                    case MessageType.SSH_MSG_USERAUTH_FAILURE:
-                        var failure = new MessageViews.UserAuth.UserAuthFailureView(msg.Payload);
-                        if (failure.PartialSuccess)
-                        {
-                            if (!isLastMethod)
-                            {
-                                return false;
-                            }
-
-                            throw new SshPartialSuccessException(failure.AllowedMethods.ToStringArray());
-                        }
-
-                        if (!isLastMethod)
-                        {
-                            return false;
-                        }
-
-                        throw new SshInvalidCredentials(failure.AllowedMethods.ToStringArray());
-
-                    case MessageType.SSH_MSG_USERAUTH_INFO_REQUEST:
-                        // Zero-prompt requests are auto-answered without user callbacks, so bound total rounds.
-                        if (++infoRequestRounds > MaxInfoRequestRounds)
-                        {
-                            throw new SshAuthenticationException("Server exceeded the maximum number of authentication prompt rounds.");
-                        }
-
-                        IClientMessage? response;
-                        try
-                        {
-                            response = await method
-                                .HandleMessage60Async(username, _getSessionIdentifier(), msg, cancellationToken)
-                                .ConfigureAwait(false);
-                        }
-                        catch (SshException ex) when (ex is not SshDisconnectException && !isLastMethod)
-                        {
-                            return false;
-                        }
-
-                        // A null response (e.g. password auth receiving message 60) means
-                        // the server is waiting for a reply that will never arrive.
-                        if (response == null)
-                        {
-                            if (!isLastMethod)
-                            {
-                                return false;
-                            }
-                            throw new SshInvalidCredentials();
-                        }
-
-                        cancellationToken.ThrowIfCancellationRequested();
-                        await _inbox.SendAsync(response, cancellationToken).ConfigureAwait(false);
-                        MarkAwaitingResponse();
-                        continue;
-
-                    default:
-                        throw new SshException($"Unexpected message during authentication: {msg.Type}");
-                }
-            }
+            throw new SshInvalidCredentials();
         }
 
         /// <summary>

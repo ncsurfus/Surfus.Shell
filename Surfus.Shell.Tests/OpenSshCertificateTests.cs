@@ -319,9 +319,12 @@ public sealed class OpenSshCertificateTests : IDisposable
         var valid = Build([
             ("force-command", TestCertificates.SshString("echo hi")),
             ("source-address", TestCertificates.SshString("127.0.0.0/8,2001:db8::/32")),
-            ("verify-required", []),
         ]);
         Assert.True(valid.IsValidForUser("alice", now));
+
+        var verifyRequired = Build([("verify-required", [])]);
+        Assert.Contains("verify-required", verifyRequired.CriticalOptions);
+        Assert.False(verifyRequired.IsValidForUser("alice", now));
 
         var malformedForce = Build([("force-command", new byte[] { 1, 2, 3 })]);
         Assert.False(malformedForce.IsValidForUser("alice", now));
@@ -354,6 +357,100 @@ public sealed class OpenSshCertificateTests : IDisposable
             ("force-command", TestCertificates.SshString("echo again")),
         };
         Assert.Throws<SshException>(() => Build(duplicate));
+    }
+
+    [Fact]
+    public async Task ServerAuthorizedPrincipalOptIn_PreservesCertificateEligibilityChecks()
+    {
+        using var subject = TestCertificates.Key.CreateEcdsa();
+        using var ca = TestCertificates.Key.CreateEcdsa();
+        var now = DateTimeOffset.UtcNow;
+        OpenSshCertificate Build(
+            IReadOnlyList<string> principals,
+            DateTimeOffset validAfter,
+            DateTimeOffset validBefore,
+            IReadOnlyList<(string Name, byte[] Data)>? options = null
+        ) =>
+            OpenSshCertificate.Parse(
+                TestCertificates.BuildCertificate(
+                    subject,
+                    ca,
+                    new TestCertificates.Builder
+                    {
+                        Principals = principals,
+                        ValidAfter = validAfter,
+                        ValidBefore = validBefore,
+                        CriticalOptions = options ?? [],
+                    }
+                )
+            );
+
+        var allowed = Build(["role-admin"], now.AddHours(-1), now.AddHours(1));
+        var optedIn = new PrivateKeyAuth(subject.Algorithm, allowed) { AllowServerAuthorizedCertificatePrincipal = true };
+        var request = Assert.IsType<UaRequest>(await optedIn.CreateRequestAsync("alice", CancellationToken.None));
+        Assert.Equal("ecdsa-sha2-nistp256-cert-v01@openssh.com", request.PublicKeyAlgorithm);
+
+        var expired = Build(["role-admin"], now.AddHours(-2), now.AddHours(-1));
+        var expiredAuth = new PrivateKeyAuth(subject.Algorithm, expired) { AllowServerAuthorizedCertificatePrincipal = true };
+        await Assert.ThrowsAsync<SshException>(() => expiredAuth.CreateRequestAsync("alice", CancellationToken.None));
+
+        var verifyRequired = Build(["role-admin"], now.AddHours(-1), now.AddHours(1), [("verify-required", [])]);
+        var verifyAuth = new PrivateKeyAuth(subject.Algorithm, verifyRequired) { AllowServerAuthorizedCertificatePrincipal = true };
+        await Assert.ThrowsAsync<SshException>(() => verifyAuth.CreateRequestAsync("alice", CancellationToken.None));
+
+        var unknownOption = Build(
+            ["role-admin"],
+            now.AddHours(-1),
+            now.AddHours(1),
+            [("unknown-option", TestCertificates.SshString("value"))]
+        );
+        var unknownAuth = new PrivateKeyAuth(subject.Algorithm, unknownOption) { AllowServerAuthorizedCertificatePrincipal = true };
+        await Assert.ThrowsAsync<SshException>(() => unknownAuth.CreateRequestAsync("alice", CancellationToken.None));
+
+        var noPrincipals = Build([], now.AddHours(-1), now.AddHours(1));
+        var noPrincipalsAuth = new PrivateKeyAuth(subject.Algorithm, noPrincipals) { AllowServerAuthorizedCertificatePrincipal = true };
+        await Assert.ThrowsAsync<SshException>(() => noPrincipalsAuth.CreateRequestAsync("alice", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task PrivateKeyAuthVerifyRequiredCertificate_ParsesButIsIneligibleAndSendsNoProbe()
+    {
+        using var subject = TestCertificates.Key.CreateEcdsa();
+        using var ca = TestCertificates.Key.CreateEcdsa();
+        var now = DateTimeOffset.UtcNow;
+        var certificate = OpenSshCertificate.Parse(
+            TestCertificates.BuildCertificate(
+                subject,
+                ca,
+                new TestCertificates.Builder
+                {
+                    Principals = ["alice"],
+                    ValidAfter = now.AddHours(-1),
+                    ValidBefore = now.AddHours(1),
+                    CriticalOptions = [("verify-required", [])],
+                }
+            )
+        );
+        Assert.Contains("verify-required", certificate.CriticalOptions);
+        Assert.False(certificate.IsValidForUser("alice", now));
+
+        var method = new PrivateKeyAuth(subject.Algorithm, certificate);
+        var error = await Assert.ThrowsAsync<SshException>(() => method.CreateRequestAsync("alice", CancellationToken.None));
+        Assert.Contains("verify-required", error.Message);
+
+        var sent = new List<IClientMessage>();
+        using var auth = new SshAuthentication(() => new byte[32])
+        {
+            OnSend = (message, _) =>
+            {
+                sent.Add(message);
+                return Task.CompletedTask;
+            },
+        };
+        var login = auth.LoginAsync("alice", method, CancellationToken.None);
+        await auth.ProcessMessageAsync(UserAuthTestMessages.Message(MessageType.SSH_MSG_SERVICE_ACCEPT));
+        await Assert.ThrowsAsync<SshException>(() => login.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.DoesNotContain(sent, message => message is UaRequest);
     }
 
     [Fact]

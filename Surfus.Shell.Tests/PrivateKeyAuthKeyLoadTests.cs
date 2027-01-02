@@ -38,6 +38,22 @@ public class PrivateKeyAuthKeyLoadTests
     }
 
     [Fact]
+    public void LoadKey_TripleDes3KeyPkcs12Pkcs8_LoadsWithCharacterPassphrase()
+    {
+        var legacyPbe = new PbeParameters(PbeEncryptionAlgorithm.TripleDes3KeyPkcs12, HashAlgorithmName.SHA1, 1000);
+        using var rsa = RSA.Create(2048);
+        var rsaPem = rsa.ExportEncryptedPkcs8PrivateKeyPem("secret", legacyPbe);
+        Assert.StartsWith("-----BEGIN ENCRYPTED PRIVATE KEY-----", rsaPem);
+        Assert.NotNull(new PrivateKeyAuth(rsaPem, "secret"));
+        Assert.Throws<SshInvalidPassphraseException>(() => new PrivateKeyAuth(rsaPem, "wrong"));
+
+        using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var ecPem = ecdsa.ExportEncryptedPkcs8PrivateKeyPem("secret", legacyPbe);
+        Assert.NotNull(new PrivateKeyAuth(ecPem, "secret"));
+        Assert.Throws<SshInvalidPassphraseException>(() => new PrivateKeyAuth(ecPem, "wrong"));
+    }
+
+    [Fact]
     public void LoadKey_InvalidPem_DisposesEveryFailedAttempt()
     {
         var rsa = new TrackingRsa();

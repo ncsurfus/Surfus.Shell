@@ -6,6 +6,8 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Surfus.Shell.Authentication;
+using Surfus.Shell.Exceptions;
+using Surfus.Shell.Messages;
 using Surfus.Shell.Messages.UserAuth;
 
 namespace Surfus.Shell.Tests;
@@ -36,7 +38,14 @@ public class RsaPublicKeyAuthTests
         var probePos = 0;
         Assert.Equal("ssh-rsa", ReadString(probe.PublicKeyBlob.Span, ref probePos));
 
-        var signed = Assert.IsType<UaRequest>(await auth.HandleMessage60Async(User, SessionId, null!, default));
+        var signed = Assert.IsType<UaRequest>(
+            await auth.HandleMessage60Async(
+                User,
+                SessionId,
+                UserAuthTestMessages.PkOk(probe.PublicKeyAlgorithm!, probe.PublicKeyBlob.Span),
+                default
+            )
+        );
         Assert.Equal("rsa-sha2-512", signed.PublicKeyAlgorithm);
         Assert.True(signed.HasSignature);
         var blobPos = 0;
@@ -60,7 +69,14 @@ public class RsaPublicKeyAuthTests
         var probe = Assert.IsType<UaRequest>(await auth.CreateRequestAsync(User, default));
         Assert.Equal("ecdsa-sha2-nistp256", probe.PublicKeyAlgorithm);
 
-        var signed = Assert.IsType<UaRequest>(await auth.HandleMessage60Async(User, SessionId, null!, default));
+        var signed = Assert.IsType<UaRequest>(
+            await auth.HandleMessage60Async(
+                User,
+                SessionId,
+                UserAuthTestMessages.PkOk(probe.PublicKeyAlgorithm!, probe.PublicKeyBlob.Span),
+                default
+            )
+        );
         Assert.Equal("ecdsa-sha2-nistp256", signed.PublicKeyAlgorithm);
         var sigPos = 0;
         Assert.Equal("ecdsa-sha2-nistp256", ReadString(signed.Signature.Span, ref sigPos));
@@ -87,7 +103,14 @@ public class RsaPublicKeyAuthTests
         var probePos = 0;
         Assert.Equal("ssh-rsa", ReadString(probe.PublicKeyBlob.Span, ref probePos));
 
-        var signed = Assert.IsType<UaRequest>(await auth.HandleMessage60Async(User, SessionId, null!, default));
+        var signed = Assert.IsType<UaRequest>(
+            await auth.HandleMessage60Async(
+                User,
+                SessionId,
+                UserAuthTestMessages.PkOk(probe.PublicKeyAlgorithm!, probe.PublicKeyBlob.Span),
+                default
+            )
+        );
         Assert.Equal("rsa-sha2-512", signed.PublicKeyAlgorithm);
         Assert.True(signed.HasSignature);
         Assert.Equal(signatureBlob, signed.Signature.ToArray());
@@ -114,13 +137,155 @@ public class RsaPublicKeyAuthTests
         var probe = Assert.IsType<UaRequest>(await auth.CreateRequestAsync(User, default));
         Assert.Equal("ecdsa-sha2-nistp256", probe.PublicKeyAlgorithm);
 
-        var signed = Assert.IsType<UaRequest>(await auth.HandleMessage60Async(User, SessionId, null!, default));
+        var signed = Assert.IsType<UaRequest>(
+            await auth.HandleMessage60Async(
+                User,
+                SessionId,
+                UserAuthTestMessages.PkOk(probe.PublicKeyAlgorithm!, probe.PublicKeyBlob.Span),
+                default
+            )
+        );
         Assert.Equal("ecdsa-sha2-nistp256", signed.PublicKeyAlgorithm);
         Assert.Equal(signatureBlob, signed.Signature.ToArray());
 
         var (_, signedData, flags) = ParseSignRequest(stream.RequestBytes);
         Assert.Equal(0u, flags);
         Assert.Equal("ecdsa-sha2-nistp256", ReadSignedDataAlgorithm(signedData));
+    }
+
+    [Fact]
+    public async Task PrivateKeyAuth_Rsa_ExplicitSha256Policy_RequestsAndSignsSha256()
+    {
+        using var rsa = RSA.Create(2048);
+        var auth = new PrivateKeyAuth(rsa) { RsaSignatureAlgorithms = ["rsa-sha2-256"] };
+
+        var probe = Assert.IsType<UaRequest>(await auth.CreateRequestAsync(User, default));
+        Assert.Equal("rsa-sha2-256", probe.PublicKeyAlgorithm);
+        Assert.False(probe.HasSignature);
+
+        var signed = Assert.IsType<UaRequest>(
+            await auth.HandleMessage60Async(User, SessionId, UserAuthTestMessages.PkOk("rsa-sha2-256", probe.PublicKeyBlob.Span), default)
+        );
+        Assert.Equal("rsa-sha2-256", signed.PublicKeyAlgorithm);
+        Assert.True(signed.HasSignature);
+        var sigPos = 0;
+        Assert.Equal("rsa-sha2-256", ReadString(signed.Signature.Span, ref sigPos));
+        var signature = ReadBinary(signed.Signature.Span, ref sigPos);
+        Assert.Equal(signed.Signature.Length, sigPos);
+
+        var signedData = BuildSignedData(User, SessionId, "rsa-sha2-256", signed.PublicKeyBlob.Span);
+        Assert.True(rsa.VerifyData(signedData, signature, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1));
+    }
+
+    [Fact]
+    public async Task PrivateKeyAuth_RsaCertificate_ExplicitSha256Policy_KeepsRequestAndSignatureConsistent()
+    {
+        using var subject = TestCertificates.Key.CreateRsa();
+        using var ca = TestCertificates.Key.CreateEcdsa();
+        var now = DateTimeOffset.UtcNow;
+        var cert = OpenSshCertificate.Parse(
+            TestCertificates.BuildCertificate(
+                subject,
+                ca,
+                new TestCertificates.Builder
+                {
+                    Principals = [User],
+                    ValidAfter = now.AddHours(-1),
+                    ValidBefore = now.AddHours(1),
+                }
+            )
+        );
+        var rsa = (RSA)subject.Algorithm;
+        var auth = new PrivateKeyAuth(rsa, cert) { RsaSignatureAlgorithms = ["rsa-sha2-256"] };
+
+        const string requestAlgorithm = "rsa-sha2-256-cert-v01@openssh.com";
+        var probe = Assert.IsType<UaRequest>(await auth.CreateRequestAsync(User, default));
+        Assert.Equal(requestAlgorithm, probe.PublicKeyAlgorithm);
+        Assert.Equal(cert.CertificateBlob.ToArray(), probe.PublicKeyBlob.ToArray());
+
+        var signed = Assert.IsType<UaRequest>(
+            await auth.HandleMessage60Async(
+                User,
+                SessionId,
+                UserAuthTestMessages.PkOk(requestAlgorithm, cert.CertificateBlob.Span),
+                default
+            )
+        );
+        Assert.Equal(requestAlgorithm, signed.PublicKeyAlgorithm);
+        var sigPos = 0;
+        Assert.Equal("rsa-sha2-256", ReadString(signed.Signature.Span, ref sigPos));
+        var signature = ReadBinary(signed.Signature.Span, ref sigPos);
+        Assert.Equal(signed.Signature.Length, sigPos);
+
+        var signedData = BuildSignedData(User, SessionId, requestAlgorithm, cert.CertificateBlob.Span);
+        Assert.True(rsa.VerifyData(signedData, signature, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1));
+    }
+
+    [Fact]
+    public async Task AgentAuth_Rsa_ExplicitSha256Policy_RequestsAndSignsWithSha256()
+    {
+        using var rsa = RSA.Create(2048);
+        var keyBlob = BuildRsaKeyBlob(rsa);
+        var signatureBlob = BuildSignatureBlob("rsa-sha2-256", new byte[256]);
+        using var stream = new FakeAgentStream(BuildAgentSignResponse(signatureBlob));
+        using var agent = new SshAgentClient(stream);
+        var key = new SshAgentKey(keyBlob, "rsa@test");
+        var auth = new AgentAuth(agent, key) { RsaSignatureAlgorithms = ["rsa-sha2-256"] };
+
+        var probe = Assert.IsType<UaRequest>(await auth.CreateRequestAsync(User, default));
+        Assert.Equal("rsa-sha2-256", probe.PublicKeyAlgorithm);
+
+        var signed = Assert.IsType<UaRequest>(
+            await auth.HandleMessage60Async(User, SessionId, UserAuthTestMessages.PkOk("rsa-sha2-256", keyBlob), default)
+        );
+        Assert.Equal("rsa-sha2-256", signed.PublicKeyAlgorithm);
+        Assert.Equal(signatureBlob, signed.Signature.ToArray());
+
+        var (_, signedData, flags) = ParseSignRequest(stream.RequestBytes);
+        Assert.Equal(2u, flags); // SSH_AGENT_RSA_SHA2_256
+        Assert.Equal("rsa-sha2-256", ReadSignedDataAlgorithm(signedData));
+        Assert.Equal(BuildSignedData(User, SessionId, "rsa-sha2-256", keyBlob), signedData);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PrivateKeyAuth_Rsa_UnrelatedPkOk_DoesNotSign(bool wrongAlgorithm)
+    {
+        using var rsa = RSA.Create(2048);
+        var auth = new PrivateKeyAuth(rsa);
+        var probe = Assert.IsType<UaRequest>(await auth.CreateRequestAsync(User, default));
+        var payload = wrongAlgorithm
+            ? UserAuthTestMessages.BuildPkOkPayload("rsa-sha2-256", probe.PublicKeyBlob.Span)
+            : UserAuthTestMessages.BuildPkOkPayload(probe.PublicKeyAlgorithm!, new byte[] { 1, 2, 3 });
+        var message = UserAuthTestMessages.Message(MessageType.SSH_MSG_USERAUTH_INFO_REQUEST, payload);
+
+        await Assert.ThrowsAsync<SshException>(() => auth.HandleMessage60Async(User, SessionId, message, default));
+    }
+
+    [Fact]
+    public async Task AgentAuth_Rsa_UnrelatedPkOk_DoesNotContactAgent()
+    {
+        using var rsa = RSA.Create(2048);
+        var keyBlob = BuildRsaKeyBlob(rsa);
+        using var stream = new FakeAgentStream(Array.Empty<byte>());
+        using var agent = new SshAgentClient(stream);
+        var key = new SshAgentKey(keyBlob, "rsa@test");
+        var auth = new AgentAuth(agent, key);
+
+        var message = UserAuthTestMessages.PkOk("rsa-sha2-256", keyBlob);
+        await Assert.ThrowsAsync<SshException>(() => auth.HandleMessage60Async(User, SessionId, message, default));
+        Assert.Empty(stream.RequestBytes);
+    }
+
+    [Fact]
+    public void RsaSignatureAlgorithms_InvalidPolicy_Throws()
+    {
+        using var rsa = RSA.Create(2048);
+        Assert.Throws<ArgumentNullException>(() => new PrivateKeyAuth(rsa) { RsaSignatureAlgorithms = null! });
+        Assert.Throws<ArgumentException>(() => new PrivateKeyAuth(rsa) { RsaSignatureAlgorithms = [] });
+        Assert.Throws<ArgumentException>(() => new PrivateKeyAuth(rsa) { RsaSignatureAlgorithms = ["ssh-rsa"] });
+        Assert.Throws<ArgumentException>(() => new PrivateKeyAuth(rsa) { RsaSignatureAlgorithms = ["rsa-sha2-512", "rsa-sha2-512"] });
     }
 
     [Theory]
@@ -131,7 +296,25 @@ public class RsaPublicKeyAuthTests
     [InlineData("ssh-ed25519", 0u)]
     public async Task SignAsync_RequestsAlgorithmFlags(string algorithm, uint expectedFlags)
     {
-        var keyBlob = new byte[] { 0, 0, 0, 7, (byte)'s', (byte)'s', (byte)'h', (byte)'-', (byte)'r', (byte)'s', (byte)'a', 0, 0, 0, 1, 0x41 };
+        var keyBlob = new byte[]
+        {
+            0,
+            0,
+            0,
+            7,
+            (byte)'s',
+            (byte)'s',
+            (byte)'h',
+            (byte)'-',
+            (byte)'r',
+            (byte)'s',
+            (byte)'a',
+            0,
+            0,
+            0,
+            1,
+            0x41,
+        };
         var data = new byte[] { 1, 2, 3, 4 };
         var signatureBlob = BuildSignatureBlob(algorithm, new byte[] { 9, 8, 7 });
         using var stream = new FakeAgentStream(BuildAgentSignResponse(signatureBlob));

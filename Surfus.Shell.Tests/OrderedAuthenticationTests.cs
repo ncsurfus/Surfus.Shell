@@ -63,7 +63,7 @@ public class OrderedAuthenticationTests
         };
 
         await auth.ProcessMessageAsync(key1Failure);
-        await auth.ProcessMessageAsync(FakeInfoRequest("Confirm key use"));
+        await auth.ProcessMessageAsync(UserAuthTestMessages.PkOk(key2.KeyType, key2.KeyBlob.Span));
         await auth.ProcessMessageAsync(FakeMessage(MessageType.SSH_MSG_USERAUTH_SUCCESS));
 
         await task.WaitAsync(TestTimeout);
@@ -83,18 +83,21 @@ public class OrderedAuthenticationTests
     {
         using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var key = new PrivateKeyAuth(ecdsa.ExportECPrivateKeyPem());
+        var keyProbe = Assert.IsType<UaRequest>(await key.CreateRequestAsync("user", CancellationToken.None));
         var otpPrompts = 0;
-        var otp = new KeyboardInteractiveAuth((KeyboardInteractivePrompt _, CancellationToken _) =>
-        {
-            otpPrompts++;
-            return Task.FromResult("999999");
-        });
+        var otp = new KeyboardInteractiveAuth(
+            (KeyboardInteractivePrompt _, CancellationToken _) =>
+            {
+                otpPrompts++;
+                return Task.FromResult("999999");
+            }
+        );
         IAuthMethod[] methods = [key, otp];
 
         using var auth = CreateAuth(out var sent);
         var task = auth.LoginAsync("user", methods, CancellationToken.None);
         await auth.ProcessMessageAsync(FakeMessage(MessageType.SSH_MSG_SERVICE_ACCEPT));
-        await auth.ProcessMessageAsync(FakeInfoRequest("Confirm key"));
+        await auth.ProcessMessageAsync(UserAuthTestMessages.PkOk(keyProbe.PublicKeyAlgorithm!, keyProbe.PublicKeyBlob.Span));
         await auth.ProcessMessageAsync(FakeFailure(["keyboard-interactive"], partialSuccess: true));
         await auth.ProcessMessageAsync(FakeInfoRequest("Code: "));
         await auth.ProcessMessageAsync(FakeFailure(["keyboard-interactive"], partialSuccess: false));
@@ -104,10 +107,7 @@ public class OrderedAuthenticationTests
         Assert.Equal(["keyboard-interactive"], error.AllowedMethods);
         Assert.Equal(1, otpPrompts);
         Assert.Equal(5, sent.Count);
-        Assert.Equal(
-            ["publickey", "publickey", "keyboard-interactive"],
-            sent.OfType<UaRequest>().Select(r => r.MethodName)
-        );
+        Assert.Equal(["publickey", "publickey", "keyboard-interactive"], sent.OfType<UaRequest>().Select(r => r.MethodName));
         Assert.Single(sent.OfType<UaInfoResponse>());
     }
 
@@ -152,10 +152,7 @@ public class OrderedAuthenticationTests
     {
         using var auth = CreateAuth(out var sent);
         using var cts = new CancellationTokenSource();
-        var first = new TestAuthMethod(
-            _ => throw new Exceptions.SshException("first method failed"),
-            onCreate: () => cts.Cancel()
-        );
+        var first = new TestAuthMethod(_ => throw new Exceptions.SshException("first method failed"), onCreate: () => cts.Cancel());
         var second = new TestAuthMethod(username => new UaRequest(username, "ssh-connection", "password", "two"));
         IAuthMethod[] methods = [first, second];
 
@@ -179,9 +176,7 @@ public class OrderedAuthenticationTests
         await Assert.ThrowsAsync<ArgumentException>(() =>
             auth.LoginAsync("user", (IReadOnlyList<IAuthMethod>)null!, CancellationToken.None)
         );
-        await Assert.ThrowsAsync<ArgumentException>(() =>
-            auth.LoginAsync("user", Array.Empty<IAuthMethod>(), CancellationToken.None)
-        );
+        await Assert.ThrowsAsync<ArgumentException>(() => auth.LoginAsync("user", Array.Empty<IAuthMethod>(), CancellationToken.None));
         await Assert.ThrowsAsync<ArgumentException>(() =>
             auth.LoginAsync("user", new IAuthMethod[] { first, null!, last }, CancellationToken.None)
         );
@@ -346,14 +341,20 @@ public class OrderedAuthenticationTests
         }
 
         public override int Read(byte[] buffer, int offset, int count) => readStream.Read(buffer, offset, count);
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default) =>
-            readStream.ReadAsync(buffer, ct);
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default) => readStream.ReadAsync(buffer, ct);
+
         public override void Write(byte[] buffer, int offset, int count) => writeStream.Write(buffer, offset, count);
+
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default) =>
             writeStream.WriteAsync(buffer, ct);
+
         public override Task FlushAsync(CancellationToken ct) => writeStream.FlushAsync(ct);
+
         public override void Flush() => writeStream.Flush();
+
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
         public override void SetLength(long value) => throw new NotSupportedException();
 
         protected override void Dispose(bool disposing)

@@ -11,10 +11,15 @@ await client.AuthenticateAsync("user", agent, ct);
 ```csharp
 // RSA or ECDSA (P-256/P-384/P-521) in PEM or OpenSSH format.
 // Encrypted OpenSSH keys use bcrypt (1–256 rounds) and aes256-ctr.
+// Encrypted PKCS#8 accepts PBES2 or PKCS#12 3DES with bounded iteration counts.
 var pem = await File.ReadAllTextAsync("/path/to/id_ecdsa", ct);
 var key = new PrivateKeyAuth(pem); // Pass a passphrase as a second argument if encrypted.
 await client.AuthenticateAsync("user", key, ct);
 ```
+
+RSA private-key and agent keys try `rsa-sha2-512` then `rsa-sha2-256` by default, and fall
+back to the next algorithm when the server rejects a probe. Set `RsaSignatureAlgorithms` to control the
+ordered algorithms attempted, for example `new PrivateKeyAuth(pem) { RsaSignatureAlgorithms = ["rsa-sha2-256"] }`.
 
 ```csharp
 // Pair a private key with its OpenSSH user certificate.
@@ -24,6 +29,11 @@ var certifiedKey = new PrivateKeyAuth(pem, certificate);
 // For an encrypted key: new PrivateKeyAuth(pem, passphrase, certificate).
 await client.AuthenticateAsync("user", certifiedKey, ct);
 ```
+
+To let OpenSSH authorize a certificate principal mapping (for example via
+`AuthorizedPrincipalsFile` or `AuthorizedPrincipalsCommand`) instead of requiring the
+certificate to list the login name, opt in with
+`new PrivateKeyAuth(pem, certificate) { AllowServerAuthorizedCertificatePrincipal = true }`.
 
 ```csharp
 // Keyboard-interactive prompts.

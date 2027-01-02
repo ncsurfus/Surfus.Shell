@@ -49,6 +49,7 @@ namespace Surfus.Shell.Authentication
         private readonly byte[] _publicKeyBlob;
         private readonly byte[] _caPublicKeyBlob;
         private readonly bool _userCriticalOptionsSupported;
+        private readonly bool _requiresUserVerification;
 
         internal readonly record struct CertificateOption(string Name, byte[] Data);
 
@@ -86,6 +87,7 @@ namespace Surfus.Shell.Authentication
             _caPublicKeyBlob = caPublicKeyBlob;
             SignatureAlgorithm = signatureAlgorithm;
             _userCriticalOptionsSupported = ValidateUserCriticalOptions(criticalOptions);
+            _requiresUserVerification = criticalOptions.Exists(option => option.Name == "verify-required");
         }
 
         /// <summary>
@@ -256,14 +258,14 @@ namespace Surfus.Shell.Authentication
 
         /// <summary>
         /// Returns true when this is a user certificate valid for the exact user principal at the given time
-        /// and every critical option is a supported OpenSSH user option.
+        /// and every critical option is supported by the RSA/ECDSA keys used for authentication.
         /// </summary>
         public bool IsValidForUser(string username, DateTimeOffset time) =>
-            !string.IsNullOrEmpty(username) && GetUserValidationError(username, time) == null;
+            !string.IsNullOrEmpty(username) && GetUserValidationError(username, time, allowAnyPrincipal: false) == null;
 
-        internal void EnsureValidForUser(string username, DateTimeOffset time)
+        internal void EnsureValidForUser(string username, DateTimeOffset time, bool allowAnyPrincipal = false)
         {
-            var error = GetUserValidationError(username, time);
+            var error = GetUserValidationError(username, time, allowAnyPrincipal);
             if (error != null)
             {
                 throw new SshException(error);
@@ -332,7 +334,7 @@ namespace Surfus.Shell.Authentication
             return "The OpenSSH host certificate is not valid for the requested host.";
         }
 
-        private string? GetUserValidationError(string username, DateTimeOffset time)
+        private string? GetUserValidationError(string username, DateTimeOffset time, bool allowAnyPrincipal)
         {
             if (Type != OpenSshCertificateType.User)
             {
@@ -346,9 +348,21 @@ namespace Surfus.Shell.Authentication
             {
                 return "The OpenSSH user certificate contains an unsupported critical option.";
             }
+            if (_requiresUserVerification)
+            {
+                return "The OpenSSH user certificate requires user verification (verify-required), which is not supported by this key type.";
+            }
             if (Principals.Count == 0)
             {
                 return "The OpenSSH user certificate lacks a principal list.";
+            }
+            if (string.IsNullOrEmpty(username))
+            {
+                return "The requested user name is empty.";
+            }
+            if (allowAnyPrincipal)
+            {
+                return null;
             }
             foreach (var principal in Principals)
             {
