@@ -215,6 +215,8 @@ await using var proxiedClient = new SshClient(async token =>
 
 A client connects once; create a new `SshClient` to reconnect after it closes. For custom SSH extensions, `OpenChannelAsync` accepts channel open messages such as `ChannelOpenSession` or `ChannelOpenDirectTcpIp`, and channels expose streams plus request helpers.
 
+To connect to a private SSH server through a bastion with separate host-key verification and owned cleanup, see [Connecting Through a Jump Host](https://github.com/ncsurfus/Surfus.Shell/blob/master/docs/jump-host.md).
+
 ## Development
 
 Contributor setup, build and test commands, test fixture details, and benchmarks are documented in [DEVELOPMENT.md](https://github.com/ncsurfus/Surfus.Shell/blob/master/DEVELOPMENT.md).
