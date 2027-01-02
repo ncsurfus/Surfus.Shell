@@ -250,6 +250,104 @@ public class LifecycleConcurrencyTests
         await client.DisposeAsync().AsTask().WaitAsync(Timeout());
     }
 
+    [Fact]
+    public async Task Authenticate_FailsWhenClientClosesBeforeAuthenticatedStateCommit()
+    {
+        await using var server = await SshTestServer.StartAsync();
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
+        await client.ConnectAsync(Timeout());
+
+        var loginCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Func<SshAuthentication, CancellationToken, Task> authenticate = async (auth, ct) =>
+        {
+            await auth.LoginAsync("testuser", new PasswordAuth("testpass"), ct).ConfigureAwait(false);
+            loginCompleted.TrySetResult();
+            await release.Task.WaitAsync(ct).ConfigureAwait(false);
+        };
+        var method = typeof(SshClient).GetMethod("AuthenticateCoreAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var authTask = (Task)method.Invoke(client, new object[] { authenticate, "password", Timeout() })!;
+
+        await loginCompleted.Task.WaitAsync(Timeout());
+        await client.DisposeAsync().AsTask().WaitAsync(Timeout());
+        release.TrySetResult();
+
+        var exception = await Assert.ThrowsAsync<SshException>(() => authTask.WaitAsync(Timeout()));
+        Assert.Contains("disconnected", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.False(client.IsConnected);
+        Assert.Equal(SshClient.State.Closed, GetState(client));
+    }
+
+    [Fact]
+    public async Task DisposeAsync_FromHandlerOnError_IsReentrant()
+    {
+        var stream = new FakeTransportStream(Array.Empty<byte>(), endOfStreamWhenDrained: false);
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
+        AttachConnectedTransport(client, stream);
+        var handler = new DisposingOnErrorHandler(client);
+        client.RegisterMessageHandler(handler);
+
+        var dispose = Task.Run(async () => await client.DisposeAsync().AsTask());
+        await dispose.WaitAsync(Timeout());
+        await handler.ErrorDisposed.Task.WaitAsync(Timeout());
+
+        Assert.Equal(1, handler.ErrorCount);
+        Assert.Equal(SshClient.State.Closed, GetState(client));
+        Assert.True(stream.IsDisposed);
+    }
+
+    [Fact]
+    public async Task DisposeAsync_IndependentCallerWaitsForDisposingOwner()
+    {
+        var stream = new FakeTransportStream(Array.Empty<byte>(), endOfStreamWhenDrained: false);
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
+        AttachConnectedTransport(client, stream);
+        var handler = new BlockingOnErrorHandler();
+        client.RegisterMessageHandler(handler);
+
+        var owner = Task.Run(async () => await client.DisposeAsync().AsTask());
+        await handler.Entered.Task.WaitAsync(Timeout());
+        var independent = client.DisposeAsync().AsTask();
+        Assert.False(independent.IsCompleted);
+
+        handler.Release.TrySetResult();
+        await Task.WhenAll(owner, independent).WaitAsync(Timeout());
+
+        Assert.True(independent.IsCompletedSuccessfully);
+        Assert.Equal(1, handler.ErrorCount);
+    }
+
+    [Fact]
+    public async Task AsyncHandler_RequestingDisposeDuringMessage_CompletesShutdown()
+    {
+        var packet = TestPacketBuilder.BuildWirePacket(MessageType.SSH_MSG_IGNORE, Array.Empty<byte>());
+        var stream = new FakeTransportStream(packet, endOfStreamWhenDrained: false);
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
+        AttachConnectedTransport(client, stream);
+        var handler = new AsyncDisposingHandler(client);
+        client.RegisterMessageHandler(handler);
+        var readLoop = (Task)
+            typeof(SshClient).GetMethod("ReadLoopAsync", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(client, null)!;
+
+        await handler.Entered.Task.WaitAsync(Timeout());
+        SetField(client, "_readLoop", readLoop);
+        handler.Start.TrySetResult();
+        await handler.DisposeCompleted.Task.WaitAsync(Timeout());
+        await readLoop.WaitAsync(Timeout());
+
+        Assert.Equal(SshClient.State.Closed, GetState(client));
+        Assert.True(stream.IsDisposed);
+    }
+
+    private static void AttachConnectedTransport(SshClient client, FakeTransportStream stream)
+    {
+        SetField(client, "_stream", stream);
+        SetField(client, "_sshClientState", SshClient.State.Connected);
+    }
+
+    private static void SetField(SshClient client, string name, object value) =>
+        typeof(SshClient).GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(client, value);
+
     private static SshClient.State GetState(SshClient client) =>
         (SshClient.State)
             typeof(SshClient)
@@ -275,5 +373,81 @@ public class LifecycleConcurrencyTests
             MessageEvent messageEvent,
             CancellationToken cancellationToken
         ) => Task.FromResult<IClientMessage?>(null);
+    }
+
+    private sealed class DisposingOnErrorHandler : IMessageHandler
+    {
+        private readonly SshClient _client;
+        private int _errorCount;
+
+        public DisposingOnErrorHandler(SshClient client) => _client = client;
+
+        public TaskCompletionSource ErrorDisposed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int ErrorCount => Volatile.Read(ref _errorCount);
+
+        public Func<IClientMessage, CancellationToken, Task> OnSend
+        {
+            set { }
+        }
+
+        public ValueTask<bool> ProcessMessageAsync(MessageEvent messageEvent) => ValueTask.FromResult(false);
+
+        public void OnError(Exception error)
+        {
+            Interlocked.Increment(ref _errorCount);
+            _client.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            ErrorDisposed.TrySetResult();
+        }
+    }
+
+    private sealed class BlockingOnErrorHandler : IMessageHandler
+    {
+        private int _errorCount;
+
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int ErrorCount => Volatile.Read(ref _errorCount);
+
+        public Func<IClientMessage, CancellationToken, Task> OnSend
+        {
+            set { }
+        }
+
+        public ValueTask<bool> ProcessMessageAsync(MessageEvent messageEvent) => ValueTask.FromResult(false);
+
+        public void OnError(Exception error)
+        {
+            Interlocked.Increment(ref _errorCount);
+            Entered.TrySetResult();
+            Release.Task.GetAwaiter().GetResult();
+        }
+    }
+
+    private sealed class AsyncDisposingHandler : IMessageHandler
+    {
+        private readonly SshClient _client;
+
+        public AsyncDisposingHandler(SshClient client) => _client = client;
+
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Start { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource DisposeCompleted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Func<IClientMessage, CancellationToken, Task> OnSend
+        {
+            set { }
+        }
+
+        public async ValueTask<bool> ProcessMessageAsync(MessageEvent messageEvent)
+        {
+            Entered.TrySetResult();
+            await Start.Task.ConfigureAwait(false);
+            await _client.DisposeAsync().ConfigureAwait(false);
+            messageEvent.Dispose();
+            DisposeCompleted.TrySetResult();
+            return true;
+        }
+
+        public void OnError(Exception error) { }
     }
 }

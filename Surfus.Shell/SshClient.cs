@@ -157,6 +157,17 @@ namespace Surfus.Shell
         private Task? _onCloseTask;
         private static readonly AsyncLocal<bool> InCloseCallback = new();
 
+        private sealed class CallbackScope
+        {
+            public volatile bool Active;
+        }
+
+        // Disposal waits for in-flight callbacks; track them so nested disposal from those callbacks does not wait on itself.
+        private static readonly AsyncLocal<CallbackScope?> InHandlerErrorCallback = new();
+        private static readonly AsyncLocal<CallbackScope?> InReadLoopHandlerCallback = new();
+
+        private static bool IsCallbackActive(CallbackScope? scope) => scope?.Active == true;
+
         private readonly object _handlersLock = new();
         private ImmutableList<IMessageHandler> _messageHandlers = ImmutableList.Create<IMessageHandler>();
 
@@ -307,13 +318,24 @@ namespace Surfus.Shell
             {
                 return;
             }
-            foreach (var handler in reserved.Handlers)
+            var scope = new CallbackScope { Active = true };
+            var previous = InHandlerErrorCallback.Value;
+            InHandlerErrorCallback.Value = scope;
+            try
             {
-                try
+                foreach (var handler in reserved.Handlers)
                 {
-                    handler.OnError(reserved.Error);
+                    try
+                    {
+                        handler.OnError(reserved.Error);
+                    }
+                    catch { }
                 }
-                catch { }
+            }
+            finally
+            {
+                scope.Active = false;
+                InHandlerErrorCallback.Value = previous;
             }
         }
 
@@ -1025,6 +1047,11 @@ namespace Surfus.Shell
             {
                 while (true)
                 {
+                    if (Volatile.Read(ref _isDisposed) != 0)
+                    {
+                        // A handler may have disposed the client; stop before reading from released state.
+                        break;
+                    }
                     await ReadMessageAsync(_closeCts.Token).ConfigureAwait(false);
                 }
             }
@@ -1210,6 +1237,7 @@ namespace Surfus.Shell
                     telemetry.SetAuthMethod(category);
                 }
                 var authenticated = false;
+                Exception? commitError = null;
                 lock (_lifecycleLock)
                 {
                     if (Volatile.Read(ref _isDisposed) == 0 && _sshClientState == State.Connected)
@@ -1217,19 +1245,27 @@ namespace Surfus.Shell
                         _sshClientState = State.Authenticated;
                         authenticated = true;
                     }
-                }
-                if (authenticated)
-                {
-                    using (SshTelemetry.WithoutActivity(callerActivity))
+                    else
                     {
-                        StartKeepAlive();
+                        commitError =
+                            Volatile.Read(ref _fatalError)
+                            ?? _disconnectException
+                            ?? new SshException(
+                                _sshClientState == State.Error
+                                    ? $"The {nameof(SshClient)} had a fatal error."
+                                    : $"The {nameof(SshClient)} has disconnected."
+                            );
                     }
-                    telemetry.Succeed();
                 }
-                else
+                if (!authenticated)
                 {
-                    telemetry.Fail("other");
+                    throw commitError!;
                 }
+                using (SshTelemetry.WithoutActivity(callerActivity))
+                {
+                    StartKeepAlive();
+                }
+                telemetry.Succeed();
             }
             catch (Exception ex)
             {
@@ -1766,7 +1802,7 @@ namespace Surfus.Shell
                 var handlers = _messageHandlers;
                 foreach (var handler in handlers)
                 {
-                    claimed = await handler.ProcessMessageAsync(messageEvent).ConfigureAwait(false);
+                    claimed = await ProcessMessageWithScopeAsync(handler, messageEvent).ConfigureAwait(false);
                     if (claimed)
                     {
                         break;
@@ -1824,6 +1860,22 @@ namespace Surfus.Shell
             if (disconnect != null)
             {
                 throw disconnect;
+            }
+        }
+
+        private static async Task<bool> ProcessMessageWithScopeAsync(IMessageHandler handler, MessageEvent messageEvent)
+        {
+            var scope = new CallbackScope { Active = true };
+            var previous = InReadLoopHandlerCallback.Value;
+            InReadLoopHandlerCallback.Value = scope;
+            try
+            {
+                return await handler.ProcessMessageAsync(messageEvent).ConfigureAwait(false);
+            }
+            finally
+            {
+                scope.Active = false;
+                InReadLoopHandlerCallback.Value = previous;
             }
         }
 
@@ -2163,7 +2215,7 @@ namespace Surfus.Shell
             }
             if (!owner)
             {
-                if (!InCloseCallback.Value)
+                if (!InCloseCallback.Value && !IsCallbackActive(InHandlerErrorCallback.Value))
                 {
                     try
                     {
@@ -2266,7 +2318,11 @@ namespace Surfus.Shell
                 {
                     readLoop = _readLoop;
                 }
-                if (readLoop != null)
+                if (
+                    readLoop != null
+                    && !IsCallbackActive(InReadLoopHandlerCallback.Value)
+                    && !IsCallbackActive(InHandlerErrorCallback.Value)
+                )
                 {
                     try
                     {
