@@ -704,18 +704,16 @@ func runEchoShell(ch ssh.Channel, termModes []byte) {
 				if pendingCR {
 					pendingCR = false
 					if b == '\n' {
-						if !handleLine() {
-							return
-						}
+						// Swallow the LF paired with a preceding CR without executing again.
 						continue
-					}
-					if !handleLine() {
-						return
 					}
 				}
 				switch b {
 				case '\r':
 					pendingCR = true
+					if !handleLine() {
+						return
+					}
 				case '\n':
 					if !handleLine() {
 						return
@@ -726,9 +724,6 @@ func runEchoShell(ch ssh.Channel, termModes []byte) {
 			}
 		}
 		if err != nil {
-			if pendingCR {
-				handleLine()
-			}
 			return
 		}
 	}

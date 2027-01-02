@@ -20,6 +20,7 @@ internal sealed record OpenSshTools(string Sshd, string SshKeygen, string SshAge
 public sealed class OpenSshTestServer : IAsyncDisposable
 {
     private static readonly string[] RequiredTools = ["sshd", "ssh", "ssh-keygen", "ssh-agent", "ssh-add"];
+    private static readonly string[] RequiredHelpers = ["sshd-auth", "sshd-session"];
     private static readonly string[] RuntimeTools = ["sshd", "ssh-keygen", "ssh-agent", "ssh-add"];
 
     private readonly Process _process;
@@ -356,15 +357,23 @@ public sealed class OpenSshTestServer : IAsyncDisposable
             return new OpenSshTools(overridePath, keygen, agent, add);
         }
 
-        var localBin = repoRoot == null ? null : Path.Combine(repoRoot, ".tools", "openssh", "bin");
-        if (localBin != null && directoryExists(localBin))
+        if (repoRoot != null)
         {
-            var missing = RequiredTools.Where(tool => !isExecutable(Path.Combine(localBin, tool))).ToArray();
-            if (missing.Length > 0)
-                throw new InvalidOperationException(
-                    $"The OpenSSH install in {localBin} is incomplete or not executable (missing {string.Join(", ", missing)}). " +
-                    "Run `mise run install-openssh` to rebuild it.");
-            return ToolsFromDirectory(localBin);
+            var localPrefix = Path.Combine(repoRoot, ".tools", "openssh");
+            var localBin = Path.Combine(localPrefix, "bin");
+            if (directoryExists(localBin))
+            {
+                var missing = RequiredTools.Where(tool => !isExecutable(Path.Combine(localBin, tool)))
+                    .Select(tool => $"bin/{tool}")
+                    .Concat(RequiredHelpers.Where(helper => !isExecutable(Path.Combine(localPrefix, "libexec", helper)))
+                        .Select(helper => $"libexec/{helper}"))
+                    .ToArray();
+                if (missing.Length > 0)
+                    throw new InvalidOperationException(
+                        $"The OpenSSH install in {localPrefix} is incomplete or not executable (missing {string.Join(", ", missing)}). " +
+                        "Run `mise run install-openssh` to rebuild it.");
+                return ToolsFromDirectory(localBin);
+            }
         }
 
         // macOS system, Homebrew and conda builds use sandbox_init, which fails in the Kiro sandbox.
