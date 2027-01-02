@@ -29,6 +29,22 @@ await using var targetClient = await SshJumpHost.ConnectAsync(bastion, target, c
 var result = await targetClient.RunCommandAsync("hostname", cancellationToken);
 ```
 
+## Per-endpoint algorithms
+
+Each endpoint defaults to modern algorithms and may optionally configure its own `SshAlgorithms` value.
+Choose `SshAlgorithms.CreateLegacyCompatible()` only for the endpoint that requires legacy algorithms;
+the other endpoint keeps modern defaults. Host-key verification is still mandatory at both endpoints.
+
+```csharp
+var bastion = new SshJumpHostEndpoint(
+    host: "legacy-bastion.example.com",
+    port: 22,
+    hostKeyVerifier: KnownHosts.CreateCallback("legacy-bastion.example.com", 22),
+    authenticateAsync: (client, ct) => client.AuthenticateAsync("jump-user", bastionPassword, ct),
+    algorithms: SshAlgorithms.CreateLegacyCompatible()
+);
+```
+
 ## Trust requirements
 
 Both endpoints must provide their own `HostKeyVerifier`. The constructor rejects a missing verifier;
@@ -73,4 +89,6 @@ Each `ConnectAsync` call creates and owns its bastion, channel, and target until
 Pass the same cancellation token to cancel bastion connection setup, bastion authentication, direct
 channel opening, target handshake, and target authentication. Cancellation while a channel open or
 target handshake is stalled aborts it and closes the bastion and channel; no local listener or direct
-connection is attempted as a fallback.
+connection is attempted as a fallback. Authentication callback waits are bounded by that token even
+when a callback ignores it: cancellation closes the endpoint's owned transport before the callback
+resumes, and any fault the abandoned callback raises later is observed.
