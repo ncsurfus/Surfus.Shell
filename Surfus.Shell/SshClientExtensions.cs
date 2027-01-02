@@ -51,6 +51,38 @@ namespace Surfus.Shell
         }
 
         /// <summary>
+        /// Opens a session channel and starts an SSH subsystem (RFC 4254 §6.5).
+        /// Disposes the channel if starting the subsystem fails.
+        /// </summary>
+        public static async Task<SshChannel> CreateSubsystemChannelAsync(
+            this SshClient client,
+            string subsystem,
+            CancellationToken cancellationToken = default
+        )
+        {
+            ArgumentNullException.ThrowIfNull(client);
+            ArgumentException.ThrowIfNullOrWhiteSpace(subsystem);
+
+            var channel = await client.OpenChannelAsync(new ChannelOpenSession(0, 50000), cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await channel
+                    .RequestAsync(new ChannelRequestSubsystem(channel.ServerId, true, subsystem), cancellationToken)
+                    .ConfigureAwait(false);
+                return channel;
+            }
+            catch
+            {
+                try
+                {
+                    await channel.DisposeAsync().ConfigureAwait(false);
+                }
+                catch { }
+                throw;
+            }
+        }
+
+        /// <summary>
         /// Runs a command and returns its standard output, standard error, and exit status.
         /// Both output streams are read concurrently and standard input is closed immediately.
         /// </summary>
