@@ -19,4 +19,4 @@ Surfus.Shell.Tests/testserver/server_*.txt
 /reviews
 results/
 TestResults/
-Surfus.Shell.Benchmarks/BenchmarkDotNet.Artifacts/
+BenchmarkDotNet.Artifacts/

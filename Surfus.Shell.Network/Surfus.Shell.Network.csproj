@@ -10,8 +10,14 @@
     <Owners>Nathan Surfus</Owners>
     <PackageTags>C# SSH .NET Network Automation</PackageTags>
     <Title>Surfus.Shell.Network</Title>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageLicenseFile>LICENSE</PackageLicenseFile>
     <Version Condition="'$(Configuration)' == 'Debug'">$(Version)-Debug</Version>
   </PropertyGroup>
+  <ItemGroup>
+    <None Include="..\README.md" Pack="true" PackagePath="/" />
+    <None Include="..\LICENSE" Pack="true" PackagePath="/" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Surfus.Shell\Surfus.Shell.csproj" />
   </ItemGroup>
