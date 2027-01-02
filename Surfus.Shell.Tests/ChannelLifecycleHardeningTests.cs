@@ -129,9 +129,7 @@ public class ChannelLifecycleHardeningTests
         try
         {
             var stopwatch = Stopwatch.StartNew();
-            await Assert.ThrowsAsync<SshException>(() =>
-                channel.StandardInput.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5))
-            );
+            await Assert.ThrowsAsync<SshException>(() => channel.StandardInput.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
             Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(4));
         }
         finally
@@ -162,10 +160,7 @@ public class ChannelLifecycleHardeningTests
             // The local side sees EOF immediately, so the pump reaches its EOF-send teardown.
             accepted.Client.Shutdown(SocketShutdown.Send);
 
-            var method = typeof(SshClientExtensions).GetMethod(
-                "CopyLocalToRemoteAsync",
-                BindingFlags.NonPublic | BindingFlags.Static
-            )!;
+            var method = typeof(SshClientExtensions).GetMethod("CopyLocalToRemoteAsync", BindingFlags.NonPublic | BindingFlags.Static)!;
             var stopwatch = Stopwatch.StartNew();
             var task = (Task)method.Invoke(null, new object[] { network, channel, CancellationToken.None })!;
             await Assert.ThrowsAsync<SshException>(() => task.WaitAsync(TimeSpan.FromSeconds(5)));
@@ -446,7 +441,10 @@ public class ChannelLifecycleHardeningTests
             await ((IMessageHandler)channel).ProcessMessageAsync(confirmation);
 
             await WaitUntilAsync(
-                () => CollectionCount(client, "_messageHandlers") == 0 && CollectionCount(client, "_disposables") == 0,
+                () =>
+                    CollectionCount(client, "_messageHandlers") == 0
+                    && CollectionCount(client, "_disposables") == 0
+                    && stream.Writes!.Any(write => (MessageType)write[5] == MessageType.SSH_MSG_CHANNEL_CLOSE),
                 TimeSpan.FromSeconds(2)
             );
             Assert.False(channel.IsOpen);
