@@ -445,56 +445,62 @@ namespace Surfus.Shell.Yang.Generator
         {
             var quote = _text[_index];
             var quoteColumn = _source.GetColumn(_index);
-            var builder = new StringBuilder();
             Continue();
+            if (quote == '\'')
+            {
+                var builder = new StringBuilder();
+                while (_index < _text.Length)
+                {
+                    var current = _text[_index];
+                    if (current == '\'')
+                    {
+                        Continue();
+                        return builder.ToString();
+                    }
+                    builder.Append(current);
+                    Continue();
+                }
+                Error("Unterminated quoted YANG string.");
+                return builder.ToString();
+            }
+            var raw = new StringBuilder();
             while (_index < _text.Length)
             {
                 var current = _text[_index];
-                if (current == quote)
+                if (current == '"')
                 {
                     Continue();
-                    return builder.ToString();
-                }
-                if (quote == '\'')
-                {
-                    builder.Append(current);
-                    Continue();
-                    continue;
+                    return UnescapeDoubleQuoted(raw.ToString());
                 }
                 if (current == '\\')
                 {
+                    var escapeOffset = _index;
+                    raw.Append(current);
                     Continue();
                     if (_index >= _text.Length)
                     {
                         break;
                     }
                     var escaped = _text[_index];
-                    Continue();
-                    switch (escaped)
+                    if (escaped != 'n' && escaped != 't' && escaped != '"' && escaped != '\\')
                     {
-                        case 'n':
-                            builder.Append('\n');
-                            break;
-                        case 't':
-                            builder.Append('\t');
-                            break;
-                        case '"':
-                            builder.Append('"');
-                            break;
-                        case '\\':
-                            builder.Append('\\');
-                            break;
-                        default:
-                            Error($"Invalid escape sequence '\\{escaped}' in a YANG string.");
-                            break;
+                        AddDiagnostic(
+                            YangDiagnostics.Create(
+                                YangDiagnostics.SyntaxError,
+                                _source.LocationAt(escapeOffset),
+                                $"Invalid escape sequence '\\{escaped}' in a YANG string."
+                            )
+                        );
                     }
+                    raw.Append(escaped);
+                    Continue();
                     continue;
                 }
                 if (current == '\r' || current == '\n')
                 {
-                    while (builder.Length > 0 && (builder[builder.Length - 1] == ' ' || builder[builder.Length - 1] == '\t'))
+                    while (raw.Length > 0 && (raw[raw.Length - 1] == ' ' || raw[raw.Length - 1] == '\t'))
                     {
-                        builder.Length--;
+                        raw.Length--;
                     }
                     if (current == '\r')
                     {
@@ -508,30 +514,69 @@ namespace Surfus.Shell.Yang.Generator
                     {
                         Continue();
                     }
-                    builder.Append('\n');
-                    var column = 0;
-                    var targetColumn = quoteColumn + 1;
-                    while (_index < _text.Length)
+                    raw.Append('\n');
+                    var remaining = quoteColumn + 1;
+                    while (_index < _text.Length && remaining > 0)
                     {
-                        var indentChar = _text[_index];
-                        if (indentChar != ' ' && indentChar != '\t')
+                        var indent = _text[_index];
+                        if (indent == ' ')
+                        {
+                            remaining--;
+                            Continue();
+                        }
+                        else if (indent == '\t')
+                        {
+                            if (remaining >= 8)
+                            {
+                                remaining -= 8;
+                                Continue();
+                            }
+                            raw.Append(' ', 8 - remaining);
+                            remaining = 0;
+                            Continue();
+                        }
+                        else
                         {
                             break;
                         }
-                        var nextColumn = indentChar == '\t' ? ((column / 8) + 1) * 8 : column + 1;
-                        if (nextColumn > targetColumn)
-                        {
-                            break;
-                        }
-                        column = nextColumn;
-                        Continue();
                     }
                     continue;
                 }
-                builder.Append(current);
+                raw.Append(current);
                 Continue();
             }
             Error("Unterminated quoted YANG string.");
+            return UnescapeDoubleQuoted(raw.ToString());
+        }
+
+        private static string UnescapeDoubleQuoted(string raw)
+        {
+            var builder = new StringBuilder(raw.Length);
+            for (var index = 0; index < raw.Length; index++)
+            {
+                var current = raw[index];
+                if (current != '\\' || index + 1 >= raw.Length)
+                {
+                    builder.Append(current);
+                    continue;
+                }
+                var escaped = raw[++index];
+                switch (escaped)
+                {
+                    case 'n':
+                        builder.Append('\n');
+                        break;
+                    case 't':
+                        builder.Append('\t');
+                        break;
+                    case '"':
+                        builder.Append('"');
+                        break;
+                    case '\\':
+                        builder.Append('\\');
+                        break;
+                }
+            }
             return builder.ToString();
         }
 

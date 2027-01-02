@@ -110,7 +110,7 @@ namespace Surfus.Shell.Yang.Generator
         public static readonly DiagnosticDescriptor UnsupportedYangVersion = Create(
             "YANG016",
             "Unsupported YANG version",
-            "YANG version '{0}' is not supported. Supported versions are 1.0 and 1.1.",
+            "YANG version '{0}' is not supported. Supported versions are 1, 1.0, and 1.1.",
             DiagnosticSeverity.Error
         );
 
@@ -139,6 +139,13 @@ namespace Surfus.Shell.Yang.Generator
             "YANG020",
             "Unresolved YANG identity",
             "Unable to resolve YANG identity '{0}'. {1}",
+            DiagnosticSeverity.Error
+        );
+
+        public static readonly DiagnosticDescriptor UnresolvedRevision = Create(
+            "YANG021",
+            "YANG revision is not available",
+            "Requested revision '{0}' of {1} '{2}' is not available. {3}",
             DiagnosticSeverity.Error
         );
 

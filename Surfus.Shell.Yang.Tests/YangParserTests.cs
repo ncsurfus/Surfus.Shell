@@ -113,6 +113,32 @@ public class YangParserTests
     }
 
     [Fact]
+    public void Parse_MultilineDoubleQuotedString_PreservesEscapedTabBeforeLineBreak()
+    {
+        var text = "module example {\n  description \"first\\t\n               second\";\n}\n";
+        var diagnostics = new List<Diagnostic>();
+
+        var root = YangParser.Parse(text, "escaped-tab.yang", diagnostics);
+
+        Assert.NotNull(root);
+        Assert.Empty(diagnostics);
+        Assert.Equal("first\t\nsecond", root!.Children[0].Argument);
+    }
+
+    [Fact]
+    public void Parse_MultilineDoubleQuotedString_ExpandsTabAcrossIndentTrimBoundary()
+    {
+        var text = "module example {\n  description \"first\n        \tsecond\";\n}\n";
+        var diagnostics = new List<Diagnostic>();
+
+        var root = YangParser.Parse(text, "tab-indent.yang", diagnostics);
+
+        Assert.NotNull(root);
+        Assert.Empty(diagnostics);
+        Assert.Equal("first\n second", root!.Children[0].Argument);
+    }
+
+    [Fact]
     public void Parse_InvalidEscapeSequence_ReportsSyntaxError()
     {
         var diagnostics = new List<Diagnostic>();

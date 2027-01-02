@@ -164,6 +164,10 @@ namespace Surfus.Shell.Yang.Generator
                         }
                         sawVersion = true;
                         var version = child.Argument?.Trim();
+                        if (version == "1")
+                        {
+                            version = "1.0";
+                        }
                         if (version != "1.0" && version != "1.1")
                         {
                             Error(YangDiagnostics.UnsupportedYangVersion, child.Location, version ?? string.Empty);
@@ -172,6 +176,28 @@ namespace Surfus.Shell.Yang.Generator
                         else
                         {
                             input.YangVersion = version;
+                        }
+                        break;
+                    case "revision":
+                        var revision = child.Argument?.Trim();
+                        if (string.IsNullOrWhiteSpace(revision))
+                        {
+                            Error(YangDiagnostics.MissingRequiredStatement, child.Location, "revision", "a date", string.Empty);
+                            break;
+                        }
+                        if (!IsRevisionDate(revision!))
+                        {
+                            Error(
+                                YangDiagnostics.InvalidModule,
+                                child.Location,
+                                "The 'revision' argument '{0}' is not a valid YYYY-MM-DD date.",
+                                revision!
+                            );
+                            break;
+                        }
+                        if (input.Revision is null || string.CompareOrdinal(revision, input.Revision) > 0)
+                        {
+                            input.Revision = revision;
                         }
                         break;
                     case "namespace":
@@ -309,7 +335,8 @@ namespace Surfus.Shell.Yang.Generator
                 module.Units.Add(moduleFile);
 
                 var includeStack = new HashSet<YangInputFile>();
-                CollectIncludes(module, moduleFile, includeStack);
+                var visitedIncludes = new HashSet<YangInputFile>();
+                CollectIncludes(module, moduleFile, includeStack, visitedIncludes);
                 foreach (var unit in module.Units)
                 {
                     CollectUnitImports(module, unit);
@@ -354,59 +381,89 @@ namespace Surfus.Shell.Yang.Generator
             }
         }
 
-        private void CollectIncludes(YangModule module, YangInputFile unit, HashSet<YangInputFile> stack)
+        private void CollectIncludes(YangModule module, YangInputFile unit, HashSet<YangInputFile> stack, HashSet<YangInputFile> visited)
         {
-            if (!stack.Add(unit))
+            if (stack.Contains(unit))
             {
                 Error(YangDiagnostics.SubmoduleError, unit.Root.Location, "Circular include detected for submodule '{0}'.", unit.Name);
                 return;
             }
-            foreach (var includeStatement in unit.IncludeStatements)
+            if (!visited.Add(unit))
             {
-                var submoduleName = includeStatement.Argument?.Trim();
-                if (string.IsNullOrWhiteSpace(submoduleName))
-                {
-                    Error(YangDiagnostics.MissingRequiredStatement, includeStatement.Location, "include", "a submodule name", string.Empty);
-                    continue;
-                }
-                ValidateIdentifier(submoduleName!, includeStatement, "include");
-                if (!_submoduleFiles.TryGetValue(submoduleName!, out var submoduleFile))
-                {
-                    Error(YangDiagnostics.MissingInclude, includeStatement.Location, submoduleName!);
-                    continue;
-                }
-                if (submoduleFile.BelongsToModule != module.Name)
-                {
-                    Error(
-                        YangDiagnostics.SubmoduleError,
-                        includeStatement.Location,
-                        "Submodule '{0}' belongs to module '{1}', not '{2}'.",
-                        submoduleName!,
-                        submoduleFile.BelongsToModule ?? "<unknown>",
-                        module.Name
-                    );
-                    continue;
-                }
-                if (_submoduleOwners.TryGetValue(submoduleName!, out var owner) && owner != module.Name)
-                {
-                    Error(
-                        YangDiagnostics.SubmoduleError,
-                        includeStatement.Location,
-                        "Submodule '{0}' is already included by module '{1}'.",
-                        submoduleName!,
-                        owner
-                    );
-                    continue;
-                }
-                _submoduleOwners[submoduleName!] = module.Name;
-                _includedSubmodules.Add(submoduleFile);
-                if (!module.Units.Contains(submoduleFile))
-                {
-                    module.Units.Add(submoduleFile);
-                }
-                CollectIncludes(module, submoduleFile, stack);
+                return;
             }
-            stack.Remove(unit);
+            stack.Add(unit);
+            try
+            {
+                foreach (var includeStatement in unit.IncludeStatements)
+                {
+                    var submoduleName = includeStatement.Argument?.Trim();
+                    if (string.IsNullOrWhiteSpace(submoduleName))
+                    {
+                        Error(
+                            YangDiagnostics.MissingRequiredStatement,
+                            includeStatement.Location,
+                            "include",
+                            "a submodule name",
+                            string.Empty
+                        );
+                        continue;
+                    }
+                    ValidateIdentifier(submoduleName!, includeStatement, "include");
+                    var hasRevision = TryGetRevisionDate(includeStatement, "include", out var requestedRevision);
+                    if (!_submoduleFiles.TryGetValue(submoduleName!, out var submoduleFile))
+                    {
+                        Error(YangDiagnostics.MissingInclude, includeStatement.Location, submoduleName!);
+                        continue;
+                    }
+                    if (hasRevision && requestedRevision is not null && !RevisionMatches(submoduleFile, requestedRevision))
+                    {
+                        Error(
+                            YangDiagnostics.UnresolvedRevision,
+                            includeStatement.Location,
+                            requestedRevision,
+                            "submodule",
+                            submoduleName!,
+                            DescribeAvailableRevision(submoduleFile)
+                        );
+                        continue;
+                    }
+                    if (submoduleFile.BelongsToModule != module.Name)
+                    {
+                        Error(
+                            YangDiagnostics.SubmoduleError,
+                            includeStatement.Location,
+                            "Submodule '{0}' belongs to module '{1}', not '{2}'.",
+                            submoduleName!,
+                            submoduleFile.BelongsToModule ?? "<unknown>",
+                            module.Name
+                        );
+                        continue;
+                    }
+                    if (_submoduleOwners.TryGetValue(submoduleName!, out var owner) && owner != module.Name)
+                    {
+                        Error(
+                            YangDiagnostics.SubmoduleError,
+                            includeStatement.Location,
+                            "Submodule '{0}' is already included by module '{1}'.",
+                            submoduleName!,
+                            owner
+                        );
+                        continue;
+                    }
+                    _submoduleOwners[submoduleName!] = module.Name;
+                    _includedSubmodules.Add(submoduleFile);
+                    if (!module.Units.Contains(submoduleFile))
+                    {
+                        module.Units.Add(submoduleFile);
+                    }
+                    CollectIncludes(module, submoduleFile, stack, visited);
+                }
+            }
+            finally
+            {
+                stack.Remove(unit);
+            }
         }
 
         private void CollectUnitImports(YangModule module, YangInputFile unit)
@@ -457,8 +514,88 @@ namespace Surfus.Shell.Yang.Generator
                     }
                 }
                 ValidateImportStatement(importStatement);
+                var hasRevision = TryGetRevisionDate(importStatement, "import", out var requestedRevision);
+                if (hasRevision && requestedRevision is not null)
+                {
+                    if (!_moduleFiles.TryGetValue(importedName!, out var importedFile))
+                    {
+                        Error(
+                            YangDiagnostics.UnresolvedRevision,
+                            importStatement.Location,
+                            requestedRevision,
+                            "module",
+                            importedName!,
+                            "The module was not provided as a .yang AdditionalFile."
+                        );
+                    }
+                    else if (!RevisionMatches(importedFile, requestedRevision))
+                    {
+                        Error(
+                            YangDiagnostics.UnresolvedRevision,
+                            importStatement.Location,
+                            requestedRevision,
+                            "module",
+                            importedName!,
+                            DescribeAvailableRevision(importedFile)
+                        );
+                    }
+                }
             }
         }
+
+        private bool TryGetRevisionDate(YangStatement statement, string construct, out string? revisionDate)
+        {
+            revisionDate = null;
+            YangStatement? revisionStatement = null;
+            foreach (var child in statement.Children)
+            {
+                if (child.Keyword != "revision-date")
+                {
+                    continue;
+                }
+                if (revisionStatement is not null)
+                {
+                    Error(YangDiagnostics.InvalidModule, child.Location, "Duplicate 'revision-date' statement in {0}.", construct);
+                    return false;
+                }
+                revisionStatement = child;
+            }
+            if (revisionStatement is null)
+            {
+                return true;
+            }
+            var value = revisionStatement.Argument?.Trim();
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                Error(YangDiagnostics.MissingRequiredStatement, revisionStatement.Location, "revision-date", "a date", string.Empty);
+                return false;
+            }
+            if (!IsRevisionDate(value!))
+            {
+                Error(
+                    YangDiagnostics.UnresolvedRevision,
+                    revisionStatement.Location,
+                    value!,
+                    construct,
+                    statement.Argument?.Trim() ?? string.Empty,
+                    "The revision-date must use the YYYY-MM-DD format."
+                );
+                return false;
+            }
+            revisionDate = value;
+            return true;
+        }
+
+        private static bool RevisionMatches(YangInputFile file, string requestedRevision) =>
+            string.Equals(file.Revision, requestedRevision, StringComparison.Ordinal);
+
+        private static string DescribeAvailableRevision(YangInputFile file) =>
+            file.Revision is null
+                ? "The provided file declares no revision."
+                : "The provided file declares revision '" + file.Revision + "'.";
+
+        private static bool IsRevisionDate(string value) =>
+            value.Length == 10 && DateTime.TryParseExact(value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _);
 
         private void ValidateImportStatement(YangStatement importStatement)
         {
@@ -991,6 +1128,10 @@ namespace Surfus.Shell.Yang.Generator
             {
                 return;
             }
+            if (!ChargeExpansionWork(statement.Location))
+            {
+                return;
+            }
             foreach (var child in statement.Children)
             {
                 if (child.IsExtension)
@@ -1060,6 +1201,10 @@ namespace Surfus.Shell.Yang.Generator
                 var body = new List<YangStatement>();
                 foreach (var child in grouping.Statement.Children)
                 {
+                    if (!ChargeExpansionWork(child.Location))
+                    {
+                        return;
+                    }
                     if (child.IsExtension)
                     {
                         continue;
@@ -1383,10 +1528,8 @@ namespace Surfus.Shell.Yang.Generator
                 );
                 return null;
             }
-            _expandedNodeCount++;
-            if (_expandedNodeCount > MaxExpandedNodes)
+            if (!ChargeExpansionWork(statement.Location))
             {
-                ReportExpansionLimit(statement.Location);
                 return null;
             }
             _dataNodeDepth++;
@@ -1398,6 +1541,17 @@ namespace Surfus.Shell.Yang.Generator
             {
                 _dataNodeDepth--;
             }
+        }
+
+        private bool ChargeExpansionWork(Location location)
+        {
+            _expandedNodeCount++;
+            if (_expandedNodeCount > MaxExpandedNodes)
+            {
+                ReportExpansionLimit(location);
+                return false;
+            }
+            return true;
         }
 
         private void ReportExpansionLimit(Location location)

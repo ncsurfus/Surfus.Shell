@@ -68,13 +68,13 @@ Generated API surface:
 
 ### Modules and Definitions
 
-- `module` and `submodule` with `yang-version` `1.0` (default) or `1.1`.
-- `namespace`, `prefix`, `belongs-to`, `include`, and `import` with `prefix`, `revision-date`, `description`, and `reference`.
+- `module` and `submodule` with `yang-version` `1`/`1.0` (default) or `1.1`.
+- `namespace`, `prefix`, `belongs-to`, `include`, and `import` with `prefix`, `revision-date`, `description`, and `reference`. A `revision-date` on an import or include must match the latest revision declared by the supplied file; unavailable or mismatched revisions report `YANG021`, and older entries in the file revision history are not selected.
 - `typedef` and `grouping` declarations at module or submodule top level. `uses` expands groupings from the same module, an included submodule, or an imported module. Imported `typedef` and `grouping` references resolve through the defining unit's own prefixes; prefixes are scoped per module or submodule and are not leaked between units.
 - Unused typedefs and unused groupings are still validated for unsupported statements and unresolved types.
 - Typedef chains and grouping cycles are resolved; circular and excessively deep definitions report an error.
 - `organization`, `contact`, `description`, `reference`, `revision`, `feature`, `identity`, and `extension` declarations do not generate types. Identity declarations are tracked for `identityref` base validation but are not generated as C# enums; `identityref` values map to `string`.
-- Single-quoted strings are preserved literally. Multi-line double-quoted strings strip trailing whitespace before line breaks and indentation up to the opening quote column; invalid backslash escapes report `YANG001`.
+- Single-quoted strings are preserved literally. Multi-line double-quoted strings trim trailing whitespace before line breaks and leading indentation up to the opening quote column before escape substitution, treating each tab in stripped indentation as eight spaces; invalid backslash escapes report `YANG001`.
 - Inline comments, block comments, single- and double-quoted strings, quoted string escapes, and `+` string concatenation.
 
 ### Data Nodes
@@ -174,6 +174,7 @@ Extension instances on choices, cases, enum members, groupings, `uses` statement
 | `YANG018` | Error | Two modules generate the same C# namespace. |
 | `YANG019` | Error | Invalid YANG identifier or non-URI module namespace. |
 | `YANG020` | Error | Unresolved `identityref` base identity. |
+| `YANG021` | Error | Requested `revision-date` for an import or include is unavailable, malformed, or does not match the supplied file revision. |
 
 ## Explicitly Unsupported Constructs and Limitations
 
@@ -183,7 +184,7 @@ Extension instances on choices, cases, enum members, groupings, `uses` statement
 - `must`, `when`, `min-elements`, `max-elements`, `ordered-by`, `unique`, choice exclusivity, and mandatory-choice validation are not enforced; some report warnings and all are documented above.
 - `range`, `length`, and `pattern` restrictions are not validated at runtime, and restrictions are rejected when applied to an incompatible built-in type.
 - `identityref` is represented as `string`; identity declarations do not generate C# enum types, though their prefixes and existence are validated.
-- Compilation and expansion are bounded to prevent runaway input: nesting depth 128, data node depth 128, grouping depth 64, typedef depth 64, leafref chains 32, expanded schema nodes 50,000, union alternatives 128, and 1,000 reported diagnostics per run.
+- Compilation and expansion are bounded to prevent runaway input: nesting depth 128, data node depth 128, grouping depth 64, typedef depth 64, leafref chains 32, expanded schema nodes and grouping expansion work 50,000, union alternatives 128, and 1,000 reported diagnostics per run.
 - Actions nested in containers/lists emit the action payload element `<action-name>` with its input children. Calling a YANG 1.1 action through NETCONF requires the caller to place that payload at the target data path inside the NETCONF `<action>` element; the generator does not build the parent data path.
 - Defaults are metadata only. Deserialization does not fill missing defaults.
-- The generator does not emit RFC 7950 validation for all constraints, does not process `revision` history beyond parsing, and does not replace a full YANG compiler.
+- The generator does not emit RFC 7950 validation for all constraints, supports only one supplied file per module or submodule, and does not replace a full YANG compiler.
