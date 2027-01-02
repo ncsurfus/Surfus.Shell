@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Surfus.Shell.Authentication;
+using Surfus.Shell.Diagnostics;
 using Surfus.Shell.Exceptions;
 using Surfus.Shell.Messages;
 using Surfus.Shell.Messages.UserAuth;
@@ -51,8 +52,18 @@ namespace Surfus.Shell
             }
         }
 
+        internal bool CaptureAuthCategory { get; set; }
+        internal string? ValidatedAuthMethodCategory { get; private set; }
+
+        internal void ClearAuthTelemetryState()
+        {
+            CaptureAuthCategory = false;
+            ValidatedAuthMethodCategory = null;
+        }
+
         internal async Task LoginAsync(string username, IReadOnlyList<IAuthMethod> methods, CancellationToken cancellationToken)
         {
+            ValidatedAuthMethodCategory = null;
             var count = methods?.Count ?? 0;
             if (count == 0)
             {
@@ -68,6 +79,10 @@ namespace Surfus.Shell
                     throw new ArgumentException("Authentication methods must not contain null entries.", nameof(methods));
                 }
                 snapshot[i] = method;
+            }
+            if (CaptureAuthCategory)
+            {
+                ValidatedAuthMethodCategory = SshTelemetry.ClassifyAuthSnapshot(snapshot);
             }
 
             var attempt = BeginAttempt(cancellationToken);

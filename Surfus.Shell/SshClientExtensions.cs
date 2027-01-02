@@ -7,6 +7,7 @@ using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Surfus.Shell.Diagnostics;
 using Surfus.Shell.Exceptions;
 using Surfus.Shell.Messages.Channel.Open;
 using Surfus.Shell.Messages.Channel.Requests;
@@ -67,37 +68,48 @@ namespace Surfus.Shell
             ArgumentNullException.ThrowIfNull(command);
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxOutputBytes);
 
-            var sshCommand = await client.CreateCommandAsync(cancellationToken).ConfigureAwait(false);
-            using var commandCts = new CancellationTokenSource();
-            var stopLock = new object();
-            Task? disposeTask = null;
-
-            // Mark the channel closed before canceling the token so a canceled window adjustment
-            // cannot start a retry that holds the send gate past the close timeout.
-            Task Stop()
+            using var telemetry = SshTelemetry.Start(SshOperation.Command);
+            try
             {
-                lock (stopLock)
-                {
-                    if (disposeTask is null)
-                    {
-                        disposeTask = sshCommand.DisposeAsync().AsTask();
-                        commandCts.Cancel();
-                    }
-                    return disposeTask;
-                }
-            }
+                var sshCommand = await client.CreateCommandAsync(cancellationToken).ConfigureAwait(false);
+                using var commandCts = new CancellationTokenSource();
+                var stopLock = new object();
+                Task? disposeTask = null;
 
-            using var callerRegistration = cancellationToken.Register(() => _ = Stop());
-            var startTask = StartCommandAsync(sshCommand, command, Stop, commandCts.Token);
-            return await CollectCommandResultAsync(
-                    sshCommand,
-                    startTask,
-                    Stop,
-                    commandCts.Token,
-                    cancellationToken,
-                    maxOutputBytes
-                )
-                .ConfigureAwait(false);
+                // Mark the channel closed before canceling the token so a canceled window adjustment
+                // cannot start a retry that holds the send gate past the close timeout.
+                Task Stop()
+                {
+                    lock (stopLock)
+                    {
+                        if (disposeTask is null)
+                        {
+                            disposeTask = sshCommand.DisposeAsync().AsTask();
+                            commandCts.Cancel();
+                        }
+                        return disposeTask;
+                    }
+                }
+
+                using var callerRegistration = cancellationToken.Register(() => _ = Stop());
+                var startTask = StartCommandAsync(sshCommand, command, Stop, commandCts.Token);
+                var result = await CollectCommandResultAsync(
+                        sshCommand,
+                        startTask,
+                        Stop,
+                        commandCts.Token,
+                        cancellationToken,
+                        maxOutputBytes
+                    )
+                    .ConfigureAwait(false);
+                telemetry.Succeed();
+                return result;
+            }
+            catch (Exception ex)
+            {
+                telemetry.Fail(ex);
+                throw;
+            }
         }
 
         private static async Task<SshCommandResult> CollectCommandResultAsync(
