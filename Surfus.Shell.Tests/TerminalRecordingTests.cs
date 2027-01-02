@@ -1,6 +1,8 @@
 using System.IO;
 using System.Text;
 using Surfus.Shell;
+using Surfus.Shell.Messages;
+using Surfus.Shell.Messages.Channel;
 using Surfus.Shell.Messages.Channel.Requests;
 
 namespace Surfus.Shell.Tests;
@@ -85,6 +87,173 @@ public class TerminalRecordingTests
         Assert.Equal(TerminalRecordingEventType.StandardOutput, output.Type);
         Assert.Equal(80u, recording.Columns);
         Assert.Equal(24u, recording.Rows);
+    }
+
+    [Fact]
+    public async Task Recording_OutOfRangeGeometry_IsRecordedAsUnspecifiedAndFinalizes()
+    {
+        var clock = new SyntheticTimeProvider();
+        var (channel, terminal) = await TerminalRecordingTestSupport.OpenTerminalAsync(
+            new TerminalOptions { Columns = 70000, Rows = 70000 }
+        );
+        await using var terminalScope = terminal;
+        var recorder = terminal.StartRecording(new TerminalRecordingOptions { TimeProvider = clock });
+
+        TerminalRecordingTestSupport.PushOutput(channel, "ok");
+        _ = await TerminalRecordingTestSupport.ReadExactlyAsync(terminal.StandardOutput, 2);
+
+        var recording = recorder.Stop();
+
+        Assert.False(recorder.IsRecording);
+        Assert.Equal(0u, recording.Columns);
+        Assert.Equal(0u, recording.Rows);
+        Assert.Equal("ok", Encoding.UTF8.GetString(Assert.Single(recording.Events).Data.Span));
+        Assert.Same(recording, recorder.Stop());
+        recorder.Dispose();
+    }
+
+    [Fact]
+    public async Task TerminalDisposal_OutOfRangeGeometry_FinalizesRecording()
+    {
+        var clock = new SyntheticTimeProvider();
+        var (channel, terminal) = await TerminalRecordingTestSupport.OpenTerminalAsync(
+            new TerminalOptions { Columns = 70000, Rows = 70000 }
+        );
+        var recorder = terminal.StartRecording(new TerminalRecordingOptions { TimeProvider = clock });
+
+        TerminalRecordingTestSupport.PushOutput(channel, "ok");
+        _ = await TerminalRecordingTestSupport.ReadExactlyAsync(terminal.StandardOutput, 2);
+        await terminal.DisposeAsync();
+
+        Assert.False(recorder.IsRecording);
+        var recording = recorder.Stop();
+        Assert.Equal(0u, recording.Columns);
+        Assert.Equal(0u, recording.Rows);
+        Assert.Equal("ok", Encoding.UTF8.GetString(Assert.Single(recording.Events).Data.Span));
+        Assert.Same(recording, recorder.Stop());
+        recorder.Dispose();
+    }
+
+    [Fact]
+    public async Task Recording_UnspecifiedInitialGeometry_RoundTrips()
+    {
+        var clock = new SyntheticTimeProvider();
+        var (channel, terminal) = await TerminalRecordingTestSupport.OpenTerminalAsync(new TerminalOptions { Columns = 0, Rows = 0 });
+        await using var terminalScope = terminal;
+        using var recorder = terminal.StartRecording(new TerminalRecordingOptions { TimeProvider = clock });
+
+        clock.Advance(TimeSpan.FromMilliseconds(25));
+        TerminalRecordingTestSupport.PushOutput(channel, "hello");
+        Assert.Equal("hello", Encoding.UTF8.GetString(await TerminalRecordingTestSupport.ReadExactlyAsync(terminal.StandardOutput, 5)));
+        clock.Advance(TimeSpan.FromMilliseconds(75));
+        var recording = recorder.Stop();
+
+        Assert.Equal(0u, recording.Columns);
+        Assert.Equal(0u, recording.Rows);
+
+        await using var saved = new MemoryStream();
+        await recording.SaveAsync(saved);
+        saved.Position = 0;
+        var loaded = await TerminalRecording.LoadAsync(saved);
+
+        Assert.Equal(recording.TerminalType, loaded.TerminalType);
+        Assert.Equal(0u, loaded.Columns);
+        Assert.Equal(0u, loaded.Rows);
+        Assert.Equal(recording.Duration, loaded.Duration);
+        Assert.False(loaded.IsTruncated);
+        var loadedEvent = Assert.Single(loaded.Events);
+        Assert.Equal(recording.Events[0].Offset, loadedEvent.Offset);
+        Assert.Equal(TerminalRecordingEventType.StandardOutput, loadedEvent.Type);
+        Assert.Equal("hello", Encoding.UTF8.GetString(loadedEvent.Data.Span));
+    }
+
+    [Fact]
+    public async Task Recording_ResizeFinishingAfterAttach_IsRecorded()
+    {
+        var clock = new SyntheticTimeProvider();
+        var (channel, terminal) = await TerminalRecordingTestSupport.OpenTerminalAsync();
+        await using var terminalScope = terminal;
+        var resizeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseResize = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        channel.Inbox.OnSend = async (message, cancellationToken) =>
+        {
+            if (message is ChannelRequestWindowChange)
+            {
+                resizeStarted.TrySetResult();
+                await releaseResize.Task.WaitAsync(cancellationToken);
+            }
+        };
+
+        var resizeTask = terminal.SendWindowChangeAsync(120, 40, CancellationToken.None);
+        await resizeStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        using var recorder = terminal.StartRecording(new TerminalRecordingOptions { TimeProvider = clock });
+        releaseResize.SetResult();
+        await resizeTask;
+
+        var recording = recorder.Stop();
+        var resize = Assert.Single(recording.Events);
+        Assert.Equal(TerminalRecordingEventType.Resize, resize.Type);
+        Assert.Equal(120u, resize.Columns);
+        Assert.Equal(40u, resize.Rows);
+        Assert.Equal(80u, recording.Columns);
+        Assert.Equal(24u, recording.Rows);
+    }
+
+    [Fact]
+    public async Task RequestAsync_SnapshotsPtyOptionsForRequestAndRecordingMetadata()
+    {
+        var clock = new SyntheticTimeProvider();
+        var channel = await TestChannelFactory.OpenChannelAsync(peerWindow: 1024 * 1024, peerMaxPacketSize: 32000);
+        ChannelRequestPseudoTerminal? sentRequest = null;
+        channel.Inbox.OnSend = (message, cancellationToken) =>
+        {
+            if (message is ChannelRequestPseudoTerminal request)
+            {
+                sentRequest = request;
+            }
+            if (message is ChannelRequest { WantReply: true })
+            {
+                using var success = TestChannelFactory.CreateMessage(
+                    MessageType.SSH_MSG_CHANNEL_SUCCESS,
+                    TerminalRecordingTestSupport.RecipientPayload(channel.ClientId)
+                );
+                _ = ((IMessageHandler)channel).ProcessMessageAsync(success);
+            }
+            return Task.CompletedTask;
+        };
+        var options = new TerminalOptions
+        {
+            TerminalType = "xterm",
+            Columns = 80,
+            Rows = 24,
+            WidthPixels = 640,
+            HeightPixels = 480,
+            Echo = true,
+        };
+        var terminal = new SshTerminal(channel, options);
+        await using var terminalScope = terminal;
+        using var recorder = terminal.StartRecording(new TerminalRecordingOptions { TimeProvider = clock });
+
+        options.TerminalType = "vt100";
+        options.Columns = 132;
+        options.Rows = 43;
+        options.WidthPixels = 800;
+        options.HeightPixels = 600;
+        options.Echo = false;
+
+        await terminal.RequestAsync(CancellationToken.None);
+        var recording = recorder.Stop();
+
+        Assert.NotNull(sentRequest);
+        Assert.Equal("vt100", sentRequest.TermEnvironment);
+        Assert.Equal(132u, sentRequest.TerminalWidthCharacters);
+        Assert.Equal(43u, sentRequest.TerminalHeightRows);
+        Assert.Equal(800u, sentRequest.TerminalWidthPixels);
+        Assert.Equal(600u, sentRequest.TerminalHeightPixels);
+        Assert.Equal(new byte[] { 53, 0, 0, 0, 0, 0 }, sentRequest.TerminalModes.ToArray());
+        Assert.Equal("vt100", recording.TerminalType);
+        Assert.Equal(132u, recording.Columns);
+        Assert.Equal(43u, recording.Rows);
     }
 
     [Fact]

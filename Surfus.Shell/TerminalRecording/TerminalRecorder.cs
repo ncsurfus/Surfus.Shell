@@ -90,9 +90,19 @@ public sealed class TerminalRecorder : IDisposable, ITerminalEventSink
 
     void ITerminalEventSink.Initialize(string terminalType, uint columns, uint rows)
     {
-        _terminalType = terminalType;
-        _columns = columns;
-        _rows = rows;
+        // Initial recording geometry is 16-bit; out-of-range PTY values are recorded as unspecified.
+        var recordingColumns = TerminalRecordingEvent.IsValidInitialDimension(columns) ? columns : 0;
+        var recordingRows = TerminalRecordingEvent.IsValidInitialDimension(rows) ? rows : 0;
+        if (terminalType.Length > TerminalRecording.MaxTerminalTypeLength)
+        {
+            terminalType = terminalType[..TerminalRecording.MaxTerminalTypeLength];
+        }
+        lock (_gate)
+        {
+            _terminalType = terminalType;
+            _columns = recordingColumns;
+            _rows = recordingRows;
+        }
     }
 
     void ITerminalEventSink.OnOutput(ReadOnlySpan<byte> data) => RecordData(TerminalRecordingEventType.StandardOutput, data);
@@ -192,7 +202,18 @@ public sealed class TerminalRecorder : IDisposable, ITerminalEventSink
             duration = _lastOffset;
         }
 
-        _recording = new TerminalRecording(_terminalType, _columns, _rows, _events, duration, _truncated);
+        TerminalRecording recording;
+        try
+        {
+            recording = new TerminalRecording(_terminalType, _columns, _rows, _events, duration, _truncated);
+        }
+        catch (Exception)
+        {
+            // Finalization must not throw or leave the recorder permanently unfinalized.
+            _truncated = true;
+            recording = new TerminalRecording(string.Empty, 0, 0, Array.Empty<TerminalRecordingEvent>(), TimeSpan.Zero, true);
+        }
+        _recording = recording;
         _isRecording = false;
         _finalized = true;
     }

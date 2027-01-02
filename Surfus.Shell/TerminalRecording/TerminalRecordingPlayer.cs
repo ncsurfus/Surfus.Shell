@@ -17,8 +17,9 @@ namespace Surfus.Shell;
 /// </remarks>
 public sealed class TerminalRecordingPlayer
 {
-    // Task.Delay accepts at most this much delay per call; longer gaps are split and rechecked against the clock.
+    // Timers accept at most this much delay per call; longer gaps are split and rechecked against the clock.
     private static readonly TimeSpan MaxDelay = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+    private static readonly TimeSpan MinimumTimerDelay = TimeSpan.FromMilliseconds(1);
 
     private readonly TerminalRecording _recording;
     private readonly TimeProvider _timeProvider;
@@ -44,17 +45,25 @@ public sealed class TerminalRecordingPlayer
         cancellationToken.ThrowIfCancellationRequested();
 
         var startTimestamp = _timeProvider.GetTimestamp();
+        // TimeProvider.System timers truncate sub-millisecond due times to zero; remember any provider that wakes early.
+        var useMinimumTimerDelay = ReferenceEquals(_timeProvider, TimeProvider.System);
         foreach (var recordingEvent in _recording.Events)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            await WaitUntilOffsetAsync(startTimestamp, recordingEvent.Offset, cancellationToken).ConfigureAwait(false);
+            useMinimumTimerDelay = await WaitUntilOffsetAsync(
+                    startTimestamp,
+                    recordingEvent.Offset,
+                    useMinimumTimerDelay,
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             await target.WriteAsync(recordingEvent, cancellationToken).ConfigureAwait(false);
         }
 
         // Preserve trailing idle time so replay wall-clock length matches the recording duration.
         cancellationToken.ThrowIfCancellationRequested();
-        await WaitUntilOffsetAsync(startTimestamp, _recording.Duration, cancellationToken).ConfigureAwait(false);
+        _ = await WaitUntilOffsetAsync(startTimestamp, _recording.Duration, useMinimumTimerDelay, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -68,7 +77,12 @@ public sealed class TerminalRecordingPlayer
         return PlayAsync(new StreamReplayTarget(output), cancellationToken);
     }
 
-    private async Task WaitUntilOffsetAsync(long startTimestamp, TimeSpan targetOffset, CancellationToken cancellationToken)
+    private async Task<bool> WaitUntilOffsetAsync(
+        long startTimestamp,
+        TimeSpan targetOffset,
+        bool useMinimumTimerDelay,
+        CancellationToken cancellationToken
+    )
     {
         while (true)
         {
@@ -77,11 +91,33 @@ public sealed class TerminalRecordingPlayer
             var remaining = targetOffset - elapsed;
             if (remaining <= TimeSpan.Zero)
             {
-                return;
+                return useMinimumTimerDelay;
             }
             var delay = remaining > MaxDelay ? MaxDelay : remaining;
-            await Task.Delay(delay, _timeProvider, cancellationToken).ConfigureAwait(false);
+            var timerDelay = useMinimumTimerDelay && delay < MinimumTimerDelay ? MinimumTimerDelay : delay;
+            await WaitForTimerAsync(timerDelay, cancellationToken).ConfigureAwait(false);
+            if (!useMinimumTimerDelay && timerDelay < MinimumTimerDelay)
+            {
+                var elapsedAfterWait = _timeProvider.GetElapsedTime(startTimestamp);
+                if (elapsedAfterWait - elapsed < timerDelay)
+                {
+                    useMinimumTimerDelay = true;
+                }
+            }
         }
+    }
+
+    // Task.Delay rounds positive sub-millisecond delays to a synchronous zero-delay loop, so wait on the provider timer directly.
+    private async Task WaitForTimerAsync(TimeSpan delay, CancellationToken cancellationToken)
+    {
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var timer = _timeProvider.CreateTimer(
+            static state => ((TaskCompletionSource)state!).TrySetResult(),
+            completion,
+            delay,
+            Timeout.InfiniteTimeSpan
+        );
+        await completion.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private sealed class StreamReplayTarget : ITerminalReplayTarget

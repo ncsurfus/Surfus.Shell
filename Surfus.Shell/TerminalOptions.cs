@@ -20,12 +20,12 @@ namespace Surfus.Shell
         public string TerminalType { get; set; } = "xterm";
 
         /// <summary>
-        /// Terminal width in columns. Defaults to 80.
+        /// Terminal width in columns; 0 means unspecified. Defaults to 80.
         /// </summary>
         public uint Columns { get; set; } = 80;
 
         /// <summary>
-        /// Terminal height in rows. Defaults to 24.
+        /// Terminal height in rows; 0 means unspecified. Defaults to 24.
         /// </summary>
         public uint Rows { get; set; } = 24;
 

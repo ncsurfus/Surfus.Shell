@@ -11,12 +11,32 @@ internal sealed class SyntheticTimeProvider : TimeProvider
 {
     private readonly object _gate = new();
     private readonly List<SyntheticTimer> _timers = new();
+    private readonly List<TimeSpan> _requestedDelays = new();
+    private readonly bool _truncateToMilliseconds;
+    private readonly bool _fireZeroTimersImmediately;
     private long _timestamp;
     private long _nextTimerId;
     private int _timersCreated;
     private TaskCompletionSource _timerSignal = CreateSignal();
 
+    internal SyntheticTimeProvider(bool truncateToMilliseconds = false, bool fireZeroTimersImmediately = false)
+    {
+        _truncateToMilliseconds = truncateToMilliseconds;
+        _fireZeroTimersImmediately = fireZeroTimersImmediately;
+    }
+
     public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+    internal IReadOnlyList<TimeSpan> RequestedDelays
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _requestedDelays.ToArray();
+            }
+        }
+    }
 
     public override long GetTimestamp()
     {
@@ -42,21 +62,42 @@ internal sealed class SyntheticTimeProvider : TimeProvider
             throw new NotSupportedException("Synthetic timers support one-shot timers only.");
         }
 
+        var effectiveDueTime = dueTime;
+        if (_truncateToMilliseconds && dueTime != Timeout.InfiniteTimeSpan)
+        {
+            effectiveDueTime = TimeSpan.FromMilliseconds(Math.Floor(dueTime.TotalMilliseconds));
+        }
+
+        SyntheticTimer timer;
+        SyntheticTimer? timerToFire = null;
         lock (_gate)
         {
+            if (dueTime != Timeout.InfiniteTimeSpan)
+            {
+                _requestedDelays.Add(dueTime);
+            }
             var id = ++_nextTimerId;
-            var dueTicks = dueTime == Timeout.InfiniteTimeSpan ? long.MaxValue : _timestamp + Math.Max(0, dueTime.Ticks);
-            var timer = new SyntheticTimer(this, id, callback, state, dueTicks);
+            var dueTicks = effectiveDueTime == Timeout.InfiniteTimeSpan ? long.MaxValue : _timestamp + Math.Max(0, effectiveDueTime.Ticks);
+            timer = new SyntheticTimer(this, id, callback, state, dueTicks);
             if (dueTicks != long.MaxValue)
             {
-                _timers.Add(timer);
+                if (_fireZeroTimersImmediately && dueTicks <= _timestamp)
+                {
+                    timer.MarkFired();
+                    timerToFire = timer;
+                }
+                else
+                {
+                    _timers.Add(timer);
+                }
             }
             _timersCreated++;
             var signal = _timerSignal;
             _timerSignal = CreateSignal();
             signal.TrySetResult();
-            return timer;
         }
+        timerToFire?.Fire();
+        return timer;
     }
 
     public void Advance(TimeSpan delta)
