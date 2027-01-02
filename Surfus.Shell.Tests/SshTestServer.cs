@@ -62,7 +62,8 @@ public sealed class SshTestServer : IAsyncDisposable
         string? authorizedKeyPath = null,
         string? originatorLogPath = null,
         string keepAliveMode = "reply",
-        bool requireCode = false
+        bool requireCode = false,
+        string? directTcpIpGateDir = null
     )
     {
         var serverPath = FindServerBinary();
@@ -115,6 +116,11 @@ public sealed class SshTestServer : IAsyncDisposable
         {
             psi.ArgumentList.Add("--originator-log");
             psi.ArgumentList.Add(originatorLogPath);
+        }
+        if (directTcpIpGateDir != null)
+        {
+            psi.ArgumentList.Add("--direct-tcpip-gate-dir");
+            psi.ArgumentList.Add(directTcpIpGateDir);
         }
 
         var process = Process.Start(psi) ?? throw new Exception("Failed to start test SSH server");

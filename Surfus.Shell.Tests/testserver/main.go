@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -42,6 +43,7 @@ func main() {
 	requireCode := flag.Bool("require-code", false, "require a keyboard-interactive code after public key authentication")
 	originatorLog := flag.String("originator-log", "", "path to append direct-tcpip originator address and port")
 	keepAliveMode := flag.String("keepalive-mode", "reply", "global keepalive handling: reply or ignore")
+	directTcpIpGateDir := flag.String("direct-tcpip-gate-dir", "", "directory used to gate direct-tcpip channel acceptance")
 	flag.Parse()
 
 	signer := generateHostKey(*hostKeyType)
@@ -156,11 +158,11 @@ func main() {
 				continue
 			}
 		}
-		go handleConn(conn, config, *shellMode, *originatorLog, *keepAliveMode)
+		go handleConn(conn, config, *shellMode, *originatorLog, *keepAliveMode, *directTcpIpGateDir)
 	}
 }
 
-func handleConn(conn net.Conn, config *ssh.ServerConfig, shellMode string, originatorLog string, keepAliveMode string) {
+func handleConn(conn net.Conn, config *ssh.ServerConfig, shellMode string, originatorLog string, keepAliveMode string, directTcpIpGateDir string) {
 	defer conn.Close()
 
 	sshConn, chans, reqs, err := ssh.NewServerConn(conn, config)
@@ -181,7 +183,7 @@ func handleConn(conn net.Conn, config *ssh.ServerConfig, shellMode string, origi
 			}
 			go handleSession(channel, requests, shellMode)
 		case "direct-tcpip":
-			go handleDirectTcpIp(newChannel, originatorLog)
+			go handleDirectTcpIp(newChannel, originatorLog, directTcpIpGateDir)
 		default:
 			newChannel.Reject(ssh.UnknownChannelType, "unknown channel type")
 		}
@@ -338,7 +340,7 @@ func parsePtyModes(payload []byte) []byte {
 
 // --- Direct TCP/IP forwarding: connects to the requested host:port ---
 
-func handleDirectTcpIp(newChannel ssh.NewChannel, originatorLog string) {
+func handleDirectTcpIp(newChannel ssh.NewChannel, originatorLog string, gateDir string) {
 	// Parse the direct-tcpip payload: host(string), port(uint32), originator(string), originatorPort(uint32)
 	type directTcpIpMsg struct {
 		Host           string
@@ -355,6 +357,18 @@ func handleDirectTcpIp(newChannel ssh.NewChannel, originatorLog string) {
 		if f, err := os.OpenFile(originatorLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644); err == nil {
 			fmt.Fprintf(f, "ORIGINATOR:%s:%d\n", msg.OriginatorIP, msg.OriginatorPort)
 			f.Close()
+		}
+	}
+
+	if gateDir != "" {
+		_ = os.MkdirAll(gateDir, 0755)
+		_ = os.WriteFile(filepath.Join(gateDir, "open-requested"), []byte("requested\n"), 0644)
+		release := filepath.Join(gateDir, "release")
+		for {
+			if _, err := os.Stat(release); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
 	}
 

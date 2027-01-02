@@ -469,7 +469,7 @@ namespace Surfus.Shell
         private bool IsReadyToAuthenticate =>
             !_disconnectReceived && Volatile.Read(ref _isDisposed) == 0 && _sshClientState == State.Connected;
 
-        private bool IsAuthenticated =>
+        internal bool IsAuthenticated =>
             !_disconnectReceived && Volatile.Read(ref _isDisposed) == 0 && _sshClientState == State.Authenticated;
 
         /// <summary>
