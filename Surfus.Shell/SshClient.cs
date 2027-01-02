@@ -193,6 +193,7 @@ namespace Surfus.Shell
             {
                 channel.ReplyDispatcher = _requestReplies;
                 channel.Inbox.OnSendWithWriteCancellation = WriteMessageWithWriteCancellationAsync;
+                channel.OnAbandonedOpenCleanupExpired = Close;
             }
             bool alreadyNotified;
             Exception? notifiedError;
@@ -1891,20 +1892,22 @@ namespace Surfus.Shell
         internal Task WriteMessageWithWriteCancellationAsync(
             IClientMessage message,
             CancellationToken cancellationToken,
-            CancellationToken writeCancellationToken
-        ) => WriteMessageCoreAsync(message, cancellationToken, writeCancellationToken);
+            CancellationToken writeCancellationToken,
+            Action? onTransportWritten
+        ) => WriteMessageCoreAsync(message, cancellationToken, writeCancellationToken, onTransportWritten);
 
         private Task WriteMessageCoreAsync(
             IClientMessage message,
             CancellationToken cancellationToken,
-            CancellationToken writeCancellationToken
+            CancellationToken writeCancellationToken,
+            Action? onTransportWritten = null
         )
         {
             if (message is not Messages.GlobalRequest && message.Type == MessageType.SSH_MSG_GLOBAL_REQUEST)
             {
                 return WriteCustomGlobalRequestAsync(message, cancellationToken, writeCancellationToken);
             }
-            return WriteMessageRawAsync(message, cancellationToken, writeCancellationToken);
+            return WriteMessageRawAsync(message, cancellationToken, writeCancellationToken, onTransportWritten);
         }
 
         private async Task WriteCustomGlobalRequestAsync(
@@ -1957,7 +1960,8 @@ namespace Surfus.Shell
         private async Task WriteMessageRawAsync(
             IClientMessage message,
             CancellationToken cancellationToken,
-            CancellationToken writeCancellationToken
+            CancellationToken writeCancellationToken,
+            Action? onTransportWritten = null
         )
         {
             if (message is NewKeysComplete complete)
@@ -2048,6 +2052,17 @@ namespace Surfus.Shell
                     await _stream!
                         .WriteAsync(sshPacket.Buffer.AsMemory(sshPacket.Offset, writeLength), writeCancellationToken)
                         .ConfigureAwait(false);
+                    if (onTransportWritten != null)
+                    {
+                        try
+                        {
+                            onTransportWritten();
+                        }
+                        catch
+                        {
+                            // Observation must not fail an already-written transport packet.
+                        }
+                    }
                     await _stream.FlushAsync(writeCancellationToken).ConfigureAwait(false);
                     ConnectionInfo.OutboundPacketSequence =
                         ConnectionInfo.OutboundPacketSequence != uint.MaxValue ? ConnectionInfo.OutboundPacketSequence + 1 : 0;

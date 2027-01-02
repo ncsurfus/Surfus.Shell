@@ -26,7 +26,7 @@ namespace Surfus.Shell
         }
 
         private Func<IClientMessage, CancellationToken, Task>? _onSend;
-        private Func<IClientMessage, CancellationToken, CancellationToken, Task>? _onSendWithWriteCancellation;
+        private Func<IClientMessage, CancellationToken, CancellationToken, Action?, Task>? _onSendWithWriteCancellation;
 
         internal Func<IClientMessage, CancellationToken, Task>? OnSend
         {
@@ -38,7 +38,7 @@ namespace Surfus.Shell
             }
         }
 
-        internal Func<IClientMessage, CancellationToken, CancellationToken, Task>? OnSendWithWriteCancellation
+        internal Func<IClientMessage, CancellationToken, CancellationToken, Action?, Task>? OnSendWithWriteCancellation
         {
             get => _onSendWithWriteCancellation;
             set => _onSendWithWriteCancellation = value;
@@ -131,21 +131,27 @@ namespace Surfus.Shell
         internal Task SendAsync(IClientMessage message, CancellationToken cancellationToken) =>
             SendAsync(message, cancellationToken, cancellationToken);
 
+        internal Task SendAsync(IClientMessage message, CancellationToken cancellationToken, CancellationToken writeCancellationToken) =>
+            SendAsync(message, cancellationToken, writeCancellationToken, null);
+
         internal Task SendAsync(
             IClientMessage message,
             CancellationToken cancellationToken,
-            CancellationToken writeCancellationToken
+            CancellationToken writeCancellationToken,
+            Action? onTransportWritten
         )
         {
             if (_onSendWithWriteCancellation != null)
             {
-                return _onSendWithWriteCancellation(message, cancellationToken, writeCancellationToken);
+                return _onSendWithWriteCancellation(message, cancellationToken, writeCancellationToken, onTransportWritten);
             }
             if (_onSend == null)
             {
                 throw new InvalidOperationException("No send handler registered on this inbox.");
             }
-            return _onSend(message, cancellationToken);
+            var sendTask = _onSend(message, cancellationToken);
+            onTransportWritten?.Invoke();
+            return sendTask;
         }
 
         internal void Drain()
