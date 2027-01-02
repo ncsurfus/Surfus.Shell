@@ -192,7 +192,9 @@ namespace Surfus.Shell.Yang.Generator
         public bool Presence { get; set; }
         public List<string> Keys { get; } = new();
         public string? KeyStatement { get; set; }
+        public Dictionary<string, string>? KeyPrefixes { get; set; }
         public Location KeyLocation { get; set; } = Location.None;
+        public YangOperationModel? Operation { get; set; }
         public YangTypeInfo? Type { get; set; }
         public bool Mandatory { get; set; }
         public string? Default { get; set; }
