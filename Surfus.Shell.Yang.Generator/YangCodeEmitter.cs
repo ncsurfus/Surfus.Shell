@@ -392,7 +392,7 @@ namespace Surfus.Shell.Yang.Generator
                 operation.CSharpName,
                 operation.Kind == YangOperationKind.Notification ? YangOperationDirection.None : YangOperationDirection.Input
             );
-            if (operation.HasOutput && operation.OutputCSharpName is not null)
+            if (operation.OutputCSharpName is not null)
             {
                 WriteLine(string.Empty);
                 EmitOperationClass(module, operation, operation.OutputChildren, operation.OutputCSharpName, YangOperationDirection.Output);

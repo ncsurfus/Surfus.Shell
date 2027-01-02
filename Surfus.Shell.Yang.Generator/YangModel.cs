@@ -116,7 +116,6 @@ namespace Surfus.Shell.Yang.Generator
         public YangUnionDefinition? Union { get; set; }
         public bool IsLeafRefPending { get; set; }
         public string? LeafRefPath { get; set; }
-        public YangScope? LeafRefScope { get; set; }
         public Dictionary<string, string>? LeafRefPrefixes { get; set; }
         public string? TypeName { get; set; }
         public string? Default { get; set; }
@@ -204,7 +203,6 @@ namespace Surfus.Shell.Yang.Generator
         public string? Default { get; set; }
         public string? Units { get; set; }
         public string? LeafRefPath { get; set; }
-        public YangScope? LeafRefScope { get; set; }
         public Dictionary<string, string>? LeafRefPrefixes { get; set; }
         public Location LeafRefLocation { get; set; } = Location.None;
         public string? IdentityBase { get; set; }
@@ -226,7 +224,6 @@ namespace Surfus.Shell.Yang.Generator
         public List<YangExtensionInstance> Extensions { get; } = new();
         public List<YangSchemaNode> InputChildren { get; } = new();
         public List<YangSchemaNode> OutputChildren { get; } = new();
-        public bool HasOutput { get; set; }
         public YangSchemaNode InputOwner { get; set; } = null!;
         public YangSchemaNode? OutputOwner { get; set; }
         public string CSharpName { get; set; } = string.Empty;

@@ -1521,6 +1521,74 @@ public class YangGeneratorTests
         );
         var stateRun = YangGeneratorTestHost.Run("Example.Generated", ("state.yang", stateKey));
         Assert.Contains(stateRun.GeneratorDiagnostics, diagnostic => diagnostic.Id == "YANG009");
+
+        var malformedKeys = new Dictionary<string, string>
+        {
+            [":name"] = "The key prefix '' is not a valid YANG identifier.",
+            ["ex:name:extra"] = "A key identifier can contain at most one ':' prefix separator.",
+            ["name:"] = "The key name '' is not a valid YANG identifier.",
+            ["bad@name"] = "The key name 'bad@name' is not a valid YANG identifier.",
+        };
+        foreach (var entry in malformedKeys)
+        {
+            var malformed = Module("list item { key \"" + entry.Key + "\"; leaf name { type string; } }");
+            var malformedRun = YangGeneratorTestHost.Run("Example.Generated", ("malformed.yang", malformed));
+            Assert.Contains(
+                malformedRun.GeneratorDiagnostics,
+                diagnostic => diagnostic.Id == "YANG009" && diagnostic.GetMessage().Contains(entry.Value)
+            );
+            Assert.DoesNotContain(malformedRun.GeneratorDiagnostics, diagnostic => diagnostic.GetMessage().Contains("leafref"));
+        }
+    }
+
+    [Fact]
+    public void Generate_ListKeyIdentifiers_AcceptBoundaryFormsAndSubmodulePrefix()
+    {
+        var boundary = Module(
+            """
+            list hyphen-list {
+              key "item-name";
+              leaf item-name { type string; }
+            }
+            list dotted-list {
+              key "item.name";
+              leaf item.name { type string; }
+            }
+            list underscore-list {
+              key "_item_name";
+              leaf _item_name { type string; }
+            }
+            """
+        );
+        var boundaryRun = YangGeneratorTestHost.Run("Example.Generated", ("boundary.yang", boundary));
+        Assert.Empty(boundaryRun.GeneratorDiagnostics);
+        YangGeneratorTestHost.AssertCompiles(boundaryRun);
+        Assert.Contains("YangListKeysAttribute(\"item-name\")", boundaryRun.GeneratedSource);
+        Assert.Contains("YangListKeysAttribute(\"item.name\")", boundaryRun.GeneratedSource);
+        Assert.Contains("YangListKeysAttribute(\"_item_name\")", boundaryRun.GeneratedSource);
+
+        var parent = """
+            module parent {
+              yang-version 1.1;
+              namespace "urn:example:parent";
+              prefix p;
+              include details;
+            }
+            """;
+        var submodule = """
+            submodule details {
+              yang-version 1.1;
+              belongs-to parent { prefix p; }
+              list item {
+                key "p:name";
+                leaf name { type string; }
+              }
+            }
+            """;
+        var subRun = YangGeneratorTestHost.Run("Example.Generated", ("parent.yang", parent), ("details.yang", submodule));
+        Assert.Empty(subRun.GeneratorDiagnostics);
+        YangGeneratorTestHost.AssertCompiles(subRun);
+        Assert.Contains("YangListKeysAttribute(\"name\")", subRun.GeneratedSource);
     }
 
     [Fact]
@@ -1578,6 +1646,37 @@ public class YangGeneratorTests
 
         var overflow = YangGeneratorTestHost.Run("Example.Generated", ("overflow.yang", UnionModule(127)));
         Assert.Contains(overflow.GeneratorDiagnostics, diagnostic => diagnostic.Id == "YANG011" && diagnostic.GetMessage().Contains("128"));
+    }
+
+    [Fact]
+    public void Generate_UnionMemberLimit_ReportsBeforeInvalidOrEmptyExtraMembers()
+    {
+        var fullUnion = new System.Text.StringBuilder();
+        for (var i = 0; i < 128; i++)
+        {
+            fullUnion.Append("type uint8; ");
+        }
+
+        var exact = YangGeneratorTestHost.Run(
+            "Example.Generated",
+            ("exact.yang", Module("leaf value { type union { " + fullUnion + "} }"))
+        );
+        Assert.Empty(exact.GeneratorDiagnostics);
+        YangGeneratorTestHost.AssertCompiles(exact);
+
+        foreach (var extraMember in new[] { "type union {}", "type leafref { path \"../other\"; }", "type empty;", "type string;" })
+        {
+            var yang = Module("leaf other { type string; } leaf value { type union { " + fullUnion + extraMember + " } }");
+            var run = YangGeneratorTestHost.Run("Example.Generated", ("overflow.yang", yang));
+            Assert.Contains(run.GeneratorDiagnostics, diagnostic => diagnostic.Id == "YANG011" && diagnostic.GetMessage().Contains("128"));
+        }
+
+        var emptyNested = Module("leaf value { type union { type uint8; type union {}; } }");
+        var emptyNestedRun = YangGeneratorTestHost.Run("Example.Generated", ("nested.yang", emptyNested));
+        Assert.Contains(
+            emptyNestedRun.GeneratorDiagnostics,
+            diagnostic => diagnostic.Id == "YANG012" && diagnostic.GetMessage().Contains("at least one type statement")
+        );
     }
 
     [Fact]

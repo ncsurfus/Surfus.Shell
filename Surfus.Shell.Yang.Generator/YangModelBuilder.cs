@@ -978,7 +978,7 @@ namespace Surfus.Shell.Yang.Generator
                     var keyIdentifier in list.KeyStatement.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
                 )
                 {
-                    if (!TryParsePathSegment(keyIdentifier, out var prefix, out var keyName, out var keyError))
+                    if (!TryParseKeyIdentifier(keyIdentifier, out var prefix, out var keyName, out var keyError))
                     {
                         Error(
                             YangDiagnostics.InvalidKey,
@@ -1077,6 +1077,35 @@ namespace Surfus.Shell.Yang.Generator
                     list.Name
                 );
             }
+        }
+
+        private static bool TryParseKeyIdentifier(string identifier, out string? prefix, out string name, out string error)
+        {
+            prefix = null;
+            name = identifier;
+            error = string.Empty;
+            var colon = identifier.IndexOf(':');
+            if (colon >= 0)
+            {
+                if (identifier.IndexOf(':', colon + 1) >= 0)
+                {
+                    error = "A key identifier can contain at most one ':' prefix separator.";
+                    return false;
+                }
+                prefix = identifier.Substring(0, colon);
+                name = identifier.Substring(colon + 1);
+                if (!IsValidYangIdentifier(prefix))
+                {
+                    error = "The key prefix '" + prefix + "' is not a valid YANG identifier.";
+                    return false;
+                }
+            }
+            if (!IsValidYangIdentifier(name))
+            {
+                error = "The key name '" + name + "' is not a valid YANG identifier.";
+                return false;
+            }
+            return true;
         }
 
         private sealed class ChildrenContext
@@ -2058,7 +2087,6 @@ namespace Surfus.Shell.Yang.Generator
                     if (node.Type.IsLeafRefPending)
                     {
                         node.LeafRefPath = node.Type.LeafRefPath;
-                        node.LeafRefScope = node.Type.LeafRefScope;
                         node.LeafRefPrefixes = node.Type.LeafRefPrefixes;
                         node.LeafRefLocation = typeStatements.Count > 0 ? typeStatements[0].Location : statement.Location;
                     }
@@ -2214,10 +2242,6 @@ namespace Surfus.Shell.Yang.Generator
                 : kind == YangOperationKind.Action ? "Action"
                 : "Notification";
             operation.CSharpName = Naming.ToPascalCase(name!) + suffix;
-            if (kind != YangOperationKind.Notification)
-            {
-                operation.OutputCSharpName = operation.CSharpName + "Output";
-            }
 
             var notificationBody = new List<YangStatement>();
             var sawInput = false;
@@ -2308,7 +2332,6 @@ namespace Surfus.Shell.Yang.Generator
                         else
                         {
                             sawOutput = true;
-                            operation.HasOutput = true;
                             operation.OutputOwner = BuildOperationOwner(
                                 operation,
                                 child,
@@ -2336,6 +2359,11 @@ namespace Surfus.Shell.Yang.Generator
                         }
                         break;
                 }
+            }
+
+            if (sawOutput)
+            {
+                operation.OutputCSharpName = operation.CSharpName + "Output";
             }
 
             if (kind == YangOperationKind.Notification)
@@ -2573,7 +2601,6 @@ namespace Surfus.Shell.Yang.Generator
                 Union = source.Union,
                 IsLeafRefPending = source.IsLeafRefPending,
                 LeafRefPath = source.LeafRefPath,
-                LeafRefScope = source.LeafRefScope,
                 LeafRefPrefixes = source.LeafRefPrefixes,
                 TypeName = typeName,
                 Default = source.Default,
@@ -2725,7 +2752,7 @@ namespace Surfus.Shell.Yang.Generator
                     typeInfo = ParseUnion(typeStatement, typeName, namingRoot, moduleLevel, scope, prefixes, targetModule);
                     return true;
                 case "leafref":
-                    typeInfo = ParseLeafRef(typeStatement, typeName, scope, prefixes);
+                    typeInfo = ParseLeafRef(typeStatement, typeName, prefixes);
                     return true;
                 case "identityref":
                     typeInfo = ParseIdentityRef(typeStatement, typeName, scope, prefixes);
@@ -3205,7 +3232,7 @@ namespace Surfus.Shell.Yang.Generator
             return typeInfo;
         }
 
-        private void ParseUnionMembers(
+        private bool ParseUnionMembers(
             List<YangStatement> memberStatements,
             YangUnionDefinition unionDefinition,
             YangScope scope,
@@ -3218,15 +3245,9 @@ namespace Surfus.Shell.Yang.Generator
         {
             foreach (var memberStatement in memberStatements)
             {
-                if (unionDefinition.Alternatives.Count >= MaxUnionAlternatives)
+                if (ReportUnionLimitIfReached(unionDefinition, memberStatement.Location))
                 {
-                    Error(
-                        YangDiagnostics.UnsupportedType,
-                        memberStatement.Location,
-                        "union",
-                        "A union may contain at most " + MaxUnionAlternatives.ToString(CultureInfo.InvariantCulture) + " alternatives."
-                    );
-                    return;
+                    return false;
                 }
                 var memberArgument = memberStatement.Argument?.Trim();
                 if (string.IsNullOrWhiteSpace(memberArgument))
@@ -3264,16 +3285,33 @@ namespace Surfus.Shell.Yang.Generator
                             "Unsupported substatement in a nested union type."
                         );
                     }
-                    ParseUnionMembers(
-                        memberStatement.ChildrenNamed("type").ToList(),
-                        unionDefinition,
-                        scope,
-                        prefixes,
-                        namingRoot,
-                        moduleLevel,
-                        targetModule,
-                        ref alternativeIndex
-                    );
+                    var nestedMembers = memberStatement.ChildrenNamed("type").ToList();
+                    if (nestedMembers.Count == 0)
+                    {
+                        Error(
+                            YangDiagnostics.MissingRequiredStatement,
+                            memberStatement.Location,
+                            "union",
+                            "at least one type statement",
+                            string.Empty
+                        );
+                        continue;
+                    }
+                    if (
+                        !ParseUnionMembers(
+                            nestedMembers,
+                            unionDefinition,
+                            scope,
+                            prefixes,
+                            namingRoot,
+                            moduleLevel,
+                            targetModule,
+                            ref alternativeIndex
+                        )
+                    )
+                    {
+                        return false;
+                    }
                     continue;
                 }
 
@@ -3300,19 +3338,10 @@ namespace Surfus.Shell.Yang.Generator
                 {
                     foreach (var nestedAlternative in memberType.Union.Alternatives)
                     {
-                        if (unionDefinition.Alternatives.Count >= MaxUnionAlternatives)
+                        if (!TryAddUnionAlternative(unionDefinition, nestedAlternative, moduleLevel, memberStatement.Location))
                         {
-                            Error(
-                                YangDiagnostics.UnsupportedType,
-                                memberStatement.Location,
-                                "union",
-                                "A union may contain at most "
-                                    + MaxUnionAlternatives.ToString(CultureInfo.InvariantCulture)
-                                    + " alternatives."
-                            );
-                            return;
+                            return false;
                         }
-                        AddUnionAlternative(unionDefinition, nestedAlternative, moduleLevel);
                     }
                     continue;
                 }
@@ -3351,15 +3380,39 @@ namespace Surfus.Shell.Yang.Generator
                     );
                     continue;
                 }
-                AddUnionAlternative(unionDefinition, memberType, moduleLevel);
+                if (!TryAddUnionAlternative(unionDefinition, memberType, moduleLevel, memberStatement.Location))
+                {
+                    return false;
+                }
             }
+            return true;
         }
 
-        private static void AddUnionAlternative(YangUnionDefinition unionDefinition, YangTypeInfo alternative, bool moduleLevel)
+        private bool ReportUnionLimitIfReached(YangUnionDefinition unionDefinition, Location location)
         {
-            if (unionDefinition.Alternatives.Count >= MaxUnionAlternatives)
+            if (unionDefinition.Alternatives.Count < MaxUnionAlternatives)
             {
-                return;
+                return false;
+            }
+            Error(
+                YangDiagnostics.UnsupportedType,
+                location,
+                "union",
+                "A union may contain at most " + MaxUnionAlternatives.ToString(CultureInfo.InvariantCulture) + " alternatives."
+            );
+            return true;
+        }
+
+        private bool TryAddUnionAlternative(
+            YangUnionDefinition unionDefinition,
+            YangTypeInfo alternative,
+            bool moduleLevel,
+            Location location
+        )
+        {
+            if (ReportUnionLimitIfReached(unionDefinition, location))
+            {
+                return false;
             }
             unionDefinition.Alternatives.Add(alternative);
             if (
@@ -3371,14 +3424,10 @@ namespace Surfus.Shell.Yang.Generator
             {
                 unionDefinition.InlineEnums.Add(alternative.Enum);
             }
+            return true;
         }
 
-        private YangTypeInfo ParseLeafRef(
-            YangStatement typeStatement,
-            string typeName,
-            YangScope scope,
-            Dictionary<string, string> prefixes
-        )
+        private YangTypeInfo ParseLeafRef(YangStatement typeStatement, string typeName, Dictionary<string, string> prefixes)
         {
             var pathStatement = typeStatement.Child("path");
             string? path = null;
@@ -3425,7 +3474,6 @@ namespace Surfus.Shell.Yang.Generator
                 ScalarCSharpType = "string",
                 IsLeafRefPending = path is not null,
                 LeafRefPath = path,
-                LeafRefScope = scope,
                 LeafRefPrefixes = prefixes,
                 TypeName = typeName,
             };
@@ -4111,7 +4159,7 @@ namespace Surfus.Shell.Yang.Generator
                 foreach (var operation in module.Operations)
                 {
                     AddGeneratedTypeName(namespaceNames, operation.CSharpName, operation.Location, "operation type");
-                    if (operation.HasOutput && operation.OutputCSharpName is not null)
+                    if (operation.OutputCSharpName is not null)
                     {
                         AddGeneratedTypeName(namespaceNames, operation.OutputCSharpName, operation.Location, "operation output type");
                     }
@@ -4158,7 +4206,7 @@ namespace Surfus.Shell.Yang.Generator
             {
                 ValidateClassTree(child);
             }
-            if (operation.HasOutput && operation.OutputCSharpName is not null)
+            if (operation.OutputCSharpName is not null)
             {
                 ValidateClassMembers(
                     operation.OutputChildren,
@@ -4207,7 +4255,7 @@ namespace Surfus.Shell.Yang.Generator
                 foreach (var operation in operations)
                 {
                     AddMember(members, operation.CSharpName, operation.Location);
-                    if (operation.HasOutput && operation.OutputCSharpName is not null)
+                    if (operation.OutputCSharpName is not null)
                     {
                         AddMember(members, operation.OutputCSharpName, operation.Location);
                     }
