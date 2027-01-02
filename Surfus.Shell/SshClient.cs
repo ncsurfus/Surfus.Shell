@@ -96,23 +96,33 @@ namespace Surfus.Shell
         private TaskCompletionSource _abandonedGlobalRequestsCleared = CreateCompletedSignal();
         private CancellationTokenSource? _abandonedGlobalRequestsTimeout;
         private int _abandonedGlobalRequestCount;
+        private int _pendingAbandonedCleanups;
+        private int _pendingManagedGlobalRequests;
+        private int _unsettledRemoteForwardOperations;
+        private int _requiresClientRetirement;
 
         private sealed class PendingGlobalRequest
         {
             public PendingGlobalRequest(
                 TaskCompletionSource<GlobalRequestReply>? reply,
                 Action<GlobalRequestReply>? onReply,
-                Action<GlobalRequestReply>? onAbandonedReply
+                Func<GlobalRequestReply, Task?>? onAbandonedReply,
+                Action? onAbandoned,
+                bool isKeepAliveProbe
             )
             {
                 Reply = reply;
                 OnReply = onReply;
                 OnAbandonedReply = onAbandonedReply;
+                OnAbandoned = onAbandoned;
+                IsKeepAliveProbe = isKeepAliveProbe;
             }
 
             public TaskCompletionSource<GlobalRequestReply>? Reply { get; }
             public Action<GlobalRequestReply>? OnReply { get; }
-            public Action<GlobalRequestReply>? OnAbandonedReply { get; }
+            public Func<GlobalRequestReply, Task?>? OnAbandonedReply { get; }
+            public Action? OnAbandoned { get; }
+            public bool IsKeepAliveProbe { get; }
             public bool Abandoned { get; set; }
             public LinkedListNode<PendingGlobalRequest>? Node { get; set; }
         }
@@ -618,6 +628,10 @@ namespace Surfus.Shell
                         return true;
                     }
                 }
+                if (Volatile.Read(ref _unsettledRemoteForwardOperations) > 0 || Volatile.Read(ref _requiresClientRetirement) != 0)
+                {
+                    return true;
+                }
                 lock (_handlersLock)
                 {
                     foreach (var handler in _messageHandlers)
@@ -686,6 +700,17 @@ namespace Surfus.Shell
                 catch { }
                 RemoveListener(listener);
             }
+        }
+
+        internal void EnterRemoteForwardOperation() => Interlocked.Increment(ref _unsettledRemoteForwardOperations);
+
+        internal void LeaveRemoteForwardOperation(bool cleanupConfirmed)
+        {
+            if (!cleanupConfirmed)
+            {
+                Interlocked.Exchange(ref _requiresClientRetirement, 1);
+            }
+            Interlocked.Decrement(ref _unsettledRemoteForwardOperations);
         }
 
         /// <summary>
@@ -808,10 +833,13 @@ namespace Surfus.Shell
         /// <see cref="HostKeyCallback"/> must be set before connecting because the stream has no implicit host identity.
         /// </summary>
         public SshClient(Stream stream)
+            : this(stream, requestReplySendTimeout: null) { }
+
+        internal SshClient(Stream stream, TimeSpan? requestReplySendTimeout)
         {
             ArgumentNullException.ThrowIfNull(stream);
             _streamFactory = _ => Task.FromResult<(Stream, Func<ValueTask>?)>((stream, null));
-            _requestReplies = new RequestReplyDispatcher(_closeCts.Token, PoisonConnection);
+            _requestReplies = new RequestReplyDispatcher(_closeCts.Token, PoisonConnection, sendTimeout: requestReplySendTimeout);
             ConnectionInfo = new SshConnectionInfo();
         }
 
@@ -1269,14 +1297,16 @@ namespace Surfus.Shell
                 SshKeepAlive? keepAlive = null;
                 keepAlive = new SshKeepAlive(
                     options,
-                    (message, stopToken) =>
+                    (message, stopToken, onSendOrdered) =>
                         SendGlobalRequestCoreAsync(
                             (GlobalRequest)message,
                             wantsReply: ((GlobalRequest)message).WantReply,
                             waitForReply: false,
                             stopToken,
                             _closeCts.Token,
-                            _ => keepAlive?.OnReply()
+                            onReply: _ => keepAlive?.OnReply(),
+                            keepAliveProbe: true,
+                            onSendOrdered: onSendOrdered
                         ),
                     PoisonConnection,
                     _closeCts.Token
@@ -1319,8 +1349,9 @@ namespace Surfus.Shell
             GlobalRequest request,
             CancellationToken cancellationToken,
             Action<GlobalRequestReply>? onReply = null,
-            Action<GlobalRequestReply>? onAbandonedReply = null,
-            bool waitForAbandoned = true
+            Func<GlobalRequestReply, Task?>? onAbandonedReply = null,
+            bool waitForAbandoned = true,
+            Action? onAbandoned = null
         ) =>
             SendGlobalRequestCoreAsync(
                 request,
@@ -1330,7 +1361,25 @@ namespace Surfus.Shell
                 _closeCts.Token,
                 onReply,
                 onAbandonedReply,
-                waitForAbandoned
+                waitForAbandoned,
+                onAbandoned
+            );
+
+        // Cleanup requests keep waiting for the send gate across recoverable stalls but bound the reply wait.
+        internal Task<GlobalRequestReply> SendCleanupGlobalRequestAsync(
+            GlobalRequest request,
+            TimeSpan replyTimeout,
+            Action? onSendOrdered = null
+        ) =>
+            SendGlobalRequestCoreAsync(
+                request,
+                wantsReply: true,
+                waitForReply: true,
+                _closeCts.Token,
+                _closeCts.Token,
+                waitForAbandoned: false,
+                replyTimeout: replyTimeout,
+                onSendOrdered: onSendOrdered
             );
 
         private async Task<GlobalRequestReply> SendGlobalRequestCoreAsync(
@@ -1340,8 +1389,12 @@ namespace Surfus.Shell
             CancellationToken cancellationToken,
             CancellationToken writeCancellationToken,
             Action<GlobalRequestReply>? onReply = null,
-            Action<GlobalRequestReply>? onAbandonedReply = null,
-            bool waitForAbandoned = true
+            Func<GlobalRequestReply, Task?>? onAbandonedReply = null,
+            bool waitForAbandoned = true,
+            Action? onAbandoned = null,
+            TimeSpan? replyTimeout = null,
+            bool keepAliveProbe = false,
+            Action? onSendOrdered = null
         )
         {
             if (waitForReply && !IsAuthenticated)
@@ -1375,15 +1428,19 @@ namespace Surfus.Shell
                         }
                         if (barrier == null && wantsReply)
                         {
-                            if (_pendingGlobalRequests.Count >= MaxPendingGlobalRequests)
+                            if (!keepAliveProbe && _pendingManagedGlobalRequests >= MaxPendingGlobalRequests)
                             {
                                 throw new SshException("Too many pending global requests.");
                             }
                             var reply = waitForReply
                                 ? new TaskCompletionSource<GlobalRequestReply>(TaskCreationOptions.RunContinuationsAsynchronously)
                                 : null;
-                            entry = new PendingGlobalRequest(reply, onReply, onAbandonedReply);
+                            entry = new PendingGlobalRequest(reply, onReply, onAbandonedReply, onAbandoned, keepAliveProbe);
                             entry.Node = _pendingGlobalRequests.AddLast(entry);
+                            if (!keepAliveProbe)
+                            {
+                                _pendingManagedGlobalRequests++;
+                            }
                         }
                     }
 
@@ -1391,6 +1448,7 @@ namespace Surfus.Shell
                     {
                         try
                         {
+                            onSendOrdered?.Invoke();
                             // Caller cancellation stops pre-write checks but never aborts a committed shared write.
                             await WriteMessageRawAsync(message, cancellationToken, writeCancellationToken).ConfigureAwait(false);
                         }
@@ -1420,43 +1478,69 @@ namespace Surfus.Shell
             {
                 return default;
             }
+
+            CancellationTokenSource? replyTimeoutCts = null;
+            var replyToken = cancellationToken;
+            if (replyTimeout is { } timeout)
+            {
+                replyTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                replyTimeoutCts.CancelAfter(timeout);
+                replyToken = replyTimeoutCts.Token;
+            }
             try
             {
-                return await entry.Reply.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                if (!TryAbandonPendingGlobalRequest(entry))
+                try
                 {
-                    // The reply was already dequeued; keep waiting instead of dropping it.
-                    return await entry.Reply.Task.ConfigureAwait(false);
+                    return await entry.Reply.Task.WaitAsync(replyToken).ConfigureAwait(false);
                 }
-                throw;
+                catch (OperationCanceledException) when (replyToken.IsCancellationRequested)
+                {
+                    if (!TryAbandonPendingGlobalRequest(entry))
+                    {
+                        // The reply was already dequeued; keep waiting instead of dropping it.
+                        return await entry.Reply.Task.ConfigureAwait(false);
+                    }
+                    throw;
+                }
+            }
+            finally
+            {
+                replyTimeoutCts?.Dispose();
             }
         }
 
         private bool TryAbandonPendingGlobalRequest(PendingGlobalRequest entry)
         {
             CancellationTokenSource? timeout = null;
+            Action? onAbandoned;
             lock (_pendingGlobalRequestsLock)
             {
-                if (entry.Node?.List == null)
+                if (entry.Node?.List == null || entry.Abandoned)
                 {
                     return false;
                 }
-                entry.Abandoned = true;
-                entry.Reply?.TrySetCanceled();
-                if (_abandonedGlobalRequestCount++ == 0)
+                if (_abandonedGlobalRequestsCleared.Task.IsCompleted)
                 {
                     _abandonedGlobalRequestsCleared = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                }
+                if (_abandonedGlobalRequestCount++ == 0 && _abandonedGlobalRequestsTimeout == null)
+                {
                     timeout = new CancellationTokenSource();
                     _abandonedGlobalRequestsTimeout = timeout;
                 }
+                entry.Abandoned = true;
+                entry.Reply?.TrySetCanceled();
+                onAbandoned = entry.OnAbandoned;
             }
             if (timeout != null)
             {
                 _ = FailAbandonedGlobalRequestsAfterTimeoutAsync(timeout);
             }
+            try
+            {
+                onAbandoned?.Invoke();
+            }
+            catch { }
             return true;
         }
 
@@ -1474,7 +1558,10 @@ namespace Surfus.Shell
             var shouldFail = false;
             lock (_pendingGlobalRequestsLock)
             {
-                if (ReferenceEquals(_abandonedGlobalRequestsTimeout, timeout) && _abandonedGlobalRequestCount > 0)
+                if (
+                    ReferenceEquals(_abandonedGlobalRequestsTimeout, timeout)
+                    && (_abandonedGlobalRequestCount > 0 || _pendingAbandonedCleanups > 0)
+                )
                 {
                     _abandonedGlobalRequestsTimeout = null;
                     shouldFail = true;
@@ -1494,6 +1581,10 @@ namespace Surfus.Shell
                 if (entry.Node?.List != null)
                 {
                     _pendingGlobalRequests.Remove(entry.Node);
+                    if (!entry.IsKeepAliveProbe && _pendingManagedGlobalRequests > 0)
+                    {
+                        _pendingManagedGlobalRequests--;
+                    }
                 }
             }
         }
@@ -1502,19 +1593,20 @@ namespace Surfus.Shell
         {
             PendingGlobalRequest? entry = null;
             var wasAbandoned = false;
-            TaskCompletionSource? clearedSignal = null;
             lock (_pendingGlobalRequestsLock)
             {
                 if (_pendingGlobalRequests.First != null)
                 {
                     entry = _pendingGlobalRequests.First.Value;
                     _pendingGlobalRequests.RemoveFirst();
-                    wasAbandoned = entry.Abandoned;
-                    if (wasAbandoned && _abandonedGlobalRequestCount > 0 && --_abandonedGlobalRequestCount == 0)
+                    if (!entry.IsKeepAliveProbe && _pendingManagedGlobalRequests > 0)
                     {
-                        _abandonedGlobalRequestsTimeout?.Cancel();
-                        _abandonedGlobalRequestsTimeout = null;
-                        clearedSignal = _abandonedGlobalRequestsCleared;
+                        _pendingManagedGlobalRequests--;
+                    }
+                    wasAbandoned = entry.Abandoned;
+                    if (wasAbandoned && _abandonedGlobalRequestCount > 0)
+                    {
+                        _abandonedGlobalRequestCount--;
                     }
                 }
             }
@@ -1524,14 +1616,55 @@ namespace Surfus.Shell
             }
 
             var reply = new GlobalRequestReply(type == MessageType.SSH_MSG_REQUEST_SUCCESS, payload.ToArray());
+            Task? cleanupTask = null;
             try
             {
-                (wasAbandoned ? entry.OnAbandonedReply : entry.OnReply)?.Invoke(reply);
+                if (wasAbandoned)
+                {
+                    cleanupTask = entry.OnAbandonedReply?.Invoke(reply);
+                }
+                else
+                {
+                    entry.OnReply?.Invoke(reply);
+                }
             }
             catch { }
             entry.Reply?.TrySetResult(reply);
-            // Cleanup scheduled by the abandoned callback must enqueue before blocked requests resume.
-            clearedSignal?.TrySetResult();
+            if (cleanupTask != null)
+            {
+                lock (_pendingGlobalRequestsLock)
+                {
+                    _pendingAbandonedCleanups++;
+                }
+                _ = CompleteAbandonedCleanupAsync(cleanupTask);
+            }
+            lock (_pendingGlobalRequestsLock)
+            {
+                SignalAbandonedBarrierIfClearLocked();
+            }
+        }
+
+        private async Task CompleteAbandonedCleanupAsync(Task cleanupTask)
+        {
+            await TaskHelpers.ObserveAsync(cleanupTask).ConfigureAwait(false);
+            lock (_pendingGlobalRequestsLock)
+            {
+                if (_pendingAbandonedCleanups > 0)
+                {
+                    _pendingAbandonedCleanups--;
+                }
+                SignalAbandonedBarrierIfClearLocked();
+            }
+        }
+
+        private void SignalAbandonedBarrierIfClearLocked()
+        {
+            if (_abandonedGlobalRequestCount == 0 && _pendingAbandonedCleanups == 0)
+            {
+                _abandonedGlobalRequestsTimeout?.Cancel();
+                _abandonedGlobalRequestsTimeout = null;
+                _abandonedGlobalRequestsCleared.TrySetResult();
+            }
         }
 
         private void FailPendingGlobalRequests(Exception error)
@@ -1544,6 +1677,7 @@ namespace Surfus.Shell
                     entries.Add(_pendingGlobalRequests.First.Value);
                     _pendingGlobalRequests.RemoveFirst();
                 }
+                _pendingManagedGlobalRequests = 0;
                 _abandonedGlobalRequestCount = 0;
                 _abandonedGlobalRequestsTimeout?.Cancel();
                 _abandonedGlobalRequestsTimeout = null;

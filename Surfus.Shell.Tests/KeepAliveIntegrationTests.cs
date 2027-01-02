@@ -59,6 +59,38 @@ public class KeepAliveIntegrationTests
     }
 
     [Fact]
+    public async Task AbandonedForwardCleanup_DoesNotConsumeKeepAliveDeadlineOrBlockCommands()
+    {
+        var logPath = Path.Combine(Path.GetTempPath(), $"surfus-keepalive-forward-{Guid.NewGuid():N}.log");
+        try
+        {
+            await using var server = await SshTestServer.StartAsync(tcpipForwardMode: "delayed-reply", tcpipForwardLogPath: logPath);
+            await using var client = new SshClient("127.0.0.1", (ushort)server.Port)
+            {
+                HostKeyCallback = server.HostKeyVerifier,
+                KeepAlive = new KeepAliveOptions(TimeSpan.FromMilliseconds(100), countMax: 1),
+            };
+            await client.ConnectAsync(Timeout());
+            await client.AuthenticateAsync(User, Pass, Timeout());
+
+            using var cts = new CancellationTokenSource();
+            var forwardTask = client.ForwardRemotePortAsync(0, "127.0.0.1", 8080, cts.Token);
+            await WaitForLogLineAsync(logPath, line => line.StartsWith("TCPIP_FORWARD:127.0.0.1:0", StringComparison.Ordinal));
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => forwardTask.WaitAsync(Timeout(3)));
+
+            await WaitForLogLineAsync(logPath, line => line.StartsWith("CANCEL_TCPIP_FORWARD_OK:", StringComparison.Ordinal));
+            var output = await RunEchoAsync(client, "echo keepalive_after_cleanup");
+            Assert.Contains("keepalive_after_cleanup", output);
+            Assert.True(client.IsConnected);
+        }
+        finally
+        {
+            File.Delete(logPath);
+        }
+    }
+
+    [Fact]
     public async Task UnresponsiveServer_FailsWithTimeoutAfterCountMaxProbes()
     {
         await using var server = await SshTestServer.StartAsync(keepAliveMode: "ignore");
@@ -128,6 +160,27 @@ public class KeepAliveIntegrationTests
         await client.AuthenticateAsync(User, Pass, Timeout());
         Assert.True(await server.WaitForKeepAliveCountAsync(1, TimeSpan.FromSeconds(2)));
         Assert.True(client.IsConnected);
+    }
+
+    private static async Task WaitForLogLineAsync(string path, Func<string, bool> predicate)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (true)
+        {
+            if (File.Exists(path))
+            {
+                var content = await File.ReadAllTextAsync(path);
+                if (content.Split('\n').Any(predicate))
+                {
+                    return;
+                }
+            }
+            if (DateTime.UtcNow >= deadline)
+            {
+                throw new TimeoutException("Expected test server log line was not written.");
+            }
+            await Task.Delay(20);
+        }
     }
 
     private static async Task<string> RunEchoAsync(SshClient client, string commandText)

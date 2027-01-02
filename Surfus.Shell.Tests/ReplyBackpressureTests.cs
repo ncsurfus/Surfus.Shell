@@ -12,8 +12,7 @@ namespace Surfus.Shell.Tests;
 
 public class ReplyBackpressureTests
 {
-    private static CancellationToken Timeout(int seconds = 5) =>
-        new CancellationTokenSource(TimeSpan.FromSeconds(seconds)).Token;
+    private static CancellationToken Timeout(int seconds = 5) => new CancellationTokenSource(TimeSpan.FromSeconds(seconds)).Token;
 
     [Fact]
     public async Task RequestReplyDispatcher_ShutdownDropsQueuedRepliesAndRejectsNewWork()
@@ -46,11 +45,82 @@ public class ReplyBackpressureTests
         Assert.False(dispatcher.TryEnqueue(_ => Task.CompletedTask));
         Assert.Equal(0, Volatile.Read(ref executed));
 
-        var queue = (Channel<Func<CancellationToken, Task>>)
-            typeof(RequestReplyDispatcher)
-                .GetField("_queue", BindingFlags.NonPublic | BindingFlags.Instance)!
-                .GetValue(dispatcher)!;
+        var queue =
+            (Channel<Func<CancellationToken, Task>>)
+                typeof(RequestReplyDispatcher).GetField("_queue", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(dispatcher)!;
         Assert.False(queue.Reader.TryRead(out _));
+    }
+
+    [Fact]
+    public async Task RequestReplyDispatcher_TimeoutWaitsForOutstandingSendWithoutAdvancing()
+    {
+        var failure = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sendStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSend = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondExecuted = 0;
+        var dispatcher = new RequestReplyDispatcher(
+            CancellationToken.None,
+            error => failure.TrySetResult(error),
+            capacity: 4,
+            sendTimeout: TimeSpan.FromMilliseconds(100)
+        );
+        Assert.True(
+            dispatcher.TryEnqueue(async _ =>
+            {
+                sendStarted.TrySetResult();
+                await releaseSend.Task.ConfigureAwait(false);
+            })
+        );
+        Assert.True(
+            dispatcher.TryEnqueue(_ =>
+            {
+                Interlocked.Increment(ref secondExecuted);
+                return Task.CompletedTask;
+            })
+        );
+        await sendStarted.Task.WaitAsync(Timeout());
+
+        var error = await failure.Task.WaitAsync(Timeout(2));
+        var timeout = Assert.IsType<SshException>(error);
+        Assert.Contains("Timed out while sending a request reply", timeout.Message);
+        await Task.Delay(100);
+        Assert.False(dispatcher.Completion.IsCompleted);
+
+        releaseSend.TrySetResult();
+        await dispatcher.Completion.WaitAsync(Timeout(2));
+        Assert.Equal(0, Volatile.Read(ref secondExecuted));
+    }
+
+    [Fact]
+    public async Task ClientReplyWriteOnDisposalOnlyStream_TimesOutAndClosesTransport()
+    {
+        var stream = new DisposalOnlyWriteStream();
+        var client = new SshClient(stream, TimeSpan.FromMilliseconds(150)) { HostKeyCallback = TestHostKeys.AcceptAny };
+        SetField(client, "_stream", stream);
+        SetField(client, "_sshClientState", SshClient.State.Connected);
+        var handler = new MarkerHandler();
+        client.RegisterMessageHandler(handler);
+        var readLoop = StartReadLoop(client);
+        try
+        {
+            stream.Feed(
+                TestPacketBuilder.BuildWirePacket(
+                    MessageType.SSH_MSG_GLOBAL_REQUEST,
+                    TestPacketBuilder.BuildGlobalRequestPayload("keepalive@openssh.com", true)
+                )
+            );
+            var error = await handler.Error.Task.WaitAsync(Timeout(3));
+            var ex = Assert.IsType<SshException>(error);
+            Assert.Contains("Timed out while sending a request reply.", ex.Message);
+            Assert.True(stream.IsDisposed);
+            Assert.False(client.IsConnected);
+            await readLoop.WaitAsync(Timeout(3));
+            Assert.Equal(1, stream.WriteAttempts);
+        }
+        finally
+        {
+            await client.DisposeAsync().AsTask().WaitAsync(Timeout());
+        }
     }
 
     [Fact]
@@ -87,10 +157,7 @@ public class ReplyBackpressureTests
             await WaitUntilAsync(() => stream.SnapshotWrites().Count >= requestCount, TimeSpan.FromSeconds(2));
             var writes = stream.SnapshotWrites();
             Assert.Equal(requestCount, writes.Count);
-            Assert.All(
-                writes,
-                write => Assert.Equal((byte)MessageType.SSH_MSG_REQUEST_FAILURE, write[5])
-            );
+            Assert.All(writes, write => Assert.Equal((byte)MessageType.SSH_MSG_REQUEST_FAILURE, write[5]));
             Assert.False(readLoop.IsCompleted);
         }
         finally
@@ -341,16 +408,18 @@ public class ReplyBackpressureTests
         SetField(
             client,
             "_onCloseAsync",
-            (Func<ValueTask>)(() =>
-            {
-                try
+            (Func<ValueTask>)(
+                () =>
                 {
-                    readTask.GetAwaiter().GetResult();
+                    try
+                    {
+                        readTask.GetAwaiter().GetResult();
+                    }
+                    catch { }
+                    closeCompleted.TrySetResult();
+                    return ValueTask.CompletedTask;
                 }
-                catch { }
-                closeCompleted.TrySetResult();
-                return ValueTask.CompletedTask;
-            })
+            )
         );
         stream.ClearWrites();
         stream.BlockWrites();
@@ -389,16 +458,18 @@ public class ReplyBackpressureTests
         SetField(
             client,
             "_onCloseAsync",
-            (Func<ValueTask>)(() =>
-            {
-                try
+            (Func<ValueTask>)(
+                () =>
                 {
-                    readTask.GetAwaiter().GetResult();
+                    try
+                    {
+                        readTask.GetAwaiter().GetResult();
+                    }
+                    catch { }
+                    closeCompleted.TrySetResult();
+                    return ValueTask.CompletedTask;
                 }
-                catch { }
-                closeCompleted.TrySetResult();
-                return ValueTask.CompletedTask;
-            })
+            )
         );
         stream.ClearWrites();
         stream.BlockWrites();
@@ -432,20 +503,14 @@ public class ReplyBackpressureTests
         BinaryPrimitives.WriteUInt32BigEndian(payload.AsSpan(4), 7);
         BinaryPrimitives.WriteUInt32BigEndian(payload.AsSpan(8), 65536);
         BinaryPrimitives.WriteUInt32BigEndian(payload.AsSpan(12), 32000);
-        using var confirmation = TestChannelFactory.CreateMessage(
-            MessageType.SSH_MSG_CHANNEL_OPEN_CONFIRMATION,
-            payload
-        );
+        using var confirmation = TestChannelFactory.CreateMessage(MessageType.SSH_MSG_CHANNEL_OPEN_CONFIRMATION, payload);
         await ((IMessageHandler)channel).ProcessMessageAsync(confirmation);
         await openTask.WaitAsync(Timeout());
         return channel;
     }
 
     private static Task StartReadLoop(SshClient client) =>
-        (Task)
-            typeof(SshClient)
-                .GetMethod("ReadLoopAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
-                .Invoke(client, null)!;
+        (Task)typeof(SshClient).GetMethod("ReadLoopAsync", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(client, null)!;
 
     private static void SetField(SshClient client, string name, object value) =>
         typeof(SshClient).GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(client, value);
@@ -530,6 +595,117 @@ public class ReplyBackpressureTests
                 SendAttemptCompleted = true;
             }
             Error.TrySetResult(error);
+        }
+    }
+
+    private sealed class DisposalOnlyWriteStream : Stream
+    {
+        private readonly object _gate = new();
+        private readonly Queue<byte[]> _incoming = new();
+        private readonly TaskCompletionSource _disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private TaskCompletionSource? _dataAvailable;
+        private byte[]? _current;
+        private int _offset;
+        private int _writeAttempts;
+        private int _isDisposed;
+
+        public bool IsDisposed => Volatile.Read(ref _isDisposed) != 0;
+
+        public int WriteAttempts => Volatile.Read(ref _writeAttempts);
+
+        public void Feed(byte[] bytes)
+        {
+            TaskCompletionSource? signal;
+            lock (_gate)
+            {
+                _incoming.Enqueue(bytes);
+                signal = _dataAvailable;
+                _dataAvailable = null;
+            }
+            signal?.TrySetResult();
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            while (true)
+            {
+                Task wait;
+                lock (_gate)
+                {
+                    if (Volatile.Read(ref _isDisposed) != 0)
+                    {
+                        throw new ObjectDisposedException(nameof(DisposalOnlyWriteStream));
+                    }
+                    if (_current == null && _incoming.Count > 0)
+                    {
+                        _current = _incoming.Dequeue();
+                        _offset = 0;
+                    }
+                    if (_current != null)
+                    {
+                        var count = Math.Min(buffer.Length, _current.Length - _offset);
+                        _current.AsSpan(_offset, count).CopyTo(buffer.Span);
+                        _offset += count;
+                        if (_offset == _current.Length)
+                        {
+                            _current = null;
+                        }
+                        return count;
+                    }
+                    _dataAvailable ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    wait = _dataAvailable.Task;
+                }
+                await wait.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _writeAttempts);
+            return new ValueTask(BlockWriteAsync());
+        }
+
+        private async Task BlockWriteAsync()
+        {
+            await _disposed.Task.ConfigureAwait(false);
+        }
+
+        public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public override void Flush() { }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && Interlocked.Exchange(ref _isDisposed, 1) == 0)
+            {
+                TaskCompletionSource? signal;
+                lock (_gate)
+                {
+                    signal = _dataAvailable;
+                    _dataAvailable = null;
+                }
+                signal?.TrySetException(new ObjectDisposedException(nameof(DisposalOnlyWriteStream)));
+                _disposed.TrySetException(new ObjectDisposedException(nameof(DisposalOnlyWriteStream)));
+            }
+            base.Dispose(disposing);
         }
     }
 
@@ -705,19 +881,11 @@ public class ReplyBackpressureTests
                 return _error != null ? ValueTaskSourceStatus.Faulted : ValueTaskSourceStatus.Succeeded;
             }
 
-            public void OnCompleted(
-                Action<object?> continuation,
-                object? state,
-                short token,
-                ValueTaskSourceOnCompletedFlags flags
-            )
+            public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
             {
                 _continuation = continuation;
                 _continuationState = state;
-                _registration = _cancellationToken.Register(
-                    static value => ((GateWriteSource)value!).OnCanceled(),
-                    this
-                );
+                _registration = _cancellationToken.Register(static value => ((GateWriteSource)value!).OnCanceled(), this);
                 _ = _gate.ContinueWith(
                     static (task, value) => ((GateWriteSource)value!).OnGate(task),
                     this,
@@ -786,9 +954,13 @@ public class ReplyBackpressureTests
         public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
         public override void Flush() { }
+
         public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
         public override void SetLength(long value) => throw new NotSupportedException();
 
         protected override void Dispose(bool disposing)

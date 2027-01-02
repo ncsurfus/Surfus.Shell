@@ -803,6 +803,59 @@ public class SshConnectionPoolTests
     }
 
     [Fact]
+    public async Task Release_WithPendingForwardSetup_RetiresConnectionInsteadOfReusingIt()
+    {
+        await using var server = await SshTestServer.StartAsync(tcpipForwardMode: "delayed-reply");
+        var counter = new Counter();
+        var pool = CreatePool(server, counter, new SshConnectionPoolOptions { MaxConnections = 1 });
+        try
+        {
+            var lease = await pool.AcquireAsync(Timeout());
+            var firstClient = lease.Client;
+            using var cts = new CancellationTokenSource();
+            var forwardTask = firstClient.ForwardRemotePortAsync(0, "127.0.0.1", 8080, cts.Token);
+            await lease.DisposeAsync();
+            Assert.False(firstClient.IsConnected);
+            await Assert.ThrowsAnyAsync<Exception>(() => forwardTask.WaitAsync(Timeout(5)));
+
+            await using var replacement = await pool.AcquireAsync(Timeout());
+            Assert.NotSame(firstClient, replacement.Client);
+            Assert.Equal(2, counter.AuthCalls);
+        }
+        finally
+        {
+            await pool.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task Release_AfterRejectedForwardCancellation_RetiresConnection()
+    {
+        await using var server = await SshTestServer.StartAsync(tcpipForwardMode: "reject-cancel");
+        var counter = new Counter();
+        var pool = CreatePool(server, counter, new SshConnectionPoolOptions { MaxConnections = 1 });
+        try
+        {
+            var lease = await pool.AcquireAsync(Timeout());
+            var client = lease.Client;
+            var forward = await client.ForwardRemotePortAsync(0, "127.0.0.1", 8080, Timeout());
+            await forward.DisposeAsync();
+            await forward.Completion.WaitAsync(Timeout());
+            Assert.True(client.IsConnected);
+
+            await lease.DisposeAsync();
+            Assert.False(client.IsConnected);
+            await using var replacement = await pool.AcquireAsync(Timeout());
+            Assert.NotSame(client, replacement.Client);
+            Assert.Equal(2, counter.AuthCalls);
+        }
+        finally
+        {
+            await pool.DisposeAsync();
+        }
+    }
+
+    [Fact]
     public void Options_DefaultToModernAlgorithmsAndValidatedLimits()
     {
         var options = new SshConnectionPoolOptions();

@@ -17,7 +17,7 @@ namespace Surfus.Shell
         private readonly TimeSpan _interval;
         private readonly TimeSpan _sendTimeout;
         private readonly int _countMax;
-        private readonly Func<IClientMessage, CancellationToken, Task> _send;
+        private readonly Func<IClientMessage, CancellationToken, Action, Task> _send;
         private readonly Action<Exception> _onTimeout;
         private readonly CancellationTokenSource _stopCts;
         private readonly object _gate = new();
@@ -27,7 +27,7 @@ namespace Surfus.Shell
 
         internal SshKeepAlive(
             KeepAliveOptions options,
-            Func<IClientMessage, CancellationToken, Task> send,
+            Func<IClientMessage, CancellationToken, Action, Task> send,
             Action<Exception> onTimeout,
             CancellationToken connectionToken
         )
@@ -78,10 +78,22 @@ namespace Surfus.Shell
                     }
 
                     // Run the send off this loop so even a synchronously blocking transport cannot delay the deadline.
-                    var sendTask = Task.Run(() => _send(new GlobalRequest(RequestName, wantReply: true), stopToken));
+                    var sendStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var sendTask = Task.Run(() =>
+                        _send(new GlobalRequest(RequestName, wantReply: true), stopToken, () => sendStarted.TrySetResult())
+                    );
                     try
                     {
-                        await sendTask.WaitAsync(_sendTimeout, stopToken).ConfigureAwait(false);
+                        // Waiting behind abandoned replies has its own budget; the send deadline starts with the probe write.
+                        await Task.WhenAny(sendStarted.Task, sendTask).WaitAsync(stopToken).ConfigureAwait(false);
+                        if (!sendTask.IsCompleted)
+                        {
+                            await sendTask.WaitAsync(_sendTimeout, stopToken).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            await sendTask.ConfigureAwait(false);
+                        }
                     }
                     catch (TimeoutException) when (!stopToken.IsCancellationRequested)
                     {

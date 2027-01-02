@@ -82,13 +82,19 @@ namespace Surfus.Shell
             }
 
             var forwarder = new RemotePortForwarder(client, remoteAddress, remotePort, localHost, localPort, cancellationToken);
-            forwarder.Register();
             var started = false;
             try
             {
+                forwarder.Register();
                 var request = CreateForwardRequest(remoteAddress, (uint)remotePort);
                 var reply = await client
-                    .SendGlobalRequestAsync(request, cancellationToken, forwarder.OnForwardReply, forwarder.OnAbandonedForwardReply)
+                    .SendGlobalRequestAsync(
+                        request,
+                        cancellationToken,
+                        forwarder.OnForwardReply,
+                        forwarder.OnAbandonedForwardReply,
+                        onAbandoned: forwarder.OnStartupRequestAbandoned
+                    )
                     .ConfigureAwait(false);
                 var startup = forwarder.CompleteStartup(out var error);
                 if (startup == RemotePortForwarder.StartupResult.InvalidReply)
