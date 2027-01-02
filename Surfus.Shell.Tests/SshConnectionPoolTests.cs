@@ -829,6 +829,31 @@ public class SshConnectionPoolTests
     }
 
     [Fact]
+    public async Task RejectedForwardStartup_KeepsPooledConnectionReusable()
+    {
+        await using var server = await SshTestServer.StartAsync(tcpipForwardMode: "reject");
+        var counter = new Counter();
+        var pool = CreatePool(server, counter, new SshConnectionPoolOptions { MaxConnections = 1 });
+        try
+        {
+            var lease = await pool.AcquireAsync(Timeout());
+            var client = lease.Client;
+            await Assert.ThrowsAsync<SshException>(() => client.ForwardRemotePortAsync(0, "127.0.0.1", 8080, Timeout()));
+            Assert.False(client.HasActiveLeaseResources);
+
+            await lease.DisposeAsync();
+            Assert.True(client.IsConnected);
+            await using var next = await pool.AcquireAsync(Timeout());
+            Assert.Same(client, next.Client);
+            Assert.Equal(1, counter.AuthCalls);
+        }
+        finally
+        {
+            await pool.DisposeAsync();
+        }
+    }
+
+    [Fact]
     public async Task Release_AfterRejectedForwardCancellation_RetiresConnection()
     {
         await using var server = await SshTestServer.StartAsync(tcpipForwardMode: "reject-cancel");

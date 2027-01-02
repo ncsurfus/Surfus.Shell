@@ -22,6 +22,7 @@ namespace Surfus.Shell
         private const int MaxConcurrentConnections = 128;
         private static readonly TimeSpan ConnectionSettlementTimeout = TimeSpan.FromMilliseconds(250);
         private static readonly TimeSpan CancelRequestTimeout = TimeSpan.FromSeconds(2);
+        private static readonly TimeSpan CancelSendTimeout = TimeSpan.FromSeconds(5);
         private static readonly TimeSpan LocalConnectTimeout = TimeSpan.FromSeconds(10);
 
         private readonly SshClient _client;
@@ -49,7 +50,6 @@ namespace Surfus.Shell
         private bool _replyReceived;
         private uint _replyReportedPort;
         private string? _replyError;
-        private Task? _cleanupTask;
         private int _operationCompleted;
         private int _startupAbandoned;
         private bool _startupCleanupConfirmed = true;
@@ -126,7 +126,7 @@ namespace Surfus.Shell
         {
             if (!reply.Success)
             {
-                CompleteForward(confirmed: true);
+                CompleteAbandonedStartup(confirmed: true);
                 return null;
             }
             // Reply callbacks run on the read loop; start cleanup without blocking the read loop.
@@ -138,7 +138,7 @@ namespace Surfus.Shell
                     return StartCleanupCancelAndComplete(_requestedPort);
                 }
                 _client.PoisonConnection(new SshException(error!));
-                CompleteForward(confirmed: false);
+                CompleteAbandonedStartup(confirmed: false);
                 return null;
             }
             return StartCleanupCancelAndComplete(boundPort);
@@ -181,32 +181,25 @@ namespace Surfus.Shell
 
         internal void AbortStartup()
         {
-            var registration = Interlocked.Exchange(ref _registration, null);
-            registration?.Dispose();
             if (Volatile.Read(ref _operationCompleted) != 0)
             {
                 return;
             }
             if (Volatile.Read(ref _startupAbandoned) != 0)
             {
-                var alreadyStopping = false;
-                lock (_connectionsLock)
+                if (MarkStopping())
                 {
-                    alreadyStopping = State >= ForwardState.Stopping;
-                    if (!alreadyStopping)
-                    {
-                        State = ForwardState.Stopping;
-                    }
-                }
-                if (!alreadyStopping)
-                {
-                    _lifetimeCts.Cancel();
-                    _cancelRegistration.Dispose();
-                    DisposeLifetimeCts();
+                    CancelLifetime();
                 }
                 return;
             }
-            _ = StartStop(sendCancelRequest: false);
+            if (!MarkStopping())
+            {
+                return;
+            }
+            DisposeRegistration();
+            CancelLifetime();
+            CompleteForward(_startupCleanupConfirmed);
         }
 
         /// <inheritdoc/>
@@ -223,7 +216,7 @@ namespace Surfus.Shell
                     return _completionTcs.Task;
                 }
                 State = ForwardState.Stopping;
-                _cleanupTask = StopAndCompleteAsync(sendCancelRequest);
+                _ = StopAndCompleteAsync(sendCancelRequest);
                 return _completionTcs.Task;
             }
         }
@@ -250,10 +243,8 @@ namespace Surfus.Shell
         {
             var connections = _trackedConnections.Snapshot();
 
-            var registration = Interlocked.Exchange(ref _registration, null);
-            registration?.Dispose();
-            _lifetimeCts.Cancel();
-            _cancelRegistration.Dispose();
+            DisposeRegistration();
+            CancelLifetime();
 
             Task<bool>? cancelTask = null;
             var boundPort = Volatile.Read(ref _boundPort);
@@ -264,16 +255,7 @@ namespace Surfus.Shell
 
             var settlement = Task.WhenAll(connections);
             await TaskHelpers.WaitBoundedAsync(settlement, ConnectionSettlementTimeout).ConfigureAwait(false);
-            var confirmed = cancelTask != null ? await cancelTask.ConfigureAwait(false) : _startupCleanupConfirmed;
-            if (settlement.IsCompleted)
-            {
-                DisposeLifetimeCts();
-            }
-            else
-            {
-                _ = DisposeLifetimeCtsWhenSettledAsync(settlement);
-            }
-            return confirmed;
+            return cancelTask != null ? await cancelTask.ConfigureAwait(false) : _startupCleanupConfirmed;
         }
 
         private void CompleteForward(bool confirmed)
@@ -288,6 +270,54 @@ namespace Surfus.Shell
             }
             _client.LeaveRemoteForwardOperation(confirmed);
             _completionTcs.TrySetResult();
+            var connections = _trackedConnections.Snapshot();
+            if (connections.Length == 0)
+            {
+                DisposeLifetimeCts();
+            }
+            else
+            {
+                _ = DisposeLifetimeCtsWhenSettledAsync(Task.WhenAll(connections));
+            }
+        }
+
+        private void CompleteAbandonedStartup(bool confirmed)
+        {
+            DisposeRegistration();
+            MarkStopping();
+            CancelLifetime();
+            CompleteForward(confirmed);
+        }
+
+        private bool MarkStopping()
+        {
+            lock (_connectionsLock)
+            {
+                if (State >= ForwardState.Stopping)
+                {
+                    return false;
+                }
+                State = ForwardState.Stopping;
+                return true;
+            }
+        }
+
+        private void DisposeRegistration()
+        {
+            var registration = Interlocked.Exchange(ref _registration, null);
+            registration?.Dispose();
+        }
+
+        private void CancelLifetime()
+        {
+            lock (_connectionsLock)
+            {
+                if (!_lifetimeCtsDisposed)
+                {
+                    _lifetimeCts.Cancel();
+                }
+            }
+            _cancelRegistration.Dispose();
         }
 
         private void DisposeLifetimeCts()
@@ -312,7 +342,7 @@ namespace Surfus.Shell
         private Task StartCleanupCancelAndComplete(uint boundPort)
         {
             var ordered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            _cleanupTask = RunCleanupCancelAndCompleteAsync(boundPort, ordered);
+            _ = RunCleanupCancelAndCompleteAsync(boundPort, ordered);
             return ordered.Task;
         }
 
@@ -323,7 +353,7 @@ namespace Surfus.Shell
             {
                 var request = RemotePortForwardingExtensions.CreateCancelRequest(_requestedRemoteAddress, boundPort);
                 var reply = await _client
-                    .SendCleanupGlobalRequestAsync(request, CancelRequestTimeout, () => ordered.TrySetResult())
+                    .SendCleanupGlobalRequestAsync(request, CancelSendTimeout, CancelRequestTimeout, () => ordered.TrySetResult())
                     .ConfigureAwait(false);
                 confirmed = reply.Success;
             }
@@ -334,7 +364,7 @@ namespace Surfus.Shell
             finally
             {
                 ordered.TrySetResult();
-                CompleteForward(confirmed);
+                CompleteAbandonedStartup(confirmed);
             }
         }
 
@@ -343,7 +373,9 @@ namespace Surfus.Shell
             try
             {
                 var request = RemotePortForwardingExtensions.CreateCancelRequest(_requestedRemoteAddress, boundPort);
-                var reply = await _client.SendCleanupGlobalRequestAsync(request, CancelRequestTimeout).ConfigureAwait(false);
+                var reply = await _client
+                    .SendCleanupGlobalRequestAsync(request, CancelSendTimeout, CancelRequestTimeout)
+                    .ConfigureAwait(false);
                 return reply.Success;
             }
             catch
@@ -613,6 +645,11 @@ namespace Surfus.Shell
 
         void IMessageHandler.OnError(Exception error)
         {
+            if (Volatile.Read(ref _startupAbandoned) != 0)
+            {
+                CompleteAbandonedStartup(confirmed: false);
+                return;
+            }
             _ = StartStop(sendCancelRequest: false);
         }
 
