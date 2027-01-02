@@ -300,6 +300,18 @@ namespace Surfus.Shell
             CancellationToken cancellationToken
         )
         {
+            var result = await terminal.ExpectRegexMatchWithTextAsync(regexText, regexOptions, cancellationToken).ConfigureAwait(false);
+            return result.Match;
+        }
+
+        internal static async Task<(string Text, Match Match)> ExpectRegexMatchWithTextAsync(
+            this SshTerminal terminal,
+            string regexText,
+            RegexOptions regexOptions,
+            CancellationToken cancellationToken,
+            Func<string, Match, bool>? acceptMatch = null
+        )
+        {
             ArgumentNullException.ThrowIfNull(terminal);
             ArgumentNullException.ThrowIfNull(regexText);
             cancellationToken.ThrowIfCancellationRequested();
@@ -316,7 +328,7 @@ namespace Surfus.Shell
                 {
                     var text = decoded.Text;
                     var match = regex.Match(text);
-                    if (match.Success)
+                    if (match.Success && (acceptMatch == null || acceptMatch(text, match)))
                     {
                         var end = NormalizeMatchEnd(text, match.Index + match.Length);
                         if (end > MaxAccumulatedTextLength)
@@ -325,7 +337,7 @@ namespace Surfus.Shell
                             throw new SshException("Terminal output exceeded the maximum buffer size while matching a pattern.");
                         }
                         pending.Put(decoded.RemainingBytes(end));
-                        return match;
+                        return (text.Substring(0, end), match);
                     }
                     if (text.Length > MaxAccumulatedTextLength)
                     {

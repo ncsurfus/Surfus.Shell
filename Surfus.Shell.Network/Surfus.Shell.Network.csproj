@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <Version>1.0.0</Version>
+    <Authors>Nathan Surfus</Authors>
+    <Description>Surfus.Shell.Network provides extensible vendor profiles and terminal helpers for network device automation.</Description>
+    <PackageId>Surfus.Shell.Network</PackageId>
+    <Owners>Nathan Surfus</Owners>
+    <PackageTags>C# SSH .NET Network Automation</PackageTags>
+    <Title>Surfus.Shell.Network</Title>
+    <Version Condition="'$(Configuration)' == 'Debug'">$(Version)-Debug</Version>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Surfus.Shell\Surfus.Shell.csproj" />
+  </ItemGroup>
+</Project>
