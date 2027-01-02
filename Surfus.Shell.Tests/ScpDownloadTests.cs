@@ -186,6 +186,96 @@ public class ScpDownloadTests
         }
     }
 
+    [Fact]
+    public async Task Download_OverwriteRestrictiveUnixMode_PreservesPermissions()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        await using var server = await SshTestServer.StartAsync();
+        await using var client = await ConnectAsync(server);
+        var scp = new ScpClient(client);
+        var localDir = NewTempDirectory("surfus-scp-mode");
+        var remotePath = $"/tmp/scp_mode_{Guid.NewGuid():N}.txt";
+        try
+        {
+            var content = "download mode content\n";
+            using (var upload = new MemoryStream(Encoding.UTF8.GetBytes(content)))
+            {
+                await scp.UploadAsync(upload, upload.Length, remotePath, cancellationToken: Timeout());
+            }
+
+            var existingPath = Path.Combine(localDir, "existing.txt");
+            await File.WriteAllTextAsync(existingPath, "original content");
+            var restrictive = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            File.SetUnixFileMode(existingPath, restrictive);
+
+            await scp.DownloadAsync(remotePath, existingPath, Timeout());
+
+            Assert.Equal(content, await File.ReadAllTextAsync(existingPath));
+            Assert.Equal(restrictive, File.GetUnixFileMode(existingPath));
+
+            var newPath = Path.Combine(localDir, "new.txt");
+            await scp.DownloadAsync(remotePath, newPath, Timeout());
+            Assert.Equal(content, await File.ReadAllTextAsync(newPath));
+            Assert.Equal(restrictive, File.GetUnixFileMode(newPath));
+            Assert.Equal([existingPath, newPath], Directory.GetFiles(localDir).Order());
+        }
+        finally
+        {
+            var cleanup = await client.CreateCommandAsync(Timeout());
+            await using (cleanup)
+            {
+                await cleanup.StartAsync($"rm -f '{remotePath}'", Timeout());
+                await cleanup.StandardOutput.CopyToAsync(Stream.Null, Timeout());
+            }
+            Directory.Delete(localDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Download_ToStream_FailedFinalAck_ReportsFailureAndRestoresDestination()
+    {
+        var (server, shimDir) = await StartServerWithFakeScpAsync(
+            """
+            #!/bin/sh
+            dd bs=1 count=1 of=/dev/null 2>/dev/null
+            printf 'C0644 5 payload.txt\n'
+            dd bs=1 count=1 of=/dev/null 2>/dev/null
+            printf 'hello\000'
+            exit 0
+            """
+        );
+        await using var _ = server;
+        try
+        {
+            await using var client = await ConnectAsync(server);
+            var scp = new ScpClient(client);
+            await using var destination = new DelayingDestination();
+            destination.Write("prefix"u8);
+
+            await Assert.ThrowsAnyAsync<SshException>(() => scp.DownloadAsync("/tmp/ignored.txt", destination, Timeout()));
+
+            Assert.Equal(6, destination.Length);
+            Assert.Equal(6, destination.Position);
+            Assert.Equal("prefix", Encoding.UTF8.GetString(destination.ToArray()));
+        }
+        finally
+        {
+            Directory.Delete(shimDir, recursive: true);
+        }
+    }
+
+    private sealed class DelayingDestination : MemoryStream
+    {
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(200), cancellationToken);
+            await base.WriteAsync(buffer, cancellationToken);
+        }
+    }
+
     private static async Task<(SshTestServer Server, string ShimDir)> StartServerWithFakeScpAsync(string script)
     {
         var shimDir = NewTempDirectory("surfus-scp-shim");

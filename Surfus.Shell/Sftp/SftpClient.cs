@@ -645,17 +645,30 @@ public sealed class SftpClient : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(source);
         ValidatePath(remotePath, nameof(remotePath));
         cancellationToken.ThrowIfCancellationRequested();
-        await using var remote = await OpenWriteAsync(remotePath, cancellationToken).ConfigureAwait(false);
-        var buffer = new byte[32768];
-        while (true)
+        var remote = await OpenWriteAsync(remotePath, cancellationToken).ConfigureAwait(false);
+        try
         {
-            var read = await source.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false);
-            if (read == 0)
+            var buffer = new byte[32768];
+            while (true)
             {
-                break;
+                var read = await source.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    break;
+                }
+                await remote.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
             }
-            await remote.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
         }
+        catch
+        {
+            try
+            {
+                await remote.DisposeAsync().ConfigureAwait(false);
+            }
+            catch { }
+            throw;
+        }
+        await remote.DisposeAsync().ConfigureAwait(false);
     }
 
     /// <summary>
@@ -754,6 +767,25 @@ public sealed class SftpClient : IAsyncDisposable
         return session == null ? Task.CompletedTask : CloseTrackedHandleBestEffortAsync(session, handle);
     }
 
+    internal async Task CloseHandleAsync(byte[] handle)
+    {
+        var session = _session;
+        if (session == null)
+        {
+            throw new ObjectDisposedException(nameof(SftpClient));
+        }
+        using var timeout = new CancellationTokenSource(HandleCloseTimeout);
+        var response = await session.CloseTrackedHandleAsync(handle, timeout.Token).ConfigureAwait(false);
+        if (response is { } result)
+        {
+            EnsureStatusOk(session, result);
+        }
+        else
+        {
+            session.ThrowIfUnavailable();
+        }
+    }
+
     internal void CloseHandleInBackground(byte[] handle)
     {
         _ = CloseHandleBestEffortAsync(handle);
@@ -820,16 +852,13 @@ public sealed class SftpClient : IAsyncDisposable
         using var timeout = new CancellationTokenSource(HandleCloseTimeout);
         try
         {
-            var response = await session
-                .RequestAsync(SftpPacketType.Close, writer => writer.WriteBinary(handle), timeout.Token)
-                .ConfigureAwait(false);
-            EnsureStatusOk(session, response);
+            var response = await session.CloseTrackedHandleAsync(handle, timeout.Token).ConfigureAwait(false);
+            if (response is { } result)
+            {
+                EnsureStatusOk(session, result);
+            }
         }
         catch { }
-        finally
-        {
-            session.TryUntrackHandle(handle);
-        }
     }
 
     private SftpSession GetSession()

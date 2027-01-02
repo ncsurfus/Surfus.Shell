@@ -251,7 +251,7 @@ internal static class SftpAttributeCodec
             for (var i = 0; i < extendedCount; i++)
             {
                 _ = reader.ReadString();
-                _ = reader.ReadString();
+                _ = reader.ReadBinary();
             }
         }
         return new SftpFileAttributes

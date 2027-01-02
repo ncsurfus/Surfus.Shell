@@ -30,7 +30,7 @@ internal sealed class SftpSession : IAsyncDisposable
     private readonly Dictionary<uint, TaskCompletionSource<SftpResponse>> _pending = new();
     private readonly HashSet<uint> _lateHandleRequests = new();
     private readonly object _handlesLock = new();
-    private readonly Dictionary<string, byte[]> _handles = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, TrackedHandle> _handles = new(StringComparer.Ordinal);
     private Task _readLoop = Task.CompletedTask;
     private Exception? _failure;
     private int _disposing;
@@ -69,6 +69,7 @@ internal sealed class SftpSession : IAsyncDisposable
 
     internal void TrackHandle(byte[] handle)
     {
+        var key = HandleKey(handle);
         var rejected = false;
         var duplicate = false;
         lock (_handlesLock)
@@ -79,7 +80,7 @@ internal sealed class SftpSession : IAsyncDisposable
             }
             else
             {
-                duplicate = !_handles.TryAdd(HandleKey(handle), handle);
+                duplicate = !_handles.TryAdd(key, new TrackedHandle { Key = key, Bytes = handle });
             }
         }
         if (rejected)
@@ -100,6 +101,61 @@ internal sealed class SftpSession : IAsyncDisposable
         lock (_handlesLock)
         {
             return _handles.Remove(HandleKey(handle));
+        }
+    }
+
+    internal async Task<SftpResponse?> CloseTrackedHandleAsync(byte[] handle, CancellationToken cancellationToken)
+    {
+        var key = HandleKey(handle);
+        TrackedHandle state;
+        TaskCompletionSource<SftpResponse> completion;
+        var owner = false;
+        lock (_handlesLock)
+        {
+            if (!_handles.TryGetValue(key, out state!))
+            {
+                return null;
+            }
+            if (state.CloseCompletion == null)
+            {
+                state.CloseCompletion = new TaskCompletionSource<SftpResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+                owner = true;
+            }
+            completion = state.CloseCompletion;
+        }
+        if (!owner)
+        {
+            return await completion.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        try
+        {
+            var response = await RequestCoreAsync(
+                    SftpPacketType.Close,
+                    writer => writer.WriteBinary(handle),
+                    cancellationToken,
+                    allowDuringDispose: true,
+                    onSent: () => RetireTrackedHandle(state)
+                )
+                .ConfigureAwait(false);
+            completion.TrySetResult(response);
+            return response;
+        }
+        catch (Exception ex)
+        {
+            RetireTrackedHandle(state);
+            completion.TrySetException(ex);
+            throw;
+        }
+    }
+
+    private void RetireTrackedHandle(TrackedHandle state)
+    {
+        lock (_handlesLock)
+        {
+            if (_handles.TryGetValue(state.Key, out var current) && ReferenceEquals(current, state))
+            {
+                _handles.Remove(state.Key);
+            }
         }
     }
 
@@ -142,7 +198,8 @@ internal sealed class SftpSession : IAsyncDisposable
         Action<SftpPacketWriter> writeBody,
         CancellationToken cancellationToken,
         bool allowDuringDispose,
-        bool closeLateHandle = false
+        bool closeLateHandle = false,
+        Action? onSent = null
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -166,7 +223,7 @@ internal sealed class SftpSession : IAsyncDisposable
         try
         {
             using var registration = cancellationToken.Register(() => completion.TrySetCanceled(cancellationToken));
-            await WriteFrameAsync(type, requestId, writeBody, cancellationToken).ConfigureAwait(false);
+            await WriteFrameAsync(type, requestId, writeBody, cancellationToken, onSent).ConfigureAwait(false);
             sent = true;
             return await completion.Task.ConfigureAwait(false);
         }
@@ -232,7 +289,7 @@ internal sealed class SftpSession : IAsyncDisposable
         while (reader.Remaining > 0)
         {
             _ = reader.ReadString();
-            _ = reader.ReadString();
+            _ = reader.ReadBinary();
         }
     }
 
@@ -345,7 +402,13 @@ internal sealed class SftpSession : IAsyncDisposable
         return true;
     }
 
-    private async Task WriteFrameAsync(byte type, uint? requestId, Action<SftpPacketWriter> writeBody, CancellationToken cancellationToken)
+    private async Task WriteFrameAsync(
+        byte type,
+        uint? requestId,
+        Action<SftpPacketWriter> writeBody,
+        CancellationToken cancellationToken,
+        Action? onWritten = null
+    )
     {
         cancellationToken.ThrowIfCancellationRequested();
         var writer = new SftpPacketWriter();
@@ -372,6 +435,7 @@ internal sealed class SftpSession : IAsyncDisposable
             {
                 await _output.WriteAsync(writer.WrittenMemory, writeAbort.Token).ConfigureAwait(false);
                 await _output.FlushAsync(writeAbort.Token).ConfigureAwait(false);
+                onWritten?.Invoke();
             }
             catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
             {
@@ -521,7 +585,8 @@ internal sealed class SftpSession : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        byte[][] handles;
+        var owned = new List<TrackedHandle>();
+        var inFlight = new List<Task>();
         lock (_handlesLock)
         {
             if (Volatile.Read(ref _disposing) != 0)
@@ -529,33 +594,75 @@ internal sealed class SftpSession : IAsyncDisposable
                 return;
             }
             Volatile.Write(ref _disposing, 1);
-            handles = new byte[_handles.Count][];
-            _handles.Values.CopyTo(handles, 0);
-            _handles.Clear();
-        }
-        if (handles.Length > 0 && Volatile.Read(ref _failure) == null)
-        {
-            using var timeout = new CancellationTokenSource(CloseTimeout);
-            foreach (var handle in handles)
+            foreach (var state in _handles.Values)
             {
-                try
+                if (state.CloseCompletion == null)
                 {
-                    await RequestCoreAsync(
-                            SftpPacketType.Close,
-                            writer => writer.WriteBinary(handle),
-                            timeout.Token,
-                            allowDuringDispose: true
-                        )
-                        .ConfigureAwait(false);
+                    state.CloseCompletion = new TaskCompletionSource<SftpResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    owned.Add(state);
                 }
-                catch
+                else
                 {
-                    break;
+                    inFlight.Add(state.CloseCompletion.Task);
                 }
             }
         }
 
         var error = new ObjectDisposedException(nameof(SftpClient));
+        if (Volatile.Read(ref _failure) == null)
+        {
+            using var timeout = new CancellationTokenSource(CloseTimeout);
+            foreach (var state in owned)
+            {
+                try
+                {
+                    var response = await RequestCoreAsync(
+                            SftpPacketType.Close,
+                            writer => writer.WriteBinary(state.Bytes),
+                            timeout.Token,
+                            allowDuringDispose: true,
+                            onSent: () => RetireTrackedHandle(state)
+                        )
+                        .ConfigureAwait(false);
+                    state.CloseCompletion!.TrySetResult(response);
+                }
+                catch (Exception ex)
+                {
+                    RetireTrackedHandle(state);
+                    state.CloseCompletion!.TrySetException(ex);
+                    foreach (var remaining in owned)
+                    {
+                        if (!ReferenceEquals(remaining, state))
+                        {
+                            RetireTrackedHandle(remaining);
+                            remaining.CloseCompletion?.TrySetException(ex);
+                        }
+                    }
+                    break;
+                }
+            }
+            if (inFlight.Count > 0)
+            {
+                try
+                {
+                    await Task.WhenAll(inFlight).WaitAsync(timeout.Token).ConfigureAwait(false);
+                }
+                catch { }
+            }
+        }
+        else
+        {
+            foreach (var state in owned)
+            {
+                RetireTrackedHandle(state);
+                state.CloseCompletion!.TrySetException(error);
+            }
+        }
+
+        lock (_handlesLock)
+        {
+            _handles.Clear();
+        }
         SetFailure(error);
         FailPending(error);
         try
@@ -574,4 +681,11 @@ internal sealed class SftpSession : IAsyncDisposable
     }
 
     private static string HandleKey(byte[] handle) => Convert.ToHexString(handle);
+
+    private sealed class TrackedHandle
+    {
+        public required string Key { get; init; }
+        public required byte[] Bytes { get; init; }
+        public TaskCompletionSource<SftpResponse>? CloseCompletion { get; set; }
+    }
 }

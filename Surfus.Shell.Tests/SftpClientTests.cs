@@ -1338,4 +1338,222 @@ public class SftpClientTests
             release.TrySetResult();
         }
     }
+
+    [Fact]
+    public async Task UploadAsync_CloseRejected_ReportsFailure()
+    {
+        var (server, client) = await ConnectAsync();
+        await using var _ = server;
+        await using var __ = client;
+        server.CloseStatus = FakeSftp.StatusFailure;
+        var content = Encoding.UTF8.GetBytes("upload close failure");
+        using var upload = new MemoryStream(content);
+
+        var ex = await Assert.ThrowsAsync<SftpException>(() => client.UploadAsync(upload, "/close-fails.txt", Timeout()));
+
+        Assert.Equal(SftpStatusCode.Failure, ex.StatusCode);
+        Assert.Equal(content, server.ReadFile("/close-fails.txt"));
+        Assert.Equal(0, server.OpenHandleCount);
+        Assert.True(client.IsConnected);
+    }
+
+    [Fact]
+    public async Task OpenWriteAsync_DisposeAsync_CloseRejected_ReportsFailure()
+    {
+        var (server, client) = await ConnectAsync();
+        await using var _ = server;
+        await using var __ = client;
+        server.CloseStatus = FakeSftp.StatusFailure;
+        var stream = await client.OpenWriteAsync("/stream-close-fails.txt", Timeout());
+        await stream.WriteAsync(Encoding.UTF8.GetBytes("data"), Timeout());
+
+        var ex = await Assert.ThrowsAsync<SftpException>(() => stream.DisposeAsync().AsTask());
+
+        Assert.Equal(SftpStatusCode.Failure, ex.StatusCode);
+        Assert.Equal(0, server.OpenHandleCount);
+        Assert.True(client.IsConnected);
+    }
+
+    [Fact]
+    public async Task UploadAsync_SourceFailure_PreservesOriginalErrorWhenCloseRejected()
+    {
+        var (server, client) = await ConnectAsync();
+        await using var _ = server;
+        await using var __ = client;
+        server.CloseStatus = FakeSftp.StatusFailure;
+        using var source = new ThrowingSourceStream(Encoding.UTF8.GetBytes("partial"));
+
+        var ex = await Assert.ThrowsAsync<IOException>(() => client.UploadAsync(source, "/source-fails.txt", Timeout()));
+
+        Assert.Contains("source read failed", ex.Message);
+        Assert.Equal(0, server.OpenHandleCount);
+    }
+
+    [Fact]
+    public async Task OpenWriteAsync_DisposeAsync_WriteFailure_PreservesOriginalErrorOverCloseFailure()
+    {
+        var (server, client) = await ConnectAsync();
+        await using var _ = server;
+        await using var __ = client;
+        server.CloseStatus = FakeSftp.StatusFailure;
+        server.MutateResponse = (type, payload) =>
+        {
+            if (type != FakeSftp.Status)
+            {
+                return null;
+            }
+            var mutated = payload.ToArray();
+            BinaryPrimitives.WriteUInt32BigEndian(mutated.AsSpan(5), FakeSftp.StatusFailure);
+            return mutated;
+        };
+        var stream = await client.OpenWriteAsync("/write-fails.txt", Timeout());
+
+        var writeEx = await Assert.ThrowsAsync<SftpException>(() => stream.WriteAsync(Encoding.UTF8.GetBytes("data"), Timeout()).AsTask());
+        Assert.Equal(SftpStatusCode.Failure, writeEx.StatusCode);
+
+        await stream.DisposeAsync();
+        Assert.Equal(0, server.OpenHandleCount);
+    }
+
+    [Fact]
+    public async Task HandleReuse_OverlappingCloseAndOpenWithRecycledHandle_Succeeds()
+    {
+        var (server, client) = await ConnectAsync();
+        await using var _ = server;
+        await using var __ = client;
+        var firstStream = await client.OpenReadAsync("/welcome.txt", Timeout());
+        var openSeen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseOpen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstOpen = 1;
+        server.BeforeRequest = async type =>
+        {
+            if (type == FakeSftp.Open && Interlocked.Exchange(ref firstOpen, 0) == 1)
+            {
+                openSeen.TrySetResult();
+                await releaseOpen.Task;
+            }
+        };
+        server.OnResponseWritten = type =>
+        {
+            if (type == FakeSftp.Status)
+            {
+                releaseOpen.TrySetResult();
+            }
+        };
+        try
+        {
+            var secondOpenTask = client.OpenReadAsync("/welcome.txt", Timeout());
+            await openSeen.Task.WaitAsync(Timeout());
+            await firstStream.DisposeAsync();
+            await using var secondStream = await secondOpenTask.WaitAsync(Timeout());
+
+            Assert.True(server.RecycledHandleCount >= 1);
+            var buffer = new byte[16];
+            var read = await secondStream.ReadAsync(buffer.AsMemory(), Timeout());
+            Assert.Equal("hello sftp"u8.ToArray(), buffer.AsSpan(0, read).ToArray());
+            Assert.True(client.IsConnected);
+        }
+        finally
+        {
+            releaseOpen.TrySetResult();
+            server.BeforeRequest = null;
+            server.OnResponseWritten = null;
+            await firstStream.DisposeAsync();
+        }
+        Assert.Equal(0, server.OpenHandleCount);
+    }
+
+    [Fact]
+    public async Task ConnectAsync_BinaryVersionExtensionValue_Succeeds()
+    {
+        await using var server = new FakeSftpServer();
+        await using var client = server.CreateClient();
+        server.MutateResponse = (type, payload) =>
+        {
+            if (type != FakeSftp.Version)
+            {
+                return null;
+            }
+            var writer = new SftpPacketWriter();
+            writer.WriteBytes(payload);
+            writer.WriteString("vendor@example.com");
+            writer.WriteBinary([0xFF, 0xFE, 0x80]);
+            return writer.WrittenMemory.ToArray();
+        };
+
+        await client.ConnectAsync(Timeout());
+
+        Assert.True(client.IsConnected);
+        Assert.Equal("/b", await client.GetRealPathAsync("/a/../b", Timeout()));
+    }
+
+    [Fact]
+    public async Task GetAttributesAsync_BinaryExtendedValue_Succeeds()
+    {
+        var (server, client) = await ConnectAsync();
+        await using var _ = server;
+        await using var __ = client;
+        server.MutateResponse = (type, payload) =>
+        {
+            if (type != FakeSftp.Attrs)
+            {
+                return null;
+            }
+            var mutated = payload.ToArray();
+            var flags = BinaryPrimitives.ReadUInt32BigEndian(mutated.AsSpan(5)) | 0x80000000u;
+            BinaryPrimitives.WriteUInt32BigEndian(mutated.AsSpan(5), flags);
+            var writer = new SftpPacketWriter();
+            writer.WriteBytes(mutated);
+            writer.WriteUInt32(1);
+            writer.WriteString("vendor@example.com");
+            writer.WriteBinary([0xFF, 0xFE, 0x80]);
+            return writer.WrittenMemory.ToArray();
+        };
+
+        var attributes = await client.GetAttributesAsync("/welcome.txt", cancellationToken: Timeout());
+
+        Assert.Equal(10ul, attributes.Size);
+        Assert.Equal(0x81A4u, attributes.Permissions);
+        Assert.True(client.IsConnected);
+    }
+
+    private sealed class ThrowingSourceStream : Stream
+    {
+        private readonly byte[] _data;
+        private bool _served;
+
+        public ThrowingSourceStream(byte[] data) => _data = data;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (!_served)
+            {
+                _served = true;
+                var count = Math.Min(buffer.Length, _data.Length);
+                _data.AsSpan(0, count).CopyTo(buffer.Span);
+                return ValueTask.FromResult(count);
+            }
+            return ValueTask.FromException<int>(new IOException("source read failed"));
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
 }

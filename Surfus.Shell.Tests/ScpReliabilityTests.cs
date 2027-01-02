@@ -51,14 +51,14 @@ public class ScpReliabilityTests
         throw new InvalidOperationException("No scp binary was found on PATH to act as the server-side scp.");
     }
 
-    private static string LegacyRejectingScpShim(string realScp)
+    private static string LegacyRejectingScpShim(string realScp, string diagnostic)
     {
         return $$"""
             #!/bin/sh
             echo "$@" >> "$(dirname "$0")/invocations.log"
             for arg in "$@"; do
               if [ "$arg" = "-O" ]; then
-                echo "scp: invalid option -- 'O'" >&2
+                echo "{{diagnostic}}" >&2
                 echo "usage: scp [-12346BCpqrv] [-c cipher] [-F ssh_config] [-i identity_file] [-l limit] [-o ssh_option] [-P port] [-S program] [[user@]host1:]file1 ... [[user@]host2:]file2" >&2
                 exit 1
               fi
@@ -122,10 +122,12 @@ public class ScpReliabilityTests
         }
     }
 
-    [Fact]
-    public async Task Scp_ServerRejectsLegacyFlag_FallsBackAndRoundTrips()
+    [Theory]
+    [InlineData("scp: invalid option -- 'O'")]
+    [InlineData("scp: unrecognized option: O")]
+    public async Task Scp_ServerRejectsLegacyFlag_FallsBackAndRoundTrips(string diagnostic)
     {
-        var (server, shimDir) = await StartServerWithScpShimAsync(LegacyRejectingScpShim(FindSystemScp()));
+        var (server, shimDir) = await StartServerWithScpShimAsync(LegacyRejectingScpShim(FindSystemScp(), diagnostic));
         await using var _ = server;
         var remotePath = $"/tmp/scp_legacy_fallback_{Guid.NewGuid():N}.txt";
         try
@@ -328,6 +330,66 @@ public class ScpReliabilityTests
 
             Assert.Contains("simulated remote failure", ex.Message);
             AssertDestinationRestored(destination, "prefix");
+        }
+        finally
+        {
+            Directory.Delete(shimDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Upload_PostAcceptanceLegacyDiagnostic_DoesNotRetry()
+    {
+        var script = """
+            #!/bin/sh
+            echo "$@" >> "$(dirname "$0")/invocations.log"
+            printf '\000\000'
+            echo "scp: unrecognized option: O" >&2
+            exit 1
+            """;
+        var (server, shimDir) = await StartServerWithScpShimAsync(script);
+        await using var _ = server;
+        try
+        {
+            await using var client = await ConnectAsync(server);
+            var scp = new ScpClient(client);
+            using var upload = new MemoryStream(new byte[] { 1, 2, 3 });
+
+            var ex = await Assert.ThrowsAnyAsync<SshException>(() =>
+                scp.UploadAsync(upload, upload.Length, "/tmp/scp_unused.txt", cancellationToken: Timeout())
+            );
+
+            Assert.Contains("unrecognized option", ex.Message);
+            Assert.Single(await File.ReadAllLinesAsync(Path.Combine(shimDir, "invocations.log")));
+        }
+        finally
+        {
+            Directory.Delete(shimDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Download_PostAcceptanceLegacyDiagnostic_DoesNotRetry()
+    {
+        var script = """
+            #!/bin/sh
+            echo "$@" >> "$(dirname "$0")/invocations.log"
+            printf 'C0644 5 payload.txt\n'
+            echo "scp: unrecognized option: O" >&2
+            exit 0
+            """;
+        var (server, shimDir) = await StartServerWithScpShimAsync(script);
+        await using var _ = server;
+        try
+        {
+            await using var client = await ConnectAsync(server);
+            var scp = new ScpClient(client);
+            using var destination = NewDestinationWithPrefix("prefix");
+
+            var ex = await Assert.ThrowsAnyAsync<SshException>(() => scp.DownloadAsync("/tmp/ignored.txt", destination, Timeout()));
+
+            Assert.Contains("unrecognized option", ex.Message);
+            Assert.Single(await File.ReadAllLinesAsync(Path.Combine(shimDir, "invocations.log")));
         }
         finally
         {
