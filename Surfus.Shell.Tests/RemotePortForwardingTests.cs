@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
@@ -5,6 +6,7 @@ using System.Reflection;
 using System.Text;
 using Surfus.Shell.Exceptions;
 using Surfus.Shell.Messages;
+using Surfus.Shell.Messages.Channel;
 
 namespace Surfus.Shell.Tests;
 
@@ -218,13 +220,33 @@ public class RemotePortForwardingTests
     }
 
     [Fact]
-    public async Task ForwardRemotePort_MalformedSuccessReply_ThrowsAndKeepsSessionUsable()
+    public async Task ForwardRemotePort_MalformedDynamicReply_ThrowsAndClosesConnection()
     {
         await using var server = await SshTestServer.StartAsync(tcpipForwardMode: "malformed");
         await using var client = await ConnectAsync(server);
 
         await Assert.ThrowsAsync<SshException>(() => client.ForwardRemotePortAsync(0, "127.0.0.1", 8080, Timeout()));
-        await AssertSessionUsableAsync(client);
+        Assert.False(client.IsConnected);
+    }
+
+    [Fact]
+    public async Task ForwardRemotePort_MalformedFixedReply_CancelsKnownPortAndKeepsSessionUsable()
+    {
+        var remotePort = GetFreePort();
+        var logPath = NewLogPath();
+        try
+        {
+            await using var server = await SshTestServer.StartAsync(tcpipForwardMode: "malformed", tcpipForwardLogPath: logPath);
+            await using var client = await ConnectAsync(server);
+
+            await Assert.ThrowsAsync<SshException>(() => client.ForwardRemotePortAsync(remotePort, "127.0.0.1", 8080, Timeout()));
+            await WaitForLogAsync(logPath, line => line == $"CANCEL_TCPIP_FORWARD:127.0.0.1:{remotePort}");
+            await AssertSessionUsableAsync(client);
+        }
+        finally
+        {
+            File.Delete(logPath);
+        }
     }
 
     [Fact]
@@ -243,6 +265,33 @@ public class RemotePortForwardingTests
             cts.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => forwardTask.WaitAsync(Timeout(3)));
             await AssertSessionUsableAsync(client);
+        }
+        finally
+        {
+            File.Delete(logPath);
+        }
+    }
+
+    [Fact]
+    public async Task ForwardRemotePort_CanceledIgnoredRequest_TimesOutAndClosesConnection()
+    {
+        var logPath = NewLogPath();
+        try
+        {
+            await using var server = await SshTestServer.StartAsync(tcpipForwardMode: "ignore", tcpipForwardLogPath: logPath);
+            await using var client = await ConnectAsync(server);
+
+            using var cts = new CancellationTokenSource();
+            var forwardTask = client.ForwardRemotePortAsync(0, "127.0.0.1", 8080, cts.Token);
+            await WaitForLogAsync(logPath, line => line.StartsWith("TCPIP_FORWARD:127.0.0.1:0", StringComparison.Ordinal));
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => forwardTask.WaitAsync(Timeout(3)));
+
+            var stopwatch = Stopwatch.StartNew();
+            var blocker = client.ForwardRemotePortAsync(0, "127.0.0.1", 8080, Timeout(9));
+            await Assert.ThrowsAsync<SshException>(() => blocker.WaitAsync(Timeout(9)));
+            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(8));
+            Assert.False(client.IsConnected);
         }
         finally
         {
@@ -420,6 +469,93 @@ public class RemotePortForwardingTests
         }
     }
 
+    [Fact]
+    public async Task IncomingForwardedChannel_MessageBeforeConfirmationStarted_FailsChannel()
+    {
+        var channel = new SshChannel(7);
+        channel.InitializeIncoming(serverChannelId: 11, initialWindowSize: 35000, maximumPacketSize: 32000);
+
+        var data = TestMessageFactory.CreateChannelData("spoofed"u8.ToArray(), channel.ClientId);
+        Assert.True(await ((IMessageHandler)channel).ProcessMessageAsync(data));
+        Assert.True(channel.IsClosed);
+        Assert.Contains("before open confirmation", channel.CloseError!.Message, StringComparison.Ordinal);
+        await channel.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task IncomingForwardedChannel_MessageDuringConfirmation_IsDeliveredAfterConfirmation()
+    {
+        var channel = new SshChannel(8);
+        channel.InitializeIncoming(serverChannelId: 12, initialWindowSize: 35000, maximumPacketSize: 32000);
+        var sendStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSend = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        channel.Inbox.OnSend = async (_, _) =>
+        {
+            sendStarted.TrySetResult();
+            await releaseSend.Task.ConfigureAwait(false);
+        };
+
+        var confirmation = channel.SendOpenConfirmationAsync(Timeout());
+        await sendStarted.Task.WaitAsync(Timeout());
+        var data = TestMessageFactory.CreateChannelData("arrived-early"u8.ToArray(), channel.ClientId);
+        Assert.True(await ((IMessageHandler)channel).ProcessMessageAsync(data));
+        Assert.False(channel.IsClosed);
+
+        releaseSend.TrySetResult();
+        Assert.True(await confirmation.WaitAsync(Timeout()));
+        var buffer = new byte[32];
+        var read = await channel.StandardOutput.ReadAsync(buffer, Timeout());
+        Assert.Equal("arrived-early", Encoding.UTF8.GetString(buffer, 0, read));
+        await channel.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task IncomingForwardedChannel_ClosedDuringConfirmation_SendsChannelClose()
+    {
+        var channel = new SshChannel(9);
+        channel.InitializeIncoming(serverChannelId: 13, initialWindowSize: 35000, maximumPacketSize: 32000);
+        var sendStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSend = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var closeSent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        channel.Inbox.OnSend = async (message, _) =>
+        {
+            if (message is ChannelOpenConfirmation)
+            {
+                sendStarted.TrySetResult();
+                await releaseSend.Task.ConfigureAwait(false);
+            }
+            else if (message is ChannelClose)
+            {
+                closeSent.TrySetResult();
+            }
+        };
+
+        var confirmation = channel.SendOpenConfirmationAsync(Timeout());
+        await sendStarted.Task.WaitAsync(Timeout());
+        await channel.CloseAsync(Timeout());
+        releaseSend.TrySetResult();
+        Assert.True(await confirmation.WaitAsync(Timeout()));
+        await closeSent.Task.WaitAsync(Timeout());
+        await channel.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task IncomingForwardedChannel_DataAfterConfirmation_IsRelayedToStream()
+    {
+        var channel = new SshChannel(10);
+        channel.InitializeIncoming(serverChannelId: 14, initialWindowSize: 35000, maximumPacketSize: 32000);
+        channel.Inbox.OnSend = (_, _) => Task.CompletedTask;
+
+        Assert.True(await channel.SendOpenConfirmationAsync(Timeout()));
+        var data = TestMessageFactory.CreateChannelData("confirmed"u8.ToArray(), channel.ClientId);
+        Assert.True(await ((IMessageHandler)channel).ProcessMessageAsync(data));
+
+        var buffer = new byte[32];
+        var read = await channel.StandardOutput.ReadAsync(buffer, Timeout());
+        Assert.Equal("confirmed", Encoding.UTF8.GetString(buffer, 0, read));
+        await channel.DisposeAsync();
+    }
+
     [Theory]
     [InlineData(false, 0, false)]
     [InlineData(true, 0, false)]
@@ -430,7 +566,7 @@ public class RemotePortForwardingTests
         var payload = new byte[payloadLength];
         if (payloadLength == 4)
         {
-            System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(payload, 4242);
+            BinaryPrimitives.WriteUInt32BigEndian(payload, 4242);
         }
         var reply = new GlobalRequestReply(success, payload);
         var parsed = RemotePortForwarder.TryParseForwardReply(reply, 0, out var boundPort, out _);
@@ -451,12 +587,24 @@ public class RemotePortForwardingTests
 
         Assert.False(RemotePortForwarder.TryParseForwardReply(new GlobalRequestReply(true, new byte[] { 0, 0, 0, 0 }), 1234, out _, out _));
         Assert.False(RemotePortForwarder.TryParseForwardReply(new GlobalRequestReply(true, new byte[] { 0, 1, 0, 0 }), 1234, out _, out _));
+        Assert.False(
+            RemotePortForwarder.TryParseForwardReply(new GlobalRequestReply(true, new byte[] { 0, 0, 0x04, 0xD3 }), 1234, out _, out _)
+        );
+        Assert.True(
+            RemotePortForwarder.TryParseForwardReply(
+                new GlobalRequestReply(true, new byte[] { 0, 0, 0x04, 0xD2 }),
+                1234,
+                out var matchingPort,
+                out _
+            )
+        );
+        Assert.Equal(1234u, matchingPort);
     }
 
     [Fact]
     public void ForwardAndCancelRequests_EncodeAddressPortAndWantReply()
     {
-        var forward = RemotePortForwarding.CreateForwardRequest("127.0.0.1", 0);
+        var forward = RemotePortForwardingExtensions.CreateForwardRequest("127.0.0.1", 0);
         Assert.Equal("tcpip-forward", forward.RequestType);
         Assert.True(forward.WantReply);
         Assert.Equal("tcpip-forward".GetStringSize() + 1 + 4 + 9 + 4, forward.GetPayloadSize());
@@ -464,7 +612,7 @@ public class RemotePortForwardingTests
         Assert.Equal("127.0.0.1", reader.ReadUtf8String());
         Assert.Equal(0u, reader.ReadUInt32());
 
-        var cancel = RemotePortForwarding.CreateCancelRequest("0.0.0.0", 2222);
+        var cancel = RemotePortForwardingExtensions.CreateCancelRequest("0.0.0.0", 2222);
         Assert.Equal("cancel-tcpip-forward", cancel.RequestType);
         Assert.True(cancel.WantReply);
         var cancelReader = new SpanReader(cancel.RequestData.Span);
@@ -481,6 +629,9 @@ public class RemotePortForwardingTests
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => client.ForwardRemotePortAsync(-1, "127.0.0.1", 8080, Timeout()));
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => client.ForwardRemotePortAsync(0, "127.0.0.1", 0, Timeout()));
         await Assert.ThrowsAsync<ArgumentException>(() => client.ForwardRemotePortAsync(0, "", 8080, Timeout()));
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            client.ForwardRemotePortAsync(0, "127.0.0.1", 8080, Timeout(), remoteAddress: "")
+        );
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.ForwardRemotePortAsync(0, "127.0.0.1", 8080, cancelled.Token));

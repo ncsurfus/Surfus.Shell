@@ -17,6 +17,8 @@ internal ref struct SpanReader
 
     public readonly int Remaining => _remaining.Length;
 
+    public readonly ReadOnlySpan<byte> RemainingSpan => _remaining;
+
     public byte ReadByte()
     {
         EnsureAvailable(1);

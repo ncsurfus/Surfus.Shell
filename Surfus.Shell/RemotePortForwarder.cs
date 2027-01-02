@@ -1,12 +1,14 @@
 using System;
-using System.Collections.Generic;
+using System.Buffers.Binary;
 using System.IO;
+using System.Net;
 using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using Surfus.Shell.Exceptions;
 using Surfus.Shell.Messages;
 using Surfus.Shell.Messages.Channel;
+using Surfus.Shell.MessageViews.Channel;
 
 namespace Surfus.Shell
 {
@@ -17,8 +19,10 @@ namespace Surfus.Shell
     /// </summary>
     public sealed class RemotePortForwarder : IMessageHandler, IAsyncDisposable
     {
+        private const int MaxConcurrentConnections = 128;
         private static readonly TimeSpan ConnectionSettlementTimeout = TimeSpan.FromMilliseconds(250);
         private static readonly TimeSpan CancelRequestTimeout = TimeSpan.FromSeconds(2);
+        private static readonly TimeSpan LocalConnectTimeout = TimeSpan.FromSeconds(10);
 
         private readonly SshClient _client;
         private readonly string _requestedRemoteAddress;
@@ -28,15 +32,15 @@ namespace Surfus.Shell
         private readonly CancellationTokenSource _lifetimeCts;
         private readonly TaskCompletionSource _completionTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly object _connectionsLock = new();
-        private readonly List<Task> _connections = new();
+        private readonly ConnectionTracker _trackedConnections = new();
         private IDisposable? _registration;
         private CancellationTokenRegistration _cancelRegistration;
-        private Task? _stopTask;
-        private int _stopped;
-        private int _started;
-        private int _accepting;
+        private int _state;
+        private int _activeConnections;
         private uint _boundPort;
-        private volatile bool _connectionLost;
+        private bool _replyReceived;
+        private uint _replyReportedPort;
+        private string? _replyError;
 
         internal RemotePortForwarder(
             SshClient client,
@@ -50,7 +54,6 @@ namespace Surfus.Shell
             _client = client;
             _requestedRemoteAddress = remoteAddress;
             _requestedPort = (uint)remotePort;
-            _boundPort = (uint)remotePort;
             _localHost = localHost;
             _localPort = localPort;
             _lifetimeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -83,57 +86,79 @@ namespace Surfus.Shell
 
         internal void Register()
         {
-            _registration = _client.RegisterMessageHandler(this);
+            _registration = _client.RegisterMessageHandler(this, this);
         }
 
         internal void OnForwardReply(GlobalRequestReply reply)
         {
-            if (Volatile.Read(ref _stopped) != 0)
+            lock (_connectionsLock)
             {
-                return;
-            }
-            if (TryParseForwardReply(reply, _requestedPort, out var boundPort, out _))
-            {
-                Volatile.Write(ref _boundPort, boundPort);
-                Volatile.Write(ref _accepting, 1);
+                if (State >= ForwardState.Stopping)
+                {
+                    return;
+                }
+                _replyReceived = true;
+                if (TryParseForwardReply(reply, _requestedPort, out var boundPort, out _replyReportedPort, out _replyError))
+                {
+                    Volatile.Write(ref _boundPort, boundPort);
+                    State = ForwardState.Accepting;
+                }
             }
         }
 
-        internal void CompleteStartup(uint boundPort)
+        internal void OnAbandonedForwardReply(GlobalRequestReply reply)
         {
-            Volatile.Write(ref _boundPort, boundPort);
-            Volatile.Write(ref _accepting, 1);
-            Volatile.Write(ref _started, 1);
-            _cancelRegistration = _lifetimeCts.Token.Register(static state => ((RemotePortForwarder)state!).OnLifetimeCanceled(), this);
+            if (!reply.Success)
+            {
+                return;
+            }
+            // Reply callbacks run on the read loop; defer cleanup so the callback returns first.
+            if (!TryParseForwardReply(reply, _requestedPort, out var boundPort, out var reportedPort, out var error))
+            {
+                _replyReportedPort = reportedPort;
+                _ = CleanupInvalidSuccessReplyAsync(error!);
+                return;
+            }
+            _ = SendCancelRequestAsync(boundPort);
+        }
+
+        internal StartupResult CompleteStartup(out string? error)
+        {
+            lock (_connectionsLock)
+            {
+                if (State >= ForwardState.Stopping)
+                {
+                    error = "Connection closed before remote port forwarding started.";
+                    return StartupResult.Stopped;
+                }
+                if (!_replyReceived || _replyError != null)
+                {
+                    error = _replyError ?? "Server returned an invalid tcpip-forward response.";
+                    return StartupResult.InvalidReply;
+                }
+                State = ForwardState.Accepting;
+                _cancelRegistration = _lifetimeCts.Token.Register(static state => ((RemotePortForwarder)state!).OnLifetimeCanceled(), this);
+                error = null;
+                return StartupResult.Started;
+            }
+        }
+
+        internal async Task CleanupInvalidSuccessReplyAsync(string error)
+        {
+            if (_requestedPort != 0 && (_replyReportedPort == 0 || _replyReportedPort == _requestedPort))
+            {
+                await SendCancelRequestAsync(_requestedPort).ConfigureAwait(false);
+                return;
+            }
+            // The server may have bound an unknown or mismatched port; closing the connection releases it.
+            _client.PoisonConnection(new SshException(error));
         }
 
         internal void AbortStartup()
         {
-            Volatile.Write(ref _accepting, 0);
-            lock (_connectionsLock)
-            {
-                Interlocked.Exchange(ref _stopped, 1);
-            }
             var registration = Interlocked.Exchange(ref _registration, null);
             registration?.Dispose();
             _ = StartStop(sendCancelRequest: false);
-        }
-
-        internal async Task CancelLateForwardRequestAsync(Task<GlobalRequestReply> replyTask)
-        {
-            try
-            {
-                var reply = await replyTask.ConfigureAwait(false);
-                if (!reply.Success || !TryParseForwardReply(reply, _requestedPort, out var boundPort, out _))
-                {
-                    return;
-                }
-                await SendCancelRequestAsync(boundPort).ConfigureAwait(false);
-            }
-            catch
-            {
-                // The original request was canceled; any late response is consumed without affecting the session.
-            }
         }
 
         /// <inheritdoc/>
@@ -145,19 +170,13 @@ namespace Surfus.Shell
         {
             lock (_connectionsLock)
             {
-                if (_stopTask != null)
+                if (State >= ForwardState.Stopping)
                 {
-                    return _stopTask;
+                    return _completionTcs.Task;
                 }
-                if (!sendCancelRequest)
-                {
-                    _connectionLost = true;
-                }
-                Interlocked.Exchange(ref _stopped, 1);
-                Volatile.Write(ref _accepting, 0);
-                _stopTask = _completionTcs.Task;
+                State = ForwardState.Stopping;
                 _ = StopAndCompleteAsync(sendCancelRequest);
-                return _stopTask;
+                return _completionTcs.Task;
             }
         }
 
@@ -174,44 +193,38 @@ namespace Surfus.Shell
             }
             finally
             {
+                lock (_connectionsLock)
+                {
+                    State = ForwardState.Stopped;
+                }
                 _completionTcs.TrySetResult();
             }
         }
 
         private async Task StopCoreAsync(bool sendCancelRequest)
         {
-            Task[] connections;
-            lock (_connectionsLock)
-            {
-                Interlocked.Exchange(ref _stopped, 1);
-                Volatile.Write(ref _accepting, 0);
-                connections = _connections.ToArray();
-            }
+            var connections = _trackedConnections.Snapshot();
 
             var registration = Interlocked.Exchange(ref _registration, null);
             registration?.Dispose();
-            try
-            {
-                _lifetimeCts.Cancel();
-            }
-            catch (ObjectDisposedException) { }
+            _lifetimeCts.Cancel();
             _cancelRegistration.Dispose();
 
             Task? cancelTask = null;
-            if (sendCancelRequest && !_connectionLost && Volatile.Read(ref _started) != 0 && Volatile.Read(ref _boundPort) != 0)
+            if (sendCancelRequest && Volatile.Read(ref _boundPort) != 0)
             {
                 cancelTask = SendCancelRequestAsync(Volatile.Read(ref _boundPort));
             }
 
             var settlement = Task.WhenAll(connections);
-            await WaitBoundedAsync(settlement, ConnectionSettlementTimeout).ConfigureAwait(false);
+            await TaskHelpers.WaitBoundedAsync(settlement, ConnectionSettlementTimeout).ConfigureAwait(false);
             if (cancelTask != null)
             {
-                await WaitBoundedAsync(cancelTask, CancelRequestTimeout).ConfigureAwait(false);
+                await TaskHelpers.WaitBoundedAsync(cancelTask, CancelRequestTimeout).ConfigureAwait(false);
             }
             if (settlement.IsCompleted)
             {
-                DisposeLifetimeCts();
+                _lifetimeCts.Dispose();
             }
             else
             {
@@ -221,96 +234,22 @@ namespace Surfus.Shell
 
         private async Task DisposeLifetimeCtsWhenSettledAsync(Task settlement)
         {
-            try
-            {
-                await settlement.ConfigureAwait(false);
-            }
-            catch { }
-            DisposeLifetimeCts();
+            await TaskHelpers.ObserveAsync(settlement).ConfigureAwait(false);
+            _lifetimeCts.Dispose();
         }
 
-        private void DisposeLifetimeCts()
-        {
-            try
-            {
-                _lifetimeCts.Dispose();
-            }
-            catch (ObjectDisposedException) { }
-        }
-
-        private async Task SendCancelRequestAsync(uint boundPort)
+        internal async Task SendCancelRequestAsync(uint boundPort)
         {
             try
             {
                 using var cts = new CancellationTokenSource(CancelRequestTimeout);
-                var request = RemotePortForwarding.CreateCancelRequest(_requestedRemoteAddress, boundPort);
-                var replyTask = _client.SendGlobalRequestAsync(request, cts.Token);
-                try
-                {
-                    await replyTask.WaitAsync(cts.Token).ConfigureAwait(false);
-                }
-                catch
-                {
-                    _ = ObserveAsync(replyTask);
-                }
+                var request = RemotePortForwardingExtensions.CreateCancelRequest(_requestedRemoteAddress, boundPort);
+                await _client.SendGlobalRequestAsync(request, cts.Token, waitForAbandoned: false).ConfigureAwait(false);
             }
             catch
             {
                 // Canceling the listener is best-effort when the connection is already gone or blocked.
             }
-        }
-
-        private static async Task WaitBoundedAsync(Task task, TimeSpan timeout)
-        {
-            if (task.IsCompleted)
-            {
-                try
-                {
-                    await task.ConfigureAwait(false);
-                }
-                catch { }
-                return;
-            }
-            try
-            {
-                await task.WaitAsync(timeout).ConfigureAwait(false);
-            }
-            catch (TimeoutException)
-            {
-                _ = ObserveAsync(task);
-            }
-            catch { }
-        }
-
-        private static async Task ObserveAsync(Task task)
-        {
-            try
-            {
-                await task.ConfigureAwait(false);
-            }
-            catch { }
-        }
-
-        private void TrackConnection(Task task)
-        {
-            _ = task.ContinueWith(
-                static (completed, state) =>
-                {
-                    var (forwarder, tracked) = ((RemotePortForwarder, Task))state!;
-                    lock (forwarder._connectionsLock)
-                    {
-                        forwarder._connections.Remove(tracked);
-                    }
-                    if (completed.IsFaulted)
-                    {
-                        _ = completed.Exception;
-                    }
-                },
-                (this, task),
-                CancellationToken.None,
-                TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default
-            );
         }
 
         Func<IClientMessage, CancellationToken, Task> IMessageHandler.OnSend
@@ -326,40 +265,26 @@ namespace Surfus.Shell
             }
 
             var payload = messageEvent.Payload;
-            var reader = new SpanReader(payload);
-            string channelType;
+            ChannelOpenView header;
             try
             {
-                channelType = reader.ReadAsciiString();
+                header = new ChannelOpenView(payload);
             }
             catch (Exception ex) when (ex is SshException or ArgumentException or IndexOutOfRangeException)
             {
                 return ValueTask.FromResult(false);
             }
 
-            if (channelType != "forwarded-tcpip")
+            if (!header.ChannelType.Is("forwarded-tcpip"u8))
             {
                 return ValueTask.FromResult(false);
             }
 
-            uint senderChannel;
-            try
-            {
-                senderChannel = reader.ReadUInt32();
-            }
-            catch (Exception ex) when (ex is SshException or ArgumentException or IndexOutOfRangeException)
-            {
-                return ValueTask.FromResult(false);
-            }
-
-            uint initialWindowSize;
-            uint maximumPacketSize;
-            uint connectedPort;
             string addressConnected;
+            uint connectedPort;
             try
             {
-                initialWindowSize = reader.ReadUInt32();
-                maximumPacketSize = reader.ReadUInt32();
+                var reader = new SpanReader(header.ExtraData);
                 addressConnected = reader.ReadUtf8String();
                 connectedPort = reader.ReadUInt32();
                 _ = reader.ReadUtf8String();
@@ -371,7 +296,7 @@ namespace Surfus.Shell
             }
             catch (Exception ex) when (ex is SshException or ArgumentException or IndexOutOfRangeException)
             {
-                TryReject(senderChannel, ChannelOpenFailure.ConnectFailed, "Malformed forwarded-tcpip request.");
+                TryReject(header.SenderChannel, ChannelOpenFailure.ConnectFailed, "Malformed forwarded-tcpip request.");
                 messageEvent.Dispose();
                 return ValueTask.FromResult(true);
             }
@@ -381,11 +306,15 @@ namespace Surfus.Shell
                 return ValueTask.FromResult(false);
             }
 
-            var open = new ForwardedTcpIpOpen(senderChannel, initialWindowSize, maximumPacketSize);
-            var accepted = StartAcceptingOpen(open);
-            if (!accepted)
+            var open = new ForwardedTcpIpOpen(header.SenderChannel, header.InitialWindowSize, header.MaximumPacketSize);
+            var result = StartAcceptingOpen(open);
+            if (result == AcceptResult.Busy)
             {
-                TryReject(senderChannel, ChannelOpenFailure.AdministrativelyProhibited, "Forward is not accepting channels.");
+                TryReject(header.SenderChannel, ChannelOpenFailure.ResourceShortage, "Too many forwarded connections.");
+            }
+            else if (result == AcceptResult.Stopped)
+            {
+                TryReject(header.SenderChannel, ChannelOpenFailure.AdministrativelyProhibited, "Forward is not accepting channels.");
             }
             messageEvent.Dispose();
             return ValueTask.FromResult(true);
@@ -393,7 +322,7 @@ namespace Surfus.Shell
 
         private bool MatchesForward(string addressConnected, uint portConnected)
         {
-            if (Volatile.Read(ref _accepting) == 0 || portConnected != Volatile.Read(ref _boundPort))
+            if (State != ForwardState.Accepting || portConnected != Volatile.Read(ref _boundPort))
             {
                 return false;
             }
@@ -401,99 +330,155 @@ namespace Surfus.Shell
             {
                 return true;
             }
-            if (_requestedRemoteAddress is "" or "0.0.0.0" or "::")
+            if (IsWildcardAddress(_requestedRemoteAddress))
             {
-                return true;
+                return MatchesWildcardFamily(_requestedRemoteAddress, addressConnected);
             }
-            return _requestedRemoteAddress.Equals("localhost", StringComparison.OrdinalIgnoreCase)
-                && addressConnected is "127.0.0.1" or "::1" or "localhost";
+            if (_requestedRemoteAddress.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+            {
+                return IsLoopbackAddress(addressConnected);
+            }
+            return AddressesEqual(_requestedRemoteAddress, addressConnected);
         }
 
-        private bool StartAcceptingOpen(ForwardedTcpIpOpen open)
+        private static IPAddress? NormalizeAddress(string address)
+        {
+            if (!IPAddress.TryParse(address, out var parsed))
+            {
+                return null;
+            }
+            return parsed.IsIPv4MappedToIPv6 ? parsed.MapToIPv4() : parsed;
+        }
+
+        private static bool IsWildcardAddress(string address)
+        {
+            var parsed = NormalizeAddress(address);
+            return parsed != null && (parsed.Equals(IPAddress.Any) || parsed.Equals(IPAddress.IPv6Any));
+        }
+
+        private static bool MatchesWildcardFamily(string requested, string connected)
+        {
+            if (!IPAddress.TryParse(connected, out var parsed))
+            {
+                return false;
+            }
+            if (NormalizeAddress(requested)?.Equals(IPAddress.Any) == true)
+            {
+                return parsed.AddressFamily == AddressFamily.InterNetwork || parsed.IsIPv4MappedToIPv6;
+            }
+            return parsed.AddressFamily == AddressFamily.InterNetworkV6;
+        }
+
+        private static bool IsLoopbackAddress(string address) =>
+            string.Equals(address, "localhost", StringComparison.OrdinalIgnoreCase)
+            || NormalizeAddress(address) is { } parsed && IPAddress.IsLoopback(parsed);
+
+        private static bool AddressesEqual(string left, string right) =>
+            NormalizeAddress(left) is { } leftAddress && NormalizeAddress(right) is { } rightAddress && leftAddress.Equals(rightAddress);
+
+        private AcceptResult StartAcceptingOpen(ForwardedTcpIpOpen open)
         {
             lock (_connectionsLock)
             {
-                if (Volatile.Read(ref _stopped) != 0 || Volatile.Read(ref _accepting) == 0)
+                if (State != ForwardState.Accepting)
                 {
-                    return false;
+                    return AcceptResult.Stopped;
                 }
-                var task = AcceptForwardedChannelAsync(open);
-                _connections.Add(task);
-                TrackConnection(task);
-                return true;
+                if (Interlocked.Increment(ref _activeConnections) > MaxConcurrentConnections)
+                {
+                    Interlocked.Decrement(ref _activeConnections);
+                    return AcceptResult.Busy;
+                }
+                _trackedConnections.Add(AcceptForwardedChannelAsync(open));
+                return AcceptResult.Accepted;
             }
         }
 
         private async Task AcceptForwardedChannelAsync(ForwardedTcpIpOpen open)
         {
-            using var tcpClient = new TcpClient();
-            SshChannel? channel = null;
             try
             {
-                var token = _lifetimeCts.Token;
+                using var tcpClient = new TcpClient();
+                SshChannel? channel = null;
                 try
                 {
-                    await tcpClient.ConnectAsync(_localHost, _localPort, token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (token.IsCancellationRequested)
-                {
-                    TryReject(open.SenderChannel, ChannelOpenFailure.AdministrativelyProhibited, "Forward was canceled.");
-                    return;
-                }
-                catch (Exception ex) when (ex is SocketException or IOException or ArgumentException or ObjectDisposedException)
-                {
-                    TryReject(open.SenderChannel, ChannelOpenFailure.ConnectFailed, "Local destination is unavailable.");
-                    return;
-                }
+                    var token = _lifetimeCts.Token;
+                    using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    connectCts.CancelAfter(LocalConnectTimeout);
+                    try
+                    {
+                        await tcpClient.ConnectAsync(_localHost, _localPort, connectCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested)
+                    {
+                        TryReject(open.SenderChannel, ChannelOpenFailure.AdministrativelyProhibited, "Forward was canceled.");
+                        return;
+                    }
+                    catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                    {
+                        TryReject(open.SenderChannel, ChannelOpenFailure.ConnectFailed, "Local destination connect timed out.");
+                        return;
+                    }
+                    catch (Exception ex) when (ex is SocketException or IOException or ArgumentException or ObjectDisposedException)
+                    {
+                        TryReject(open.SenderChannel, ChannelOpenFailure.ConnectFailed, "Local destination is unavailable.");
+                        return;
+                    }
 
-                if (token.IsCancellationRequested)
-                {
-                    TryReject(open.SenderChannel, ChannelOpenFailure.AdministrativelyProhibited, "Forward was canceled.");
-                    return;
-                }
+                    if (token.IsCancellationRequested)
+                    {
+                        TryReject(open.SenderChannel, ChannelOpenFailure.AdministrativelyProhibited, "Forward was canceled.");
+                        return;
+                    }
 
-                channel = _client.TryAcceptIncomingChannel(open.SenderChannel, open.InitialWindowSize, open.MaximumPacketSize);
-                if (channel == null)
-                {
-                    TryReject(open.SenderChannel, ChannelOpenFailure.ResourceShortage, "Unable to accept forwarded channel.");
-                    return;
-                }
+                    channel = _client.TryAcceptIncomingChannel(open.SenderChannel, open.InitialWindowSize, open.MaximumPacketSize);
+                    if (channel == null)
+                    {
+                        TryReject(open.SenderChannel, ChannelOpenFailure.ResourceShortage, "Unable to accept forwarded channel.");
+                        return;
+                    }
+                    channel.RejectExtendedData = true;
 
-                bool confirmed;
-                try
-                {
-                    confirmed = await channel.SendOpenConfirmationAsync(token).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                    when (ex is SshException or OperationCanceledException or IOException or SocketException or ObjectDisposedException)
-                {
-                    confirmed = false;
-                }
-                if (!confirmed)
-                {
-                    var rejectedChannel = channel;
-                    channel = null;
-                    await rejectedChannel.DisposeAsync().ConfigureAwait(false);
-                    TryReject(open.SenderChannel, ChannelOpenFailure.AdministrativelyProhibited, "Forwarded channel was not accepted.");
-                    return;
-                }
+                    bool confirmed;
+                    try
+                    {
+                        confirmed = await channel.SendOpenConfirmationAsync(token).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                        when (ex is SshException or OperationCanceledException or IOException or SocketException or ObjectDisposedException)
+                    {
+                        confirmed = false;
+                    }
+                    if (!confirmed)
+                    {
+                        var rejectedChannel = channel;
+                        channel = null;
+                        await rejectedChannel.DisposeAsync().ConfigureAwait(false);
+                        TryReject(open.SenderChannel, ChannelOpenFailure.AdministrativelyProhibited, "Forwarded channel was not accepted.");
+                        return;
+                    }
 
-                await SshClientExtensions.RelayConnectionAsync(tcpClient, channel, token).ConfigureAwait(false);
-            }
-            catch (Exception)
-            {
-                // Contain per-forwarded-channel failures so other forwarded channels and the session continue.
+                    await SshClientExtensions.RelayConnectionAsync(tcpClient, channel, token).ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    // Contain per-forwarded-channel failures so other forwarded channels and the session continue.
+                }
+                finally
+                {
+                    if (channel != null)
+                    {
+                        try
+                        {
+                            await channel.DisposeWithSafeCloseAsync().ConfigureAwait(false);
+                        }
+                        catch { }
+                    }
+                }
             }
             finally
             {
-                if (channel != null)
-                {
-                    try
-                    {
-                        await channel.DisposeWithSafeCloseAsync().ConfigureAwait(false);
-                    }
-                    catch { }
-                }
+                Interlocked.Decrement(ref _activeConnections);
             }
         }
 
@@ -511,13 +496,22 @@ namespace Surfus.Shell
 
         void IMessageHandler.OnError(Exception error)
         {
-            _connectionLost = true;
             _ = StartStop(sendCancelRequest: false);
         }
 
-        internal static bool TryParseForwardReply(GlobalRequestReply reply, uint requestedPort, out uint boundPort, out string? error)
+        internal static bool TryParseForwardReply(GlobalRequestReply reply, uint requestedPort, out uint boundPort, out string? error) =>
+            TryParseForwardReply(reply, requestedPort, out boundPort, out _, out error);
+
+        private static bool TryParseForwardReply(
+            GlobalRequestReply reply,
+            uint requestedPort,
+            out uint boundPort,
+            out uint reportedPort,
+            out string? error
+        )
         {
             boundPort = requestedPort;
+            reportedPort = 0;
             error = null;
             if (!reply.Success)
             {
@@ -538,14 +532,48 @@ namespace Surfus.Shell
                 error = "Server returned a malformed tcpip-forward response.";
                 return false;
             }
-            var returnedPort = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(reply.Payload);
+            var returnedPort = BinaryPrimitives.ReadUInt32BigEndian(reply.Payload);
             if (returnedPort == 0 || returnedPort > 65535)
             {
                 error = "Server returned an invalid forwarded port.";
                 return false;
             }
+            reportedPort = returnedPort;
+            if (requestedPort != 0 && returnedPort != requestedPort)
+            {
+                error = "Server returned an unexpected forwarded port.";
+                return false;
+            }
             boundPort = returnedPort;
             return true;
+        }
+
+        internal enum StartupResult
+        {
+            Started,
+            InvalidReply,
+            Stopped,
+        }
+
+        private enum ForwardState
+        {
+            Created,
+            Accepting,
+            Stopping,
+            Stopped,
+        }
+
+        private ForwardState State
+        {
+            get => (ForwardState)Volatile.Read(ref _state);
+            set => Volatile.Write(ref _state, (int)value);
+        }
+
+        private enum AcceptResult
+        {
+            Accepted,
+            Stopped,
+            Busy,
         }
 
         private readonly record struct ForwardedTcpIpOpen(uint SenderChannel, uint InitialWindowSize, uint MaximumPacketSize);
