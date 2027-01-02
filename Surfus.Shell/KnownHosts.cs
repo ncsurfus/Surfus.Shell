@@ -6,17 +6,21 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Surfus.Shell.Authentication;
 
 namespace Surfus.Shell
 {
     /// <summary>
     /// OpenSSH known_hosts verifier for <see cref="SshClient.HostKeyCallback"/>.
-    /// Supports the key formats Surfus.Shell supports (RSA and ECDSA, not ssh-ed25519). Plain entries and
-    /// OpenSSH |1| (HMAC-SHA1) hashed entries are supported. @revoked entries reject a matching key regardless
-    /// of their host field; other @-marker entries such as @cert-authority are ignored rather than treated as
-    /// pinned host keys. Setting addNewHosts: true appends keys only for hosts that have no entries yet
-    /// (first-use trust); hosts that already have entries presenting a non-matching key are rejected without
-    /// file changes.
+    /// Supports the key formats Surfus.Shell supports (RSA and ECDSA, not ssh-ed25519). Plain entries,
+    /// OpenSSH |1| (HMAC-SHA1) hashed entries, host wildcard patterns, @cert-authority entries for host
+    /// certificates, and @revoked entries are supported. Host certificates are accepted only when signed by
+    /// a matching CA, within their validity window, valid for the target host principal, and free of critical
+    /// options; an untrusted or unsupported certificate falls back to matching a plain host key pin for its
+    /// underlying key. @revoked entries reject a matching presented key, underlying host key, or CA key
+    /// regardless of their host field. Setting addNewHosts: true appends plain keys only for hosts that have no
+    /// entries yet (first-use trust); a matching @cert-authority entry counts as an entry so plain keys and
+    /// invalid certificates are not enrolled, and unsupported certificates are never enrolled.
     /// </summary>
     public static class KnownHosts
     {
@@ -24,6 +28,13 @@ namespace Surfus.Shell
             OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal
         );
         private static readonly char[] FieldSeparators = [' ', '\t', '\r', '\n', '\v', '\f'];
+
+        private enum LineMarker
+        {
+            None,
+            CertAuthority,
+            Revoked,
+        }
 
         /// <summary>
         /// The default per-user known_hosts path (~/.ssh/known_hosts).
@@ -46,17 +57,18 @@ namespace Surfus.Shell
             string? knownHostsPath = null
         )
         {
-            var hostPattern = BuildHostPattern(host, port);
+            var (hostPattern, bareHost) = BuildHost(host, port);
             var resolvedPath = ResolvePath(knownHostsPath);
-            return (keyBlob, cancellationToken) => VerifyCoreAsync(hostPattern, keyBlob, addNewHosts, resolvedPath, cancellationToken);
+            return (keyBlob, cancellationToken) =>
+                VerifyCoreAsync(hostPattern, bareHost, keyBlob, addNewHosts, resolvedPath, cancellationToken);
         }
 
         /// <summary>
-        /// Verifies a presented K_S host key blob against a known_hosts file.
+        /// Verifies a presented K_S host key blob or host certificate blob against a known_hosts file.
         /// </summary>
         /// <param name="host">The target SSH host name or IP address (with or without IPv6 brackets).</param>
         /// <param name="port">The target SSH port.</param>
-        /// <param name="keyBlob">The presented host key blob (K_S) whose leading string is the key format name.</param>
+        /// <param name="keyBlob">The presented host key or certificate blob (K_S) whose leading string is the key format name.</param>
         /// <param name="addNewHosts">When true, append keys of unknown hosts (trust on first use). Defaults to false.</param>
         /// <param name="knownHostsPath">Optional custom known_hosts path; defaults to <see cref="DefaultFilePath"/>.</param>
         /// <param name="cancellationToken">Token used to cancel the verification.</param>
@@ -69,8 +81,8 @@ namespace Surfus.Shell
             CancellationToken cancellationToken = default
         )
         {
-            var hostPattern = BuildHostPattern(host, port);
-            return VerifyCoreAsync(hostPattern, keyBlob, addNewHosts, ResolvePath(knownHostsPath), cancellationToken);
+            var (hostPattern, bareHost) = BuildHost(host, port);
+            return VerifyCoreAsync(hostPattern, bareHost, keyBlob, addNewHosts, ResolvePath(knownHostsPath), cancellationToken);
         }
 
         private static string ResolvePath(string? knownHostsPath)
@@ -86,7 +98,9 @@ namespace Surfus.Shell
             return knownHostsPath;
         }
 
-        internal static string BuildHostPattern(string host, int port)
+        internal static string BuildHostPattern(string host, int port) => BuildHost(host, port).HostPattern;
+
+        private static (string HostPattern, string BareHost) BuildHost(string host, int port)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(host);
             if (port < 1 || port > 65535)
@@ -119,11 +133,12 @@ namespace Surfus.Shell
             }
 
             var normalizedHost = bareHost.ToLowerInvariant();
-            return port == 22 ? normalizedHost : $"[{normalizedHost}]:{port}";
+            return (port == 22 ? normalizedHost : $"[{normalizedHost}]:{port}", normalizedHost);
         }
 
         private static async Task<bool> VerifyCoreAsync(
             string hostPattern,
+            string bareHost,
             ReadOnlyMemory<byte> keyBlob,
             bool addNewHosts,
             string knownHostsPath,
@@ -133,6 +148,20 @@ namespace Surfus.Shell
             if (!TryGetKeyType(keyBlob.Span, out var keyType))
             {
                 return false;
+            }
+
+            OpenSshCertificate? certificate = null;
+            var certificateVerified = false;
+            if (OpenSshCertificate.IsCertificateKeyType(keyType))
+            {
+                if (OpenSshCertificate.TryParse(keyBlob.Span, out certificate))
+                {
+                    certificateVerified = true;
+                }
+                else if (!OpenSshCertificate.TryParseUnverified(keyBlob.Span, out certificate))
+                {
+                    return false;
+                }
             }
 
             var canonicalPath = Path.GetFullPath(knownHostsPath);
@@ -146,7 +175,16 @@ namespace Surfus.Shell
                     return false;
                 }
 
-                var (revoked, matched, hostHasEntries) = Evaluate(lines, hostPattern, keyType, keyBlob.Span);
+                var (revoked, matched, hostHasEntries) = Evaluate(
+                    lines,
+                    hostPattern,
+                    bareHost,
+                    keyType,
+                    keyBlob.Span,
+                    certificate,
+                    certificateVerified,
+                    DateTimeOffset.UtcNow
+                );
                 if (revoked)
                 {
                     return false;
@@ -155,12 +193,20 @@ namespace Surfus.Shell
                 {
                     return true;
                 }
-                if (hostHasEntries || !addNewHosts)
+                if (hostHasEntries || !addNewHosts || (certificate != null && !certificateVerified))
                 {
                     return false;
                 }
 
-                AppendEntry(canonicalPath, hostPattern, keyType, keyBlob.Span);
+                if (certificate != null)
+                {
+                    // Untrusted certificates never enter known_hosts; TOFU pins the underlying host key.
+                    AppendEntry(canonicalPath, hostPattern, certificate.PublicKeyType, certificate.PublicKeyBlob.Span);
+                }
+                else
+                {
+                    AppendEntry(canonicalPath, hostPattern, keyType, keyBlob.Span);
+                }
                 return true;
             }
             finally
@@ -213,8 +259,12 @@ namespace Surfus.Shell
         private static (bool Revoked, bool Matched, bool HostHasEntries) Evaluate(
             string[] lines,
             string hostPattern,
+            string bareHost,
             string keyType,
-            ReadOnlySpan<byte> keyBlob
+            ReadOnlySpan<byte> keyBlob,
+            OpenSshCertificate? certificate,
+            bool certificateVerified,
+            DateTimeOffset now
         )
         {
             var revoked = false;
@@ -232,15 +282,21 @@ namespace Surfus.Shell
 
                 var fields = trimmed.Split(FieldSeparators, StringSplitOptions.RemoveEmptyEntries);
                 var offset = 0;
-                var isRevoked = false;
+                var marker = LineMarker.None;
                 if (fields[0].StartsWith('@'))
                 {
-                    // Only @revoked marks a pinned key; CA and other markers are ignored.
-                    if (!fields[0].Equals("@revoked", StringComparison.Ordinal))
+                    if (fields[0].Equals("@revoked", StringComparison.Ordinal))
+                    {
+                        marker = LineMarker.Revoked;
+                    }
+                    else if (fields[0].Equals("@cert-authority", StringComparison.Ordinal))
+                    {
+                        marker = LineMarker.CertAuthority;
+                    }
+                    else
                     {
                         continue;
                     }
-                    isRevoked = true;
                     offset = 1;
                 }
 
@@ -262,10 +318,34 @@ namespace Surfus.Shell
                     continue;
                 }
 
-                var keyMatches = lineKeyType == keyType && storedKey.AsSpan().SequenceEqual(keyBlob);
-                if (isRevoked)
+                if (marker == LineMarker.Revoked)
                 {
-                    revoked |= keyMatches;
+                    revoked |= KeyLineMatches(lineKeyType, storedKey, keyType, keyBlob);
+                    if (certificate != null)
+                    {
+                        revoked |= KeyLineMatches(lineKeyType, storedKey, certificate.PublicKeyType, certificate.PublicKeyBlob.Span);
+                        revoked |= KeyLineMatches(lineKeyType, storedKey, certificate.CAKeyType, certificate.CAPublicKeyBlob.Span);
+                    }
+                    continue;
+                }
+
+                if (marker == LineMarker.CertAuthority)
+                {
+                    if (!HostFieldMatches(hostsField, hostPattern, hostPatternBytes))
+                    {
+                        continue;
+                    }
+
+                    hostHasEntries = true;
+                    if (
+                        certificateVerified
+                        && certificate != null
+                        && KeyLineMatches(lineKeyType, storedKey, certificate.CAKeyType, certificate.CAPublicKeyBlob.Span)
+                        && certificate.IsValidForHost(bareHost, now)
+                    )
+                    {
+                        matched = true;
+                    }
                     continue;
                 }
 
@@ -275,11 +355,22 @@ namespace Surfus.Shell
                 }
 
                 hostHasEntries = true;
-                matched |= keyMatches;
+                if (certificate != null)
+                {
+                    // Mirror OpenSSH's certificate downgrade: a pinned plain host key still authenticates the host.
+                    matched |= KeyLineMatches(lineKeyType, storedKey, certificate.PublicKeyType, certificate.PublicKeyBlob.Span);
+                }
+                else
+                {
+                    matched |= KeyLineMatches(lineKeyType, storedKey, keyType, keyBlob);
+                }
             }
 
             return (revoked, matched, hostHasEntries);
         }
+
+        private static bool KeyLineMatches(string lineKeyType, byte[] storedKey, string keyType, ReadOnlySpan<byte> keyBlob) =>
+            string.Equals(lineKeyType, keyType, StringComparison.Ordinal) && storedKey.AsSpan().SequenceEqual(keyBlob);
 
         private static bool HostFieldMatches(string hostsField, string hostPattern, byte[] hostPatternBytes)
         {
@@ -307,6 +398,10 @@ namespace Surfus.Shell
             if (token.StartsWith("|1|", StringComparison.Ordinal))
             {
                 return HashedTokenMatches(token, hostPatternBytes);
+            }
+            if (token.IndexOf('*') >= 0 || token.IndexOf('?') >= 0)
+            {
+                return SshWildcard.Matches(hostPattern, token, ignoreCase: true);
             }
             return token.Equals(hostPattern, StringComparison.OrdinalIgnoreCase);
         }

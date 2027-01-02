@@ -78,5 +78,7 @@ accepting any host key or on implicit legacy algorithm offers must make those ch
   fresh compatibility arrays.
 - `SshAlgorithms.CreateModern()` and `SshSecureClient` remain available with the behavior described
   above.
-- Host-key verification still supports RSA and ECDSA only; Ed25519 host keys and OpenSSH certificates
-  remain unsupported and require a separate feature.
+- Host-key verification supports RSA and ECDSA keys and OpenSSH host certificates for those key types,
+  including `@cert-authority` entries in `known_hosts`. Ed25519 host keys and certificates remain
+  unsupported. See [OpenSSH Certificates](openssh-certificates.md) for certificate behavior and the
+  user-certificate authentication API.

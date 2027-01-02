@@ -163,15 +163,16 @@ public sealed class KnownHostsVerifierTests : IDisposable
     }
 
     [Fact]
-    public async Task CertAuthorityMarker_IsNotTreatedAsPinnedHostKey()
+    public async Task CertAuthorityMarker_CountsAsHostEntryAndIsNotTreatedAsPinnedHostKey()
     {
         var blob = MakeKeyBlob("ssh-rsa", 6);
         await File.WriteAllLinesAsync(_path, [Line("example.com", "ssh-rsa", blob, marker: "@cert-authority")]);
+        var before = await File.ReadAllBytesAsync(_path);
 
-        // CA lines are skipped for pinning, so the host counts as unknown.
+        // A CA line is not a pinned host key, but it prevents first-use enrollment of a plain key.
         Assert.False(await KnownHosts.VerifyAsync("example.com", 22, blob, knownHostsPath: _path));
-        Assert.True(await KnownHosts.VerifyAsync("example.com", 22, blob, addNewHosts: true, knownHostsPath: _path));
-        Assert.True(await KnownHosts.VerifyAsync("example.com", 22, blob, knownHostsPath: _path));
+        Assert.False(await KnownHosts.VerifyAsync("example.com", 22, blob, addNewHosts: true, knownHostsPath: _path));
+        Assert.Equal(before, await File.ReadAllBytesAsync(_path));
     }
 
     [Fact]

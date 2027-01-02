@@ -36,6 +36,7 @@ public sealed class OpenSshTestServer : IAsyncDisposable
     public Func<ReadOnlyMemory<byte>, CancellationToken, Task<bool>> HostKeyVerifier { get; }
     public string PrivateKeyPath { get; }
     public string RsaPrivateKeyPath { get; }
+    public string? HostCertificateAuthorityPublicKeyPath { get; }
     public string Stderr => _stderr.Text;
 
     private OpenSshTestServer(
@@ -45,6 +46,7 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         string hostKeyPath,
         string privateKeyPath,
         string rsaPrivateKeyPath,
+        string? hostCertificateAuthorityPublicKeyPath,
         StderrSink stderr,
         Task stdoutPump,
         Task stderrPump)
@@ -66,6 +68,7 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         HostKeyVerifier = KnownHosts.CreateCallback("127.0.0.1", (ushort)port, knownHostsPath: KnownHostsPath);
         PrivateKeyPath = privateKeyPath;
         RsaPrivateKeyPath = rsaPrivateKeyPath;
+        HostCertificateAuthorityPublicKeyPath = hostCertificateAuthorityPublicKeyPath;
         _stderr = stderr;
         _stdoutPump = stdoutPump;
         _stderrPump = stderrPump;
@@ -77,7 +80,10 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         string? macs = null,
         string? rekeyLimit = null,
         string? clientAliveInterval = null,
-        string? clientAliveCountMax = null) =>
+        string? clientAliveCountMax = null,
+        string? trustedUserCaKeysPath = null,
+        string? hostCertificatePrincipal = null,
+        string? hostCertificateValidity = null) =>
         StartCoreAsync(
             ResolveTools(),
             kexAlgorithms,
@@ -87,7 +93,10 @@ public sealed class OpenSshTestServer : IAsyncDisposable
             tempParent: null,
             startupTimeout: TimeSpan.FromSeconds(10),
             clientAliveInterval: clientAliveInterval,
-            clientAliveCountMax: clientAliveCountMax);
+            clientAliveCountMax: clientAliveCountMax,
+            trustedUserCaKeysPath: trustedUserCaKeysPath,
+            hostCertificatePrincipal: hostCertificatePrincipal,
+            hostCertificateValidity: hostCertificateValidity);
 
     internal static async Task<OpenSshTestServer> StartCoreAsync(
         OpenSshTools tools,
@@ -98,7 +107,10 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         string? tempParent,
         TimeSpan startupTimeout,
         string? clientAliveInterval = null,
-        string? clientAliveCountMax = null)
+        string? clientAliveCountMax = null,
+        string? trustedUserCaKeysPath = null,
+        string? hostCertificatePrincipal = null,
+        string? hostCertificateValidity = null)
     {
         var tempDir = Path.Combine(tempParent ?? Path.GetTempPath(), $"surfus-sshd-{Guid.NewGuid():N}");
         CreatePrivateDirectory(tempDir);
@@ -108,6 +120,34 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         {
             var hostKeyPath = Path.Combine(tempDir, "host_key");
             await RunAsync(tools.SshKeygen, ["-t", "ecdsa", "-b", "256", "-f", hostKeyPath, "-N", ""]);
+
+            string? hostCertificatePath = null;
+            string? hostCertificateCaPublicKeyPath = null;
+            if (hostCertificatePrincipal != null)
+            {
+                var hostCaKeyPath = Path.Combine(tempDir, "host_ca");
+                await RunAsync(tools.SshKeygen, ["-t", "ecdsa", "-b", "256", "-f", hostCaKeyPath, "-N", ""]);
+                var signArgs = new List<string>
+                {
+                    "-q",
+                    "-s",
+                    hostCaKeyPath,
+                    "-I",
+                    "surfus-test-host",
+                    "-h",
+                    "-n",
+                    hostCertificatePrincipal,
+                };
+                if (hostCertificateValidity != null)
+                {
+                    signArgs.Add("-V");
+                    signArgs.Add(hostCertificateValidity);
+                }
+                signArgs.Add(hostKeyPath + ".pub");
+                await RunAsync(tools.SshKeygen, signArgs);
+                hostCertificatePath = hostKeyPath + "-cert.pub";
+                hostCertificateCaPublicKeyPath = hostCaKeyPath + ".pub";
+            }
 
             var userKeyPath = Path.Combine(tempDir, "user_key");
             await RunAsync(tools.SshKeygen, ["-t", "ecdsa", "-b", "256", "-f", userKeyPath, "-N", "", "-m", "PEM"]);
@@ -130,7 +170,9 @@ public sealed class OpenSshTestServer : IAsyncDisposable
                     Port {port}
                     ListenAddress 127.0.0.1
                     HostKey {QuoteConfigValue(hostKeyPath)}
+                    {(hostCertificatePath != null ? $"HostCertificate {QuoteConfigValue(hostCertificatePath)}" : "")}
                     AuthorizedKeysFile {QuoteConfigValue(authKeysPath)}
+                    {(trustedUserCaKeysPath != null ? $"TrustedUserCAKeys {QuoteConfigValue(trustedUserCaKeysPath)}" : "")}
                     PasswordAuthentication no
                     PubkeyAuthentication yes
                     StrictModes no
@@ -170,6 +212,7 @@ public sealed class OpenSshTestServer : IAsyncDisposable
                         hostKeyPath,
                         userKeyPath,
                         rsaKeyPath,
+                        hostCertificateCaPublicKeyPath,
                         sink,
                         stdoutPump,
                         stderrPump);

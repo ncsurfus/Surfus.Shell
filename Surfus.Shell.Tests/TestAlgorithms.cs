@@ -23,10 +23,15 @@ internal static class TestAlgorithms
 
     internal static readonly string[] ModernHostKey =
     [
+        "rsa-sha2-512-cert-v01@openssh.com",
+        "rsa-sha2-256-cert-v01@openssh.com",
         "rsa-sha2-512",
         "rsa-sha2-256",
+        "ecdsa-sha2-nistp256-cert-v01@openssh.com",
         "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384-cert-v01@openssh.com",
         "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521-cert-v01@openssh.com",
         "ecdsa-sha2-nistp521",
     ];
 
@@ -52,7 +57,7 @@ internal static class TestAlgorithms
 
     internal static readonly string[] LegacyCompatibleMac = [.. ModernMac, "hmac-sha1-96", "hmac-sha1"];
 
-    internal static readonly string[] LegacyCompatibleHostKey = [.. ModernHostKey, "ssh-rsa"];
+    internal static readonly string[] LegacyCompatibleHostKey = [.. ModernHostKey, "ssh-rsa-cert-v01@openssh.com", "ssh-rsa"];
 
     internal static readonly string[] LegacyCompatibleKeyExchange =
     [
