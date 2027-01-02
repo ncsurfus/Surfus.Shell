@@ -81,8 +81,8 @@ public class CryptoFixTests
         var iv = new byte[12];
         RandomNumberGenerator.Fill(iv);
 
-        // Wire body: padding_length=4, 6 payload bytes, 4 padding bytes.
-        var body = new byte[] { 4, 0x14, 1, 2, 3, 4, 5, 0xAA, 0xBB, 0xCC, 0xDD };
+        // Wire body: padding_length=9, 6 payload bytes, 9 padding bytes; total aligns to AES block size (16).
+        var body = new byte[] { 9, 0x14, 1, 2, 3, 4, 5, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x11, 0x22, 0x33 };
         var packetSize = body.Length;
 
         var buffer = new byte[4 + packetSize + 16];

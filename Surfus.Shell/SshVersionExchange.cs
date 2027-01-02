@@ -19,11 +19,17 @@ internal readonly record struct VersionExchangeResult(string ServerVersion, IRea
 /// </summary>
 internal static class SshVersionExchange
 {
-    private const int MaxLineLength = 255;
+    internal const int MaxIdentificationLength = 255;
+    internal const int MaxBannerLineLength = 4096;
+    internal const int MaxBannerTotalBytes = 64 * 1024;
     private const int MaxBannerLines = 1024;
 
     public static async Task<VersionExchangeResult> ExchangeAsync(
-        Stream stream, string clientVersion, CancellationToken cancellationToken)
+        Stream stream,
+        string clientVersion,
+        CancellationToken cancellationToken,
+        Action<string>? onBanner = null
+    )
     {
         // Send client version immediately to reduce round-trip latency.
         var clientBytes = Encoding.ASCII.GetBytes(clientVersion + "\r\n");
@@ -32,8 +38,10 @@ internal static class SshVersionExchange
 
         // Read lines until we find the version string.
         var bannerLines = new List<string>();
-        var buffer = new byte[MaxLineLength + 1];
+        var buffer = new byte[MaxBannerLineLength + 2];
         var pos = 0;
+        var bannerBytes = 0;
+        var identificationCandidate = false;
 
         while (true)
         {
@@ -50,22 +58,14 @@ internal static class SshVersionExchange
 
                 if (end >= 4 && buffer[0] == 'S' && buffer[1] == 'S' && buffer[2] == 'H' && buffer[3] == '-')
                 {
-                    if (!IsValidVersionString(buffer.AsSpan(0, end)))
-                    {
-                        throw new SshException("Server version contains invalid characters.");
-                    }
-                    var version = Encoding.ASCII.GetString(buffer, 0, end);
-                    var isSsh2 = version.StartsWith("SSH-2.0-", StringComparison.Ordinal);
-                    var isSsh199 = version.StartsWith("SSH-1.99-", StringComparison.Ordinal);
-                    if (!isSsh2 && !isSsh199)
-                    {
-                        throw new SshException("Server version is not supported.");
-                    }
-                    if (version.Length <= (isSsh2 ? "SSH-2.0-".Length : "SSH-1.99-".Length))
-                    {
-                        throw new SshException("Server version is not supported: software version is empty.");
-                    }
+                    var version = ParseServerVersion(buffer.AsSpan(0, end));
                     return new VersionExchangeResult(version, bannerLines);
+                }
+
+                bannerBytes += pos + 1;
+                if (bannerBytes > MaxBannerTotalBytes)
+                {
+                    throw new SshException($"Failed to exchange SSH version. Banner text exceeds {MaxBannerTotalBytes} bytes.");
                 }
 
                 // Strip control characters (C0, DEL, C1, CR, ESC) so untrusted banners cannot emit terminal escapes.
@@ -77,22 +77,68 @@ internal static class SshVersionExchange
                         decodedBanner.Append(ch);
                     }
                 }
-                bannerLines.Add(decodedBanner.ToString());
+                var banner = decodedBanner.ToString();
+                bannerLines.Add(banner);
+                onBanner?.Invoke(banner);
                 if (bannerLines.Count >= MaxBannerLines)
                 {
                     throw new SshException("Too many banner lines before version string.");
                 }
                 pos = 0;
+                identificationCandidate = false;
                 continue;
             }
 
             pos++;
-            // Count CRLF (or LF) against the 255-byte RFC 4253 limit: pos+1 is total line bytes including LF.
-            if (pos + 1 > MaxLineLength)
+            // RFC 4253 §4.2 applies the 255-byte limit to the identification string only.
+            if (!identificationCandidate && pos == 4)
             {
-                throw new SshException($"Failed to exchange SSH version. Line exceeds {MaxLineLength} bytes.");
+                identificationCandidate = buffer[0] == 'S' && buffer[1] == 'S' && buffer[2] == 'H' && buffer[3] == '-';
+            }
+            var lineLimit = identificationCandidate ? MaxIdentificationLength : MaxBannerLineLength;
+            // Count CRLF (or LF) against the line limit: pos+1 is total line bytes including LF.
+            if (pos + 1 > lineLimit)
+            {
+                throw identificationCandidate
+                    ? new SshException($"Failed to exchange SSH version. Identification exceeds {MaxIdentificationLength} bytes.")
+                    : new SshException($"Failed to exchange SSH version. Banner line exceeds {MaxBannerLineLength} bytes.");
             }
         }
+    }
+
+    private static string ParseServerVersion(ReadOnlySpan<byte> bytes)
+    {
+        if (!IsValidVersionString(bytes))
+        {
+            throw new SshException("Server version contains invalid characters.");
+        }
+
+        var version = Encoding.ASCII.GetString(bytes);
+        string prefix;
+        if (version.StartsWith("SSH-2.0-", StringComparison.Ordinal))
+        {
+            prefix = "SSH-2.0-";
+        }
+        else if (version.StartsWith("SSH-1.99-", StringComparison.Ordinal))
+        {
+            prefix = "SSH-1.99-";
+        }
+        else
+        {
+            throw new SshException("Server version is not supported.");
+        }
+
+        // The software version token ends at the optional SP comment separator and must be non-empty.
+        var tokenEnd = version.IndexOf(' ', prefix.Length);
+        if (tokenEnd < 0)
+        {
+            tokenEnd = version.Length;
+        }
+        if (tokenEnd == prefix.Length)
+        {
+            throw new SshException("Server version is not supported: software version is empty.");
+        }
+        return version;
     }
 
     private static bool IsValidVersionString(ReadOnlySpan<byte> bytes)

@@ -10,9 +10,9 @@ using System.Threading.Tasks;
 using Surfus.Shell.Authentication;
 using Surfus.Shell.Diagnostics;
 using Surfus.Shell.Exceptions;
-using Surfus.Shell.MessageViews;
 using Surfus.Shell.Messages;
 using Surfus.Shell.Messages.Channel;
+using Surfus.Shell.MessageViews;
 
 [assembly: InternalsVisibleTo("Surfus.Shell.Tests")]
 
@@ -152,7 +152,10 @@ namespace Surfus.Shell
         private readonly object _handlersLock = new();
         private ImmutableList<IMessageHandler> _messageHandlers = ImmutableList.Create<IMessageHandler>();
 
-        // Touched only by the read loop; true between receiving KEXINIT and NEWKEYS under strict KEX.
+        // Read-loop strict KEX state: the marker is negotiated only in the initial KEXINIT, and ordering
+        // restrictions apply only until the initial NEWKEYS. Sequence resets still apply to later rekeys.
+        private bool _initialKexInitReceived;
+        private bool _receivedTransportPacket;
         private bool _strictKexWindowOpen;
 
         /// <summary>
@@ -497,9 +500,7 @@ namespace Surfus.Shell
             FailWriteGate(error);
             // Cancellation from connection teardown must not mask the teardown's own error.
             var notification =
-                error is not OperationCanceledException || !_closeCts.IsCancellationRequested
-                    ? ReserveHandlerError(error)
-                    : null;
+                error is not OperationCanceledException || !_closeCts.IsCancellationRequested ? ReserveHandlerError(error) : null;
             _closeCts.Cancel();
             FailPendingGlobalRequests(error);
             try
@@ -617,7 +618,14 @@ namespace Surfus.Shell
                     tcp.Dispose();
                     throw;
                 }
-                return (tcp.GetStream(), () => { tcp.Dispose(); return ValueTask.CompletedTask; });
+                return (
+                    tcp.GetStream(),
+                    () =>
+                    {
+                        tcp.Dispose();
+                        return ValueTask.CompletedTask;
+                    }
+                );
             };
             _requestReplies = new RequestReplyDispatcher(_closeCts.Token, PoisonConnection);
             ConnectionInfo = new SshConnectionInfo();
@@ -740,7 +748,7 @@ namespace Surfus.Shell
                     keyExchanger = new SshKeyExchanger(ConnectionInfo, hostKeyCallback, Algorithms)
                     {
                         OnSend = WriteMessageAsync,
-                        CloseToken = closeToken
+                        CloseToken = closeToken,
                     };
                     ConnectionInfo.KeyExchanger = keyExchanger;
                 }
@@ -798,10 +806,7 @@ namespace Surfus.Shell
                 catch { }
 
                 keyExchanger?.Dispose();
-                if (
-                    keyExchangeTask != null
-                    && (keyExchangeTask.IsCompleted || keyExchanger?.InitialKeyExchangeComplete.IsFaulted == true)
-                )
+                if (keyExchangeTask != null && (keyExchangeTask.IsCompleted || keyExchanger?.InitialKeyExchangeComplete.IsFaulted == true))
                 {
                     try
                     {
@@ -1005,11 +1010,7 @@ namespace Surfus.Shell
         /// <param name="key">The agent key to authenticate with</param>
         /// <param name="cancellationToken">The cancellation token used to cancel the connection request</param>
         public Task AuthenticateAsync(string username, SshAgentClient agent, SshAgentKey key, CancellationToken cancellationToken) =>
-            AuthenticateCoreAsync(
-                (auth, token) => auth.LoginAsync(username, new AgentAuth(agent, key), token),
-                "agent",
-                cancellationToken
-            );
+            AuthenticateCoreAsync((auth, token) => auth.LoginAsync(username, new AgentAuth(agent, key), token), "agent", cancellationToken);
 
         private async Task AuthenticateCoreAsync(
             Func<SshAuthentication, CancellationToken, Task> authenticate,
@@ -1497,13 +1498,9 @@ namespace Surfus.Shell
         /// </summary>
         private async Task<string> ExchangeVersionAsync(CancellationToken cancellationToken)
         {
-            var result = await SshVersionExchange.ExchangeAsync(
-                _stream!, ConnectionInfo.ClientVersion, cancellationToken).ConfigureAwait(false);
-
-            foreach (var line in result.BannerLines)
-            {
-                OnConnectionBanner?.Invoke(line);
-            }
+            var result = await SshVersionExchange
+                .ExchangeAsync(_stream!, ConnectionInfo.ClientVersion, cancellationToken, OnConnectionBanner)
+                .ConfigureAwait(false);
 
             return result.ServerVersion;
         }
@@ -1564,20 +1561,31 @@ namespace Surfus.Shell
                         break;
                 }
 
+                var isFirstTransportPacket = !_receivedTransportPacket;
+                _receivedTransportPacket = true;
+
                 if (messageEvent.Type == MessageType.SSH_MSG_KEXINIT)
                 {
-                    var serverKexInit = new MessageViews.KeyExchange.KexInitView(messageEvent.Payload);
-                    // OpenSSH sends kex-strict-s only in the initial KEXINIT, so strict mode latches for the session.
-                    if (serverKexInit.KexAlgorithms.Contains("kex-strict-s-v00@openssh.com"u8))
+                    if (!_initialKexInitReceived)
                     {
-                        ConnectionInfo.StrictKeyExchange = true;
+                        _initialKexInitReceived = true;
+                        var serverKexInit = new MessageViews.KeyExchange.KexInitView(messageEvent.Payload);
+                        if (serverKexInit.KexAlgorithms.Contains("kex-strict-s-v00@openssh.com"u8))
+                        {
+                            if (!isFirstTransportPacket)
+                            {
+                                throw new SshException("Strict key exchange requires the peer's first packet to be SSH_MSG_KEXINIT.");
+                            }
+                            ConnectionInfo.StrictKeyExchange = true;
+                            _strictKexWindowOpen = true;
+                        }
                     }
-                    _strictKexWindowOpen = ConnectionInfo.StrictKeyExchange;
+                    // Strict markers in later KEXINITs are ignored; strict ordering applies only to the initial exchange.
                 }
                 else if (_strictKexWindowOpen)
                 {
                     var typeId = (int)messageEvent.Type;
-                    // OpenSSH strict KEX allows only DISCONNECT and KEX messages (20-49) between KEXINIT and NEWKEYS.
+                    // Strict KEX allows only DISCONNECT and KEX messages (20-49) between the initial KEXINIT and NEWKEYS.
                     if (typeId != (int)MessageType.SSH_MSG_DISCONNECT && (typeId < 20 || typeId > 49))
                     {
                         throw new SshException($"Unexpected message type {typeId} during strict key exchange.");
@@ -1585,10 +1593,7 @@ namespace Surfus.Shell
                 }
 
                 // Replies have no request id and arrive in wire order; settle the oldest request before handlers can claim it.
-                if (
-                    messageEvent.Type == MessageType.SSH_MSG_REQUEST_SUCCESS
-                    || messageEvent.Type == MessageType.SSH_MSG_REQUEST_FAILURE
-                )
+                if (messageEvent.Type == MessageType.SSH_MSG_REQUEST_SUCCESS || messageEvent.Type == MessageType.SSH_MSG_REQUEST_FAILURE)
                 {
                     HandleGlobalRequestReply(messageEvent.Type, messageEvent.Payload);
                 }
@@ -1825,7 +1830,9 @@ namespace Surfus.Shell
                     // The MAC sits directly after the packet, so packet and MAC go out in one write.
                     var writeLength = ConnectionInfo.WriteCryptoAlgorithm.IsAead ? sshPacket.Length + 16 : sshPacket.Length + macSize;
 
-                    await _stream!.WriteAsync(sshPacket.Buffer.AsMemory(sshPacket.Offset, writeLength), writeCancellationToken).ConfigureAwait(false);
+                    await _stream!
+                        .WriteAsync(sshPacket.Buffer.AsMemory(sshPacket.Offset, writeLength), writeCancellationToken)
+                        .ConfigureAwait(false);
                     await _stream.FlushAsync(writeCancellationToken).ConfigureAwait(false);
                     ConnectionInfo.OutboundPacketSequence =
                         ConnectionInfo.OutboundPacketSequence != uint.MaxValue ? ConnectionInfo.OutboundPacketSequence + 1 : 0;

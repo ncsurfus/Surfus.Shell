@@ -36,6 +36,16 @@ public sealed class StrictKexTests
         Assert.Equal(kexInit.GetSize(), kexInit.Bytes.Length);
     }
 
+    [Fact]
+    public void ClientKexInit_RekeyOmitsStrictMarker()
+    {
+        var algorithms = new SshAlgorithms();
+        var kexInit = new KexInit(algorithms, advertiseStrict: false);
+
+        Assert.DoesNotContain("kex-strict-c-v00@openssh.com", kexInit.KexAlgorithms.Names);
+        Assert.Equal(algorithms.KeyExchangeNames, kexInit.KexAlgorithms.Names);
+    }
+
     [Theory]
     [InlineData(true, "kex-strict-s-v00@openssh.com,diffie-hellman-group14-sha256", "diffie-hellman-group14-sha256", false)]
     [InlineData(true, "kex-strict-s-v00@openssh.com,diffie-hellman-group14-sha256", "diffie-hellman-group14-sha1", true)]
@@ -56,7 +66,11 @@ public sealed class StrictKexTests
     public async Task MockServer_StrictKex_ResetsBothSequenceNumbersAtNewKeys()
     {
         await using var harness = new MockKexHarness(advertiseStrict: true);
-        await using var client = new SshClient("127.0.0.1", (ushort)harness.Port) { HostKeyCallback = TestHostKeys.AcceptAny, Algorithms = harness.ClientAlgorithms };
+        await using var client = new SshClient("127.0.0.1", (ushort)harness.Port)
+        {
+            HostKeyCallback = TestHostKeys.AcceptAny,
+            Algorithms = harness.ClientAlgorithms,
+        };
 
         await client.ConnectAsync(Timeout());
         Assert.True(client.ConnectionInfo.StrictKeyExchange);
@@ -77,7 +91,11 @@ public sealed class StrictKexTests
     public async Task MockServer_NonStrictKex_DoesNotResetSequenceNumbers_AndAcceptsIgnoreDuringKex()
     {
         await using var harness = new MockKexHarness(advertiseStrict: false, injectDuringKex: MessageType.SSH_MSG_IGNORE);
-        await using var client = new SshClient("127.0.0.1", (ushort)harness.Port) { HostKeyCallback = TestHostKeys.AcceptAny, Algorithms = harness.ClientAlgorithms };
+        await using var client = new SshClient("127.0.0.1", (ushort)harness.Port)
+        {
+            HostKeyCallback = TestHostKeys.AcceptAny,
+            Algorithms = harness.ClientAlgorithms,
+        };
 
         await client.ConnectAsync(Timeout());
         Assert.False(client.ConnectionInfo.StrictKeyExchange);
@@ -102,10 +120,115 @@ public sealed class StrictKexTests
     public async Task MockServer_StrictKex_RejectsNonKexMessageBetweenKexInitAndNewKeys(MessageType injected)
     {
         await using var harness = new MockKexHarness(advertiseStrict: true, injectDuringKex: injected);
-        await using var client = new SshClient("127.0.0.1", (ushort)harness.Port) { HostKeyCallback = TestHostKeys.AcceptAny, Algorithms = harness.ClientAlgorithms };
+        await using var client = new SshClient("127.0.0.1", (ushort)harness.Port)
+        {
+            HostKeyCallback = TestHostKeys.AcceptAny,
+            Algorithms = harness.ClientAlgorithms,
+        };
 
         // Strict rejection tears down transport; ConnectAsync must fail (SshException or stream disposal error).
         await Assert.ThrowsAnyAsync<Exception>(() => client.ConnectAsync(Timeout()));
+    }
+
+    [Fact]
+    public async Task MockServer_StrictKex_RejectsPacketBeforeKexInit()
+    {
+        await using var harness = new MockKexHarness(advertiseStrict: true, injectBeforeKexInit: MessageType.SSH_MSG_IGNORE);
+        await using var client = new SshClient("127.0.0.1", (ushort)harness.Port)
+        {
+            HostKeyCallback = TestHostKeys.AcceptAny,
+            Algorithms = harness.ClientAlgorithms,
+        };
+
+        await Assert.ThrowsAnyAsync<Exception>(() => client.ConnectAsync(Timeout()));
+        Assert.False(client.ConnectionInfo.StrictKeyExchange);
+        Assert.False(client.IsConnected);
+    }
+
+    [Fact]
+    public async Task MockServer_NonStrictKex_AcceptsPacketBeforeKexInit()
+    {
+        await using var harness = new MockKexHarness(advertiseStrict: false, injectBeforeKexInit: MessageType.SSH_MSG_IGNORE);
+        await using var client = new SshClient("127.0.0.1", (ushort)harness.Port)
+        {
+            HostKeyCallback = TestHostKeys.AcceptAny,
+            Algorithms = harness.ClientAlgorithms,
+        };
+
+        await client.ConnectAsync(Timeout());
+
+        Assert.False(client.ConnectionInfo.StrictKeyExchange);
+        Assert.True(client.IsConnected);
+    }
+
+    [Fact]
+    public async Task MockServer_StrictRekey_AllowsTransportTrafficAndResetsSequencesWithoutMarker()
+    {
+        await using var harness = new MockKexHarness(
+            advertiseStrict: true,
+            rekey: new MockRekeyOptions(false, MessageType.SSH_MSG_IGNORE, MessageType.SSH_MSG_DEBUG)
+        );
+        await using var client = new SshClient("127.0.0.1", (ushort)harness.Port)
+        {
+            HostKeyCallback = TestHostKeys.AcceptAny,
+            Algorithms = harness.ClientAlgorithms,
+        };
+
+        await client.ConnectAsync(Timeout());
+        Assert.True(client.ConnectionInfo.StrictKeyExchange);
+        await client.WriteMessageAsync(new DummyClientMessage(), Timeout());
+        await harness.ReadyForRekey.Task.WaitAsync(Timeout());
+        harness.TriggerRekey.TrySetResult();
+        await harness.WaitForReadCountAsync(6).WaitAsync(Timeout());
+
+        Assert.True(client.ConnectionInfo.StrictKeyExchange);
+        await client.WriteMessageAsync(new DummyClientMessage(), Timeout());
+
+        lock (harness.ReadSequences)
+        {
+            Assert.Equal(new uint[] { 0, 1, 2, 3, 4, 0 }, harness.ReadSequences.ToArray());
+        }
+        lock (harness.WriteSequences)
+        {
+            Assert.Equal(new uint[] { 0, 1, 2, 0 }, harness.WriteSequences.ToArray());
+        }
+        Assert.True(harness.ClientInitialKexAdvertisedStrict);
+        Assert.False(harness.ClientRekeyKexAdvertisedStrict);
+    }
+
+    [Fact]
+    public async Task MockServer_NonStrictRekey_IgnoresStrictMarkerAndKeepsSequenceCounters()
+    {
+        await using var harness = new MockKexHarness(
+            advertiseStrict: false,
+            rekey: new MockRekeyOptions(true, MessageType.SSH_MSG_IGNORE, MessageType.SSH_MSG_DEBUG)
+        );
+        await using var client = new SshClient("127.0.0.1", (ushort)harness.Port)
+        {
+            HostKeyCallback = TestHostKeys.AcceptAny,
+            Algorithms = harness.ClientAlgorithms,
+        };
+
+        await client.ConnectAsync(Timeout());
+        Assert.False(client.ConnectionInfo.StrictKeyExchange);
+        await client.WriteMessageAsync(new DummyClientMessage(), Timeout());
+        await harness.ReadyForRekey.Task.WaitAsync(Timeout());
+        harness.TriggerRekey.TrySetResult();
+        await harness.WaitForReadCountAsync(6).WaitAsync(Timeout());
+
+        Assert.False(client.ConnectionInfo.StrictKeyExchange);
+        await client.WriteMessageAsync(new DummyClientMessage(), Timeout());
+
+        lock (harness.ReadSequences)
+        {
+            Assert.Equal(new uint[] { 2, 3, 4, 5, 6, 7 }, harness.ReadSequences.ToArray());
+        }
+        lock (harness.WriteSequences)
+        {
+            Assert.Equal(new uint[] { 2, 3, 4, 5 }, harness.WriteSequences.ToArray());
+        }
+        Assert.True(harness.ClientInitialKexAdvertisedStrict);
+        Assert.False(harness.ClientRekeyKexAdvertisedStrict);
     }
 
     private sealed class DummyClientMessage : IClientMessage
@@ -181,6 +304,8 @@ public sealed class StrictKexTests
         public override bool VerifyMac(uint sequenceNumber, SshPacket sshPacket) => true;
     }
 
+    private sealed record MockRekeyOptions(bool AdvertiseStrict, params MessageType[] InjectDuringRekey);
+
     private sealed class MockKexHarness : IAsyncDisposable
     {
         private readonly TcpListener _listener;
@@ -194,9 +319,22 @@ public sealed class StrictKexTests
 
         public TaskCompletionSource PostNewKeysRead { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        public TaskCompletionSource ReadyForRekey { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TaskCompletionSource TriggerRekey { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool? ClientInitialKexAdvertisedStrict { get; private set; }
+
+        public bool? ClientRekeyKexAdvertisedStrict { get; private set; }
+
         public SshAlgorithms ClientAlgorithms { get; }
 
-        public MockKexHarness(bool advertiseStrict, MessageType? injectDuringKex = null)
+        public MockKexHarness(
+            bool advertiseStrict,
+            MessageType? injectDuringKex = null,
+            MessageType? injectBeforeKexInit = null,
+            MockRekeyOptions? rekey = null
+        )
         {
             _listener = new TcpListener(IPAddress.Loopback, 0);
             _listener.Start();
@@ -212,10 +350,30 @@ public sealed class StrictKexTests
                 Mac = [new AlgorithmDescriptor<MacAlgorithm>("test-mac", () => new RecordingMac(WriteSequences))],
             };
 
-            _ = Task.Run(() => RunServerAsync(advertiseStrict, injectDuringKex));
+            _ = Task.Run(() => RunServerAsync(advertiseStrict, injectDuringKex, injectBeforeKexInit, rekey));
         }
 
-        private async Task RunServerAsync(bool advertiseStrict, MessageType? injectDuringKex)
+        public async Task WaitForReadCountAsync(int count)
+        {
+            while (true)
+            {
+                lock (ReadSequences)
+                {
+                    if (ReadSequences.Count >= count)
+                    {
+                        return;
+                    }
+                }
+                await Task.Delay(10);
+            }
+        }
+
+        private async Task RunServerAsync(
+            bool advertiseStrict,
+            MessageType? injectDuringKex,
+            MessageType? injectBeforeKexInit,
+            MockRekeyOptions? rekey
+        )
         {
             try
             {
@@ -226,6 +384,11 @@ public sealed class StrictKexTests
 
                 await stream.WriteAsync("SSH-2.0-MockStrictServer\r\n"u8.ToArray(), cts.Token);
                 await ReadClientVersionLineAsync(stream, cts.Token);
+
+                if (injectBeforeKexInit.HasValue)
+                {
+                    await WritePlainPacketAsync(stream, (byte)injectBeforeKexInit.Value, [0x41], cts.Token);
+                }
 
                 await WritePlainPacketAsync(
                     stream,
@@ -242,12 +405,96 @@ public sealed class StrictKexTests
                 // Post-NEWKEYS packet forces the client read loop to use the post-NEWKEYS sequence number.
                 await WritePlainPacketAsync(stream, (byte)MessageType.SSH_MSG_IGNORE, [0x43], cts.Token);
 
+                if (rekey != null)
+                {
+                    var (initialType, initialPayload) = await ReadPlainPacketAsync(stream, cts.Token);
+                    if (initialType != (byte)MessageType.SSH_MSG_KEXINIT)
+                    {
+                        throw new InvalidOperationException($"Expected client KEXINIT but received {initialType}.");
+                    }
+                    ClientInitialKexAdvertisedStrict = HasStrictClientMarker(initialPayload);
+
+                    await ExpectClientPacketAsync(stream, MessageType.SSH_MSG_NEWKEYS, cts.Token);
+                    // Application packet written before rekey exercises the post-initial outbound sequence.
+                    await ExpectClientPacketAsync(stream, (MessageType)200, cts.Token);
+                    ReadyForRekey.TrySetResult();
+
+                    await TriggerRekey.Task.WaitAsync(cts.Token);
+                    await WritePlainPacketAsync(
+                        stream,
+                        (byte)MessageType.SSH_MSG_KEXINIT,
+                        BuildServerKexInitPayload(rekey.AdvertiseStrict),
+                        cts.Token
+                    );
+
+                    var (rekeyType, rekeyPayload) = await ReadPlainPacketAsync(stream, cts.Token);
+                    if (rekeyType != (byte)MessageType.SSH_MSG_KEXINIT)
+                    {
+                        throw new InvalidOperationException($"Expected client rekey KEXINIT but received {rekeyType}.");
+                    }
+                    ClientRekeyKexAdvertisedStrict = HasStrictClientMarker(rekeyPayload);
+
+                    foreach (var injected in rekey.InjectDuringRekey)
+                    {
+                        await WritePlainPacketAsync(stream, (byte)injected, [0x44], cts.Token);
+                    }
+
+                    await WritePlainPacketAsync(stream, (byte)MessageType.SSH_MSG_NEWKEYS, [], cts.Token);
+                    // Post-rekey packet exercises the sequence reset (or continuation) after NEWKEYS.
+                    await WritePlainPacketAsync(stream, (byte)MessageType.SSH_MSG_IGNORE, [0x45], cts.Token);
+                }
+
                 var buffer = new byte[4096];
                 while (await stream.ReadAsync(buffer, cts.Token) > 0) { }
             }
             catch
             {
                 // Server socket teardown on test disposal is expected.
+            }
+        }
+
+        private static bool HasStrictClientMarker(byte[] payload)
+        {
+            var view = new Surfus.Shell.MessageViews.KeyExchange.KexInitView(payload);
+            return view.KexAlgorithms.Contains("kex-strict-c-v00@openssh.com"u8);
+        }
+
+        private static async Task ExpectClientPacketAsync(Stream stream, MessageType expected, CancellationToken ct)
+        {
+            var (type, _) = await ReadPlainPacketAsync(stream, ct);
+            if (type != (byte)expected)
+            {
+                throw new InvalidOperationException($"Expected client packet {expected} but received {type}.");
+            }
+        }
+
+        private static async Task<(byte Type, byte[] Payload)> ReadPlainPacketAsync(Stream stream, CancellationToken ct)
+        {
+            var header = new byte[5];
+            await ReadExactAsync(stream, header, ct);
+            var packetLength = checked((int)BinaryPrimitives.ReadUInt32BigEndian(header));
+            var body = new byte[packetLength - 1];
+            await ReadExactAsync(stream, body, ct);
+            var paddingLength = header[4];
+            var payloadLength = body.Length - paddingLength;
+            if (payloadLength < 1)
+            {
+                throw new InvalidOperationException("Client packet has no message type.");
+            }
+            return (body[0], body.AsSpan(1, payloadLength - 1).ToArray());
+        }
+
+        private static async Task ReadExactAsync(Stream stream, byte[] buffer, CancellationToken ct)
+        {
+            var pos = 0;
+            while (pos < buffer.Length)
+            {
+                var n = await stream.ReadAsync(buffer.AsMemory(pos, buffer.Length - pos), ct);
+                if (n == 0)
+                {
+                    throw new EndOfStreamException();
+                }
+                pos += n;
             }
         }
 

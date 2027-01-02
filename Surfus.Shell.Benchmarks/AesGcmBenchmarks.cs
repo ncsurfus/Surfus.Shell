@@ -13,8 +13,8 @@ namespace Surfus.Shell.Benchmarks;
 [MemoryDiagnoser]
 public class AesGcmBenchmarks
 {
+    private const int BlockSize = 16;
     private const int TagSize = 16;
-    private const int PaddingLength = 4;
 
     private AesGcmCryptoAlgorithm _crypto = null!;
     private byte[] _nonce = null!;
@@ -50,10 +50,15 @@ public class AesGcmBenchmarks
     {
         using var sender = new AesGcmCryptoAlgorithm(256);
         sender.Initialize(iv, key);
-        var packetSize = 1 + payloadLength + PaddingLength;
+        var paddingLength = (BlockSize - ((1 + payloadLength) % BlockSize)) % BlockSize;
+        if (paddingLength < 4)
+        {
+            paddingLength += BlockSize;
+        }
+        var packetSize = 1 + payloadLength + paddingLength;
         var wire = new byte[4 + packetSize + TagSize];
         BinaryPrimitives.WriteUInt32BigEndian(wire.AsSpan(0), (uint)packetSize);
-        wire[4] = PaddingLength;
+        wire[4] = (byte)paddingLength;
         RandomNumberGenerator.Fill(wire.AsSpan(5, payloadLength));
         sender.Encrypt(wire, 0, 4 + packetSize);
         return wire;
