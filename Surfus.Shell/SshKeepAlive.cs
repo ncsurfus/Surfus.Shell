@@ -84,7 +84,7 @@ namespace Surfus.Shell
                     );
                     try
                     {
-                        // Waiting behind abandoned replies has its own budget; the send deadline starts with the probe write.
+                        // The client bounds the abandoned-reply barrier; start the probe deadline before the send gate.
                         await Task.WhenAny(sendStarted.Task, sendTask).WaitAsync(stopToken).ConfigureAwait(false);
                         if (!sendTask.IsCompleted)
                         {

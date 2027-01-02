@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Text;
@@ -511,6 +512,185 @@ public class KeepAliveMonitorTests
             Assert.Equal(1 + countMax, writes.Count);
             Assert.Equal((byte)MessageType.SSH_MSG_GLOBAL_REQUEST, writes[0][5]);
             Assert.All(writes.Skip(1), AssertKeepAlivePacket);
+        }
+        finally
+        {
+            await client.DisposeAsync().AsTask().WaitAsync(Timeout());
+        }
+    }
+
+    [Fact]
+    public async Task CompletedAbandonedBarrierWithPendingCleanup_RejectsWithoutSpinning()
+    {
+        var stream = new ScriptedTransportStream();
+        var client = new SshClient(stream) { HostKeyCallback = TestHostKeys.AcceptAny };
+        SetField(client, "_stream", stream);
+        SetField(client, "_sshClientState", SshClient.State.Authenticated);
+        var pendingCleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = StartReadLoop(client);
+        try
+        {
+            using var cts = new CancellationTokenSource();
+            var abandoned = client.SendGlobalRequestAsync(
+                new GlobalRequest("test@example.com", true, Array.Empty<byte>()),
+                cts.Token,
+                onAbandonedReply: _ => pendingCleanup.Task
+            );
+            await WaitUntilAsync(() => stream.SnapshotWrites().Count == 1, TimeSpan.FromSeconds(2));
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => abandoned.WaitAsync(Timeout()));
+            stream.Feed(TestPacketBuilder.BuildWirePacket(MessageType.SSH_MSG_REQUEST_FAILURE, Array.Empty<byte>()));
+            await WaitUntilAsync(
+                () =>
+                    (int)
+                        typeof(SshClient)
+                            .GetField("_pendingAbandonedCleanups", BindingFlags.NonPublic | BindingFlags.Instance)!
+                            .GetValue(client)! == 1,
+                TimeSpan.FromSeconds(2)
+            );
+
+            InvokeCloseWriteGate(client);
+            var onKeyExchangeFailed = typeof(SshClient).GetMethod("OnKeyExchangeFailed", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            onKeyExchangeFailed.Invoke(client, new object[] { new SshException("key exchange failed") });
+
+            using var spinCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+            var exception = await Assert.ThrowsAnyAsync<Exception>(() =>
+                client.WriteMessageAsync(new CustomGlobalRequest(), spinCts.Token).WaitAsync(Timeout(2))
+            );
+            Assert.IsNotType<OperationCanceledException>(exception);
+            Assert.False(spinCts.IsCancellationRequested);
+        }
+        finally
+        {
+            pendingCleanup.TrySetResult();
+            await client.DisposeAsync().AsTask().WaitAsync(Timeout());
+        }
+    }
+
+    [Fact]
+    public async Task CleanupSendWriteTimeout_PoisonsHandlersWithTimeoutError()
+    {
+        var stream = new ScriptedTransportStream { WriteDelay = TimeSpan.FromSeconds(5) };
+        var client = CreateClient(stream, TimeSpan.FromMilliseconds(100), countMax: 2);
+        var handler = new RecordingHandler();
+        client.RegisterMessageHandler(handler);
+        try
+        {
+            var request = RemotePortForwardingExtensions.CreateCancelRequest("127.0.0.1", 1234);
+            await Assert.ThrowsAsync<TimeoutException>(() =>
+                client.SendCleanupGlobalRequestAsync(request, TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(1)).WaitAsync(Timeout(2))
+            );
+            var error = await handler.Error.Task.WaitAsync(Timeout(2));
+            var sshError = Assert.IsType<SshException>(error);
+            Assert.Contains("Timed out sending a global request", sshError.Message);
+            Assert.IsType<TimeoutException>(sshError.InnerException);
+            Assert.False(client.IsConnected);
+            Assert.True(stream.IsDisposed);
+        }
+        finally
+        {
+            await client.DisposeAsync().AsTask().WaitAsync(Timeout());
+        }
+    }
+
+    [Fact]
+    public async Task KeepAlive_WhileManagedRequestHoldsSendGate_TimesOutDeadPeer()
+    {
+        var stream = new ScriptedTransportStream();
+        var client = CreateClient(stream, TimeSpan.FromMilliseconds(50), countMax: 2);
+        var handler = new RecordingHandler();
+        client.RegisterMessageHandler(handler);
+        _ = StartReadLoop(client);
+        try
+        {
+            InvokeCloseWriteGate(client);
+            var managed = client.SendGlobalRequestAsync(new GlobalRequest("test@example.com", true, Array.Empty<byte>()), Timeout(30));
+            var gate = (SemaphoreSlim)
+                typeof(SshClient).GetField("_globalRequestGate", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(client)!;
+            await WaitUntilAsync(() => gate.CurrentCount == 0, TimeSpan.FromSeconds(2));
+
+            var stopwatch = Stopwatch.StartNew();
+            StartKeepAlive(client);
+            var error = await handler.Error.Task.WaitAsync(Timeout(3));
+            Assert.IsType<SshTimeoutException>(error);
+            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(2));
+            Assert.False(client.IsConnected);
+            await Assert.ThrowsAnyAsync<SshException>(() => managed.WaitAsync(Timeout(2)));
+        }
+        finally
+        {
+            await client.DisposeAsync().AsTask().WaitAsync(Timeout());
+        }
+    }
+
+    [Fact]
+    public async Task AbandonedReplyCleanupDispatch_HoldsBarrierUntilCallbackCompletes()
+    {
+        var stream = new ScriptedTransportStream();
+        var client = CreateClient(stream, TimeSpan.FromMilliseconds(100), countMax: 2);
+        var handler = new RecordingHandler();
+        client.RegisterMessageHandler(handler);
+        var readLoop = StartReadLoop(client);
+        try
+        {
+            using var cts = new CancellationTokenSource();
+            var callbackEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseCallback = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var abandoned = client.SendGlobalRequestAsync(
+                new GlobalRequest("test@example.com", true, Array.Empty<byte>()),
+                cts.Token,
+                onAbandonedReply: _ =>
+                {
+                    callbackEntered.TrySetResult();
+                    releaseCallback.Task.Wait(TimeSpan.FromSeconds(5));
+                    return null;
+                }
+            );
+            await WaitUntilAsync(() => stream.SnapshotWrites().Count == 1, TimeSpan.FromSeconds(2));
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => abandoned.WaitAsync(Timeout()));
+            stream.Feed(TestPacketBuilder.BuildWirePacket(MessageType.SSH_MSG_REQUEST_FAILURE, Array.Empty<byte>()));
+            await callbackEntered.Task.WaitAsync(Timeout());
+
+            var second = client.SendGlobalRequestAsync(new GlobalRequest("second@example.com", true, Array.Empty<byte>()), Timeout());
+            await Task.Delay(100);
+            Assert.Single(stream.SnapshotWrites());
+
+            releaseCallback.TrySetResult();
+            await WaitUntilAsync(() => stream.SnapshotWrites().Count >= 2, TimeSpan.FromSeconds(2));
+            stream.Feed(TestPacketBuilder.BuildWirePacket(MessageType.SSH_MSG_REQUEST_SUCCESS, Array.Empty<byte>()));
+            await second.WaitAsync(Timeout());
+            Assert.True(client.IsConnected);
+            Assert.False(readLoop.IsCompleted);
+        }
+        finally
+        {
+            await client.DisposeAsync().AsTask().WaitAsync(Timeout());
+        }
+    }
+
+    [Fact]
+    public async Task AbandonedForwardStartup_ConnectionFailureSettlesForwarderAndUnsettledCount()
+    {
+        var stream = new ScriptedTransportStream();
+        var client = CreateClient(stream, TimeSpan.FromMilliseconds(100), countMax: 2);
+        var unsettledField = typeof(SshClient).GetField(
+            "_unsettledRemoteForwardOperations",
+            BindingFlags.NonPublic | BindingFlags.Instance
+        )!;
+        try
+        {
+            using var cts = new CancellationTokenSource();
+            var forwardTask = client.ForwardRemotePortAsync(0, "127.0.0.1", 8080, cts.Token);
+            await WaitUntilAsync(() => stream.SnapshotWrites().Count >= 1, TimeSpan.FromSeconds(2));
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => forwardTask.WaitAsync(Timeout()));
+            Assert.Equal(1, (int)unsettledField.GetValue(client)!);
+
+            client.PoisonConnection(new IOException("connection lost"));
+            await WaitUntilAsync(() => (int)unsettledField.GetValue(client)! == 0, TimeSpan.FromSeconds(2));
+            Assert.Equal(0, (int)unsettledField.GetValue(client)!);
+            Assert.False(client.IsConnected);
         }
         finally
         {

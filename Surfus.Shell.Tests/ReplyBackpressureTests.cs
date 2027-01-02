@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Text;
@@ -89,6 +90,44 @@ public class ReplyBackpressureTests
         releaseSend.TrySetResult();
         await dispatcher.Completion.WaitAsync(Timeout(2));
         Assert.Equal(0, Volatile.Read(ref secondExecuted));
+    }
+
+    [Fact]
+    public async Task RequestReplyDispatcher_TimeoutDrainIsBoundedWhenSendNeverCompletes()
+    {
+        var failure = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sendStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var never = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondExecuted = 0;
+        var dispatcher = new RequestReplyDispatcher(
+            CancellationToken.None,
+            error => failure.TrySetResult(error),
+            capacity: 4,
+            sendTimeout: TimeSpan.FromMilliseconds(100)
+        );
+        Assert.True(
+            dispatcher.TryEnqueue(async _ =>
+            {
+                sendStarted.TrySetResult();
+                await never.Task.ConfigureAwait(false);
+            })
+        );
+        Assert.True(
+            dispatcher.TryEnqueue(_ =>
+            {
+                Interlocked.Increment(ref secondExecuted);
+                return Task.CompletedTask;
+            })
+        );
+        await sendStarted.Task.WaitAsync(Timeout());
+        var error = await failure.Task.WaitAsync(Timeout(2));
+        Assert.IsType<SshException>(error);
+
+        var stopwatch = Stopwatch.StartNew();
+        await dispatcher.Completion.WaitAsync(Timeout(2));
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(1));
+        Assert.Equal(0, Volatile.Read(ref secondExecuted));
+        never.TrySetResult();
     }
 
     [Fact]

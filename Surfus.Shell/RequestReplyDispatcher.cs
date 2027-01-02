@@ -14,6 +14,7 @@ namespace Surfus.Shell
     {
         internal const int DefaultCapacity = 64;
         internal static readonly TimeSpan DefaultSendTimeout = TimeSpan.FromSeconds(5);
+        private static readonly TimeSpan DrainTimeout = TimeSpan.FromMilliseconds(250);
 
         private readonly Channel<Func<CancellationToken, Task>> _queue;
         private readonly CancellationToken _connectionToken;
@@ -77,20 +78,13 @@ namespace Surfus.Shell
                         {
                             sendCts.Cancel();
                             Fail(new SshException("Timed out while sending a request reply.", new TimeoutException()));
-                            // Closing the transport unblocks even streams that ignore cancellation; keep ordering intact.
-                            await TaskHelpers.ObserveAsync(sendTask).ConfigureAwait(false);
-                            return;
-                        }
-                        catch (OperationCanceledException) when (_connectionToken.IsCancellationRequested)
-                        {
-                            sendCts.Cancel();
-                            await TaskHelpers.ObserveAsync(sendTask).ConfigureAwait(false);
+                            await DrainSendAsync(sendTask).ConfigureAwait(false);
                             return;
                         }
                         catch (Exception ex)
                         {
                             sendCts.Cancel();
-                            await TaskHelpers.ObserveAsync(sendTask).ConfigureAwait(false);
+                            await DrainSendAsync(sendTask).ConfigureAwait(false);
                             if (!_connectionToken.IsCancellationRequested)
                             {
                                 Fail(ex);
@@ -105,6 +99,19 @@ namespace Surfus.Shell
             {
                 _queue.Writer.TryComplete();
                 while (_queue.Reader.TryRead(out _)) { }
+            }
+        }
+
+        // Bound draining so a transport ignoring cancellation cannot hold the pump; observe late faults.
+        private static async Task DrainSendAsync(Task sendTask)
+        {
+            try
+            {
+                await sendTask.WaitAsync(DrainTimeout).ConfigureAwait(false);
+            }
+            catch
+            {
+                _ = TaskHelpers.ObserveAsync(sendTask);
             }
         }
 

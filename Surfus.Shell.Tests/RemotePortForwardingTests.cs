@@ -369,6 +369,30 @@ public class RemotePortForwardingTests
     }
 
     [Fact]
+    public async Task ForwardRemotePort_DisposeWhileWriteGateNeverOpens_CompletesUnconfirmedAndClosesConnection()
+    {
+        await using var server = await SshTestServer.StartAsync();
+        await using var client = await ConnectAsync(server);
+        var forward = await client.ForwardRemotePortAsync(0, "127.0.0.1", 8080, Timeout());
+        var closeWriteGate = typeof(SshClient).GetMethod("CloseWriteGate", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var openWriteGate = typeof(SshClient).GetMethod("OpenWriteGate", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        closeWriteGate.Invoke(client, null);
+        try
+        {
+            var stopwatch = Stopwatch.StartNew();
+            await forward.DisposeAsync().AsTask().WaitAsync(Timeout(10));
+            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(5));
+            await forward.Completion.WaitAsync(Timeout(15));
+            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(12));
+            Assert.False(client.IsConnected);
+        }
+        finally
+        {
+            openWriteGate.Invoke(client, null);
+        }
+    }
+
+    [Fact]
     public async Task ForwardRemotePort_FixedPortRetryAfterCanceledBinding_CancelsBeforeNewBind()
     {
         var remotePort = GetFreePort();
