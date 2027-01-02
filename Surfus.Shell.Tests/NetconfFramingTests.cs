@@ -187,10 +187,22 @@ public class NetconfFramingTests
     }
 
     [Fact]
-    public async Task Chunked_TooManyChunks_Throws()
+    public async Task Chunked_SmallLimitWithFiveChunks_Succeeds()
+    {
+        var message = await ReadMessageAsync(
+            Encoding.UTF8.GetBytes(FrameChunked(["abcd", "efgh", "ijkl", "mnop", "qrst"])),
+            NetconfFramingMode.Chunked,
+            maxMessageSize: 1024
+        );
+
+        Assert.Equal("abcdefghijklmnopqrst", message);
+    }
+
+    [Fact]
+    public async Task Chunked_MoreOneByteChunksThanLimit_Throws()
     {
         await Assert.ThrowsAsync<NetconfProtocolException>(() =>
-            ReadMessageAsync(Encoding.UTF8.GetBytes(FrameChunked(["12345678", "abcdefgh"])), NetconfFramingMode.Chunked, maxMessageSize: 16)
+            ReadMessageAsync(Encoding.UTF8.GetBytes(FrameChunked(["1", "2", "3", "4", "5"])), NetconfFramingMode.Chunked, maxMessageSize: 4)
         );
     }
 

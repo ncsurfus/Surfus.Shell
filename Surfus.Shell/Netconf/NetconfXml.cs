@@ -9,6 +9,24 @@ namespace Surfus.Shell
     internal static class NetconfXml
     {
         internal static readonly XNamespace Namespace = "urn:ietf:params:xml:ns:netconf:base:1.0";
+        private static readonly XmlWriterSettings SerializerSettings = new()
+        {
+            OmitXmlDeclaration = true,
+            Indent = false,
+            // Keep carriage returns as character references so XML parsing preserves the value.
+            NewLineHandling = NewLineHandling.Entitize,
+            CloseOutput = false,
+        };
+
+        internal static string SerializeElement(XElement element)
+        {
+            using var text = new StringWriter();
+            using (var writer = XmlWriter.Create(text, SerializerSettings))
+            {
+                element.WriteTo(writer);
+            }
+            return text.ToString();
+        }
 
         internal static XElement ParseElement(
             string xml,

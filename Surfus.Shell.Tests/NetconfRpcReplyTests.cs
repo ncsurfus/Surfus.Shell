@@ -208,19 +208,37 @@ public class NetconfRpcReplyTests
         );
     }
 
-    [Fact]
-    public void Parse_MultipleContentElements_Throws()
+    [Theory]
+    [InlineData("<ok/><data/>")]
+    [InlineData("<ok/><ok/>")]
+    [InlineData("<data/><result xmlns=\"urn:example:test\">ok</result>")]
+    public void Parse_ContradictoryBaseReplyContent_Throws(string content)
     {
         Assert.Throws<NetconfProtocolException>(() =>
-            Parse(
-                """
-                <rpc-reply xmlns="urn:ietf:params:xml:ns:netconf:base:1.0" message-id="7">
-                  <ok/>
-                  <data/>
-                </rpc-reply>
-                """
-            )
+            Parse($"""<rpc-reply xmlns="urn:ietf:params:xml:ns:netconf:base:1.0" message-id="7">{content}</rpc-reply>""")
         );
+    }
+
+    [Fact]
+    public void Parse_MultipleCustomOutputs_PreservesOrderAndUsesFirstContent()
+    {
+        var reply = Parse(
+            """
+            <rpc-reply xmlns="urn:ietf:params:xml:ns:netconf:base:1.0" message-id="7">
+              <reply xmlns="urn:example:test">pong</reply>
+              <interface xmlns="urn:example:test"><name>eth0</name></interface>
+              <interface xmlns="urn:example:test"><name>eth1</name></interface>
+            </rpc-reply>
+            """
+        );
+
+        Assert.False(reply.HasErrors);
+        Assert.Equal("reply", reply.Content?.Name.LocalName);
+        Assert.Equal("pong", reply.Content?.Value);
+        var outputs = reply.Root.Elements().ToList();
+        Assert.Equal(3, outputs.Count);
+        Assert.Equal(new[] { "reply", "interface", "interface" }, outputs.Select(element => element.Name.LocalName));
+        Assert.Equal(new[] { "eth0", "eth1" }, outputs.Skip(1).Select(element => element.Value));
     }
 
     [Fact]

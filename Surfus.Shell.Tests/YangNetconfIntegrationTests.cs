@@ -1,4 +1,6 @@
+using System.Text;
 using System.Xml.Linq;
+using Surfus.Shell.Tests.Yang.Generated.ExampleNetwork;
 using Surfus.Shell.Tests.Yang.Generated.ExampleRouter;
 
 namespace Surfus.Shell.Tests;
@@ -57,5 +59,44 @@ public class YangNetconfIntegrationTests
         Assert.Equal("data", echoReply.Content!.Name.LocalName);
         var replyData = ExampleRouterData.FromXml(echoReply.Content);
         Assert.Equal("fake-router", replyData.System!.Hostname);
+    }
+
+    [Fact]
+    public async Task MultipleGeneratedOutputs_AreDecodedAndKeepSessionUsable()
+    {
+        var (server, client, netconf) = await ConnectAsync();
+        await using var serverScope = server;
+        await using var clientScope = client;
+        await using var netconfScope = netconf;
+
+        var reply = await netconf.SendRpcAsync(new XElement(XName.Get("trigger-multi-output", NetconfNamespace)), Timeout());
+
+        Assert.Equal("reply", reply.Content!.Name.LocalName);
+        Assert.Equal("pong", EchoRpcOutput.FromXml(reply.Root).Reply);
+        Assert.True(ActionsNode.RebootActionOutput.FromXml(reply.Root).Scheduled);
+        var outputs = reply.Root.Elements().Select(element => element.Name.LocalName).ToArray();
+        Assert.Equal(new[] { "reply", "scheduled" }, outputs);
+
+        var followUp = await netconf.SendRpcAsync(new EchoRpc { Message = "still-alive" }.ToXml(), Timeout());
+        Assert.Equal("data", followUp.Content!.Name.LocalName);
+        Assert.True(netconf.IsOpen);
+    }
+
+    [Fact]
+    public async Task GeneratedRpcString_PreservesCarriageReturnsOnWire()
+    {
+        var (server, client, netconf) = await ConnectAsync();
+        await using var serverScope = server;
+        await using var clientScope = client;
+        await using var netconfScope = netconf;
+
+        const string message = "line1\r\nline2\rline3\nline4";
+        var reply = await netconf.SendRpcAsync(new EchoRpc { Message = message }.ToXml(), Timeout());
+
+        var encoded = reply.Root.Descendants().Single(element => element.Name.LocalName == "rpc-echo").Value;
+        var rawRpc = NetconfXml.ParseElement(Encoding.UTF8.GetString(Convert.FromBase64String(encoded)));
+        var received = rawRpc.Descendants().Single(element => element.Name.LocalName == "message").Value;
+        Assert.Equal(message, received);
+        Assert.True(netconf.IsOpen);
     }
 }

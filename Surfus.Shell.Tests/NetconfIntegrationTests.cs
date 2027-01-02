@@ -16,9 +16,12 @@ public class NetconfIntegrationTests
 
     private static string Rpc(string localName) => $"<{localName} xmlns=\"{BaseNs}\"/>";
 
-    private static async Task<(SshTestServer Server, SshClient Client)> ConnectAsync(string netconfVersion = "1.0")
+    private static async Task<(SshTestServer Server, SshClient Client)> ConnectAsync(
+        string netconfVersion = "1.0",
+        bool netconfVerbose = false
+    )
     {
-        var server = await SshTestServer.StartAsync(netconfVersion: netconfVersion);
+        var server = await SshTestServer.StartAsync(netconfVersion: netconfVersion, netconfVerbose: netconfVerbose);
         var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         try
         {
@@ -36,10 +39,11 @@ public class NetconfIntegrationTests
 
     private static async Task<(SshTestServer Server, SshClient Client, NetconfClient Netconf)> CreateNetconfAsync(
         string netconfVersion = "1.0",
-        NetconfClientOptions? options = null
+        NetconfClientOptions? options = null,
+        bool netconfVerbose = false
     )
     {
-        var (server, client) = await ConnectAsync(netconfVersion);
+        var (server, client) = await ConnectAsync(netconfVersion, netconfVerbose);
         try
         {
             var netconf = await client.CreateNetconfClientAsync(Timeout(), options);
@@ -243,7 +247,9 @@ public class NetconfIntegrationTests
         using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(250));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => netconf.SendRpcAsync(Rpc("trigger-slow"), cts.Token));
 
-        // The fake server answers the next RPC and then the abandoned slow RPC.
+        // Wait for the delayed late reply to be correlated and discarded.
+        await Task.Delay(600);
+
         var reply = await netconf.SendRpcAsync(Rpc("get"), Timeout());
         Assert.Equal("data", reply.Content?.Name.LocalName);
 
@@ -384,7 +390,7 @@ public class NetconfIntegrationTests
     }
 
     [Fact]
-    public async Task SendRpc_MaxPendingRequestsExceeded_DoesNotPoisonSession()
+    public async Task SendRpc_MaxPendingRequests_AppliesBackpressureUntilLateReply()
     {
         var (server, client, netconf) = await CreateNetconfAsync("1.0", new NetconfClientOptions { MaxPendingRequests = 1 });
         await using var serverScope = server;
@@ -395,17 +401,118 @@ public class NetconfIntegrationTests
         var slowTask = netconf.SendRpcAsync(Rpc("trigger-slow"), slowCts.Token);
         await Task.Delay(100);
 
-        await Assert.ThrowsAsync<NetconfException>(() => netconf.SendRpcAsync(Rpc("get"), Timeout()));
-        Assert.True(netconf.IsOpen);
-
         slowCts.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => slowTask);
 
-        // The next RPC flushes the server's late reply for the canceled request.
+        // The canceled request still owns its slot until the late reply arrives.
+        var followUp = netconf.SendRpcAsync(Rpc("get"), Timeout());
+        await Task.Delay(100);
+        Assert.False(followUp.IsCompleted);
+
+        var reply = await followUp;
+        Assert.Equal("data", reply.Content?.Name.LocalName);
+        Assert.True(netconf.IsOpen);
+    }
+
+    [Fact]
+    public async Task SendRpc_CanceledRequests_KeepLateReplyCorrelationUnderBackpressure()
+    {
+        var (server, client, netconf) = await CreateNetconfAsync("1.0", new NetconfClientOptions { MaxPendingRequests = 2 });
+        await using var serverScope = server;
+        await using var clientScope = client;
+        await using var netconfScope = netconf;
+
+        using var firstCts = new CancellationTokenSource();
+        using var secondCts = new CancellationTokenSource();
+        var first = netconf.SendRpcAsync(Rpc("trigger-slow"), firstCts.Token);
+        var second = netconf.SendRpcAsync(Rpc("trigger-slow"), secondCts.Token);
+        await Task.Delay(100);
+        firstCts.Cancel();
+        secondCts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => second);
+
+        var unrelated = netconf.SendRpcAsync(Rpc("get"), Timeout());
+        await Task.Delay(100);
+        Assert.False(unrelated.IsCompleted);
+
+        var reply = await unrelated;
+        Assert.Equal("data", reply.Content?.Name.LocalName);
         var followUp = await netconf.SendRpcAsync(Rpc("get"), Timeout());
         Assert.Equal("data", followUp.Content?.Name.LocalName);
-        var second = await netconf.SendRpcAsync(Rpc("get"), Timeout());
-        Assert.Equal("data", second.Content?.Name.LocalName);
+        Assert.True(netconf.IsOpen);
+    }
+
+    [Fact]
+    public async Task SendRpc_Base11SmallReplySplitIntoFiveChunks_Succeeds()
+    {
+        var (server, client, netconf) = await CreateNetconfAsync("1.1", new NetconfClientOptions { MaxMessageSize = 1024 });
+        await using var serverScope = server;
+        await using var clientScope = client;
+        await using var netconfScope = netconf;
+
+        var reply = await netconf.SendRpcAsync(Rpc("trigger-multi-chunk-small"), Timeout());
+        Assert.Equal("data", reply.Content?.Name.LocalName);
+        Assert.True(netconf.IsOpen);
+
+        var followUp = await netconf.SendRpcAsync(Rpc("get"), Timeout());
+        Assert.Equal("data", followUp.Content?.Name.LocalName);
+    }
+
+    [Fact]
+    public async Task CreateNetconfClientAsync_VerboseDiagnostics_DoNotStallHelloOrRpc()
+    {
+        var (server, client) = await ConnectAsync("1.0", netconfVerbose: true);
+        await using var serverScope = server;
+        await using var clientScope = client;
+
+        await using var netconf = await client.CreateNetconfClientAsync(Timeout(15));
+        var reply = await netconf.SendRpcAsync(Rpc("get"), Timeout(15));
+
+        Assert.Equal("data", reply.Content?.Name.LocalName);
+        Assert.Contains("fake-router", reply.Root.ToString());
+        Assert.True(netconf.IsOpen);
+    }
+
+    [Fact]
+    public async Task SendRpc_StringOverload_PreservesCarriageReturnsInOutgoingXml()
+    {
+        var (server, client, netconf) = await CreateNetconfAsync("1.0");
+        await using var serverScope = server;
+        await using var clientScope = client;
+        await using var netconfScope = netconf;
+
+        var reply = await netconf.SendRpcAsync(
+            $"<trigger-echo-rpc xmlns=\"{BaseNs}\"><value>alpha&#xD;beta&#xD;&#xA;gamma&#xA;delta</value></trigger-echo-rpc>",
+            Timeout()
+        );
+
+        var rawRpc = DecodeRpcEcho(reply);
+        Assert.Equal("alpha\rbeta\r\ngamma\ndelta", rawRpc.Descendants().Single(element => element.Name.LocalName == "value").Value);
+    }
+
+    [Fact]
+    public async Task SendRpc_ElementOverload_PreservesCarriageReturnsInOutgoingXml()
+    {
+        var (server, client, netconf) = await CreateNetconfAsync("1.0");
+        await using var serverScope = server;
+        await using var clientScope = client;
+        await using var netconfScope = netconf;
+
+        var operation = new XElement(
+            XName.Get("trigger-echo-rpc", BaseNs),
+            new XElement(XName.Get("value", BaseNs), "alpha\rbeta\r\ngamma\ndelta")
+        );
+        var reply = await netconf.SendRpcAsync(operation, Timeout());
+
+        var rawRpc = DecodeRpcEcho(reply);
+        Assert.Equal("alpha\rbeta\r\ngamma\ndelta", rawRpc.Descendants().Single(element => element.Name.LocalName == "value").Value);
+    }
+
+    private static XElement DecodeRpcEcho(NetconfRpcReply reply)
+    {
+        var encoded = reply.Root.Descendants().Single(element => element.Name.LocalName == "rpc-echo").Value;
+        return NetconfXml.ParseElement(Encoding.UTF8.GetString(Convert.FromBase64String(encoded)));
     }
 
     [Fact]

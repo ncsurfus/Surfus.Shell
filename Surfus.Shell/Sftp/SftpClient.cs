@@ -99,6 +99,7 @@ public sealed class SftpClient : IAsyncDisposable
             if (_client != null)
             {
                 var channel = await _client.CreateSubsystemChannelAsync("sftp", connectToken).ConfigureAwait(false);
+                channel.StandardError.Dispose();
                 try
                 {
                     session = await SftpSession
@@ -118,6 +119,7 @@ public sealed class SftpClient : IAsyncDisposable
             else if (_channel != null)
             {
                 var channel = _channel;
+                channel.StandardError.Dispose();
                 try
                 {
                     await channel

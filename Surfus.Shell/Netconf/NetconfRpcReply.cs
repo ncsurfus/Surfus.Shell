@@ -60,6 +60,7 @@ namespace Surfus.Shell
 
             var errors = new List<NetconfRpcError>();
             var contentElements = new List<XElement>();
+            var hasBaseContent = false;
             foreach (var child in root.Elements())
             {
                 if (child.Name == NetconfXml.Namespace + "rpc-error")
@@ -69,11 +70,17 @@ namespace Surfus.Shell
                 else
                 {
                     contentElements.Add(child);
+                    if (child.Name.Namespace == NetconfXml.Namespace)
+                    {
+                        hasBaseContent = true;
+                    }
                 }
             }
-            if (contentElements.Count > 1)
+            // RFC 6241 base replies carry a single ok/data element; action outputs may appear as
+            // multiple custom siblings, but a base element cannot be combined with other content.
+            if (hasBaseContent && contentElements.Count > 1)
             {
-                throw new NetconfProtocolException("The rpc-reply contains multiple content elements.");
+                throw new NetconfProtocolException("The rpc-reply combines base reply content with other elements.");
             }
 
             var hasErrors = errors.Any(error => error.Severity != NetconfErrorSeverity.Warning);
@@ -82,7 +89,7 @@ namespace Surfus.Shell
                 throw new NetconfProtocolException("The rpc-reply is missing reply content.");
             }
 
-            var content = contentElements.Count == 1 ? contentElements[0] : null;
+            var content = contentElements.Count > 0 ? contentElements[0] : null;
             return new NetconfRpcReply(messageId, root, content, Array.AsReadOnly(errors.ToArray()));
         }
     }

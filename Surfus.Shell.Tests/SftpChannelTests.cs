@@ -36,6 +36,31 @@ public class SftpChannelTests
     }
 
     [Fact]
+    public async Task ConnectAsync_DiscardsBufferedStderrDiagnosticsAndCreditsWindow()
+    {
+        await using var server = new FakeSftpServer();
+        var channel = await TestChannelFactory.OpenChannelAsync();
+        await using var bridge = new ChannelSftpBridge(channel, server);
+        await using var client = new SftpClient(channel);
+
+        using var diagnostics = TestMessageFactory.CreateChannelExtendedData(new byte[80 * 1024], channel.ClientId);
+        await ((IMessageHandler)channel).ProcessMessageAsync(diagnostics);
+
+        await client.ConnectAsync(Timeout());
+        using var destination = new MemoryStream();
+        await client.DownloadAsync("/welcome.txt", destination, Timeout());
+        Assert.Equal("hello sftp", Encoding.UTF8.GetString(destination.ToArray()));
+        Assert.True(client.IsConnected);
+
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while (!bridge.Sent.Any(message => message is ChannelWindowAdjust) && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+        Assert.Contains(bridge.Sent, message => message is ChannelWindowAdjust);
+    }
+
+    [Fact]
     public async Task ConnectAsync_RejectsSubsystemFailureAndClosesChannel()
     {
         await using var server = new FakeSftpServer();

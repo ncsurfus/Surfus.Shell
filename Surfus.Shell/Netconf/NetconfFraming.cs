@@ -15,7 +15,6 @@ namespace Surfus.Shell
 
     internal sealed class NetconfFramingReader
     {
-        private const int MinAverageChunkSize = 256;
         private const string ChunkedEndedMessage = "The NETCONF session ended inside a chunked message.";
         private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
         internal static readonly byte[] EomDelimiter = Encoding.ASCII.GetBytes("]]>]]>");
@@ -131,7 +130,9 @@ namespace Surfus.Shell
             }
 
             using var message = new MemoryStream();
-            var maxChunks = Math.Max(1, _maxMessageSize / MinAverageChunkSize);
+            // Every chunk carries at least one payload byte, so the deframed byte limit bounds
+            // the chunk count without requiring a minimum average chunk size.
+            var maxChunks = Math.Max(1, _maxMessageSize);
             var chunkCount = 0;
             while (true)
             {
@@ -289,13 +290,7 @@ namespace Surfus.Shell
             byte[] payload,
             NetconfFramingMode mode,
             CancellationToken cancellationToken
-        ) =>
-            WriteEncodedAsync(
-                (buffer, token) => channel.WriteStandardInputAsync(buffer, token, CancellationToken.None),
-                payload,
-                mode,
-                cancellationToken
-            );
+        ) => WriteEncodedAsync((buffer, token) => channel.WriteStandardInputAsync(buffer, token, token), payload, mode, cancellationToken);
 
         private static async Task WriteEncodedAsync(
             Func<ReadOnlyMemory<byte>, CancellationToken, Task> write,
