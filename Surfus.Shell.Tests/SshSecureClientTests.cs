@@ -155,11 +155,13 @@ public sealed class SshSecureClientTests : IDisposable
                 "ecdsa-sha2-nistp256-cert-v01@openssh.com",
                 "ecdsa-sha2-nistp384-cert-v01@openssh.com",
                 "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+                "ssh-ed25519-cert-v01@openssh.com",
                 "rsa-sha2-512",
                 "rsa-sha2-256",
                 "ecdsa-sha2-nistp256",
                 "ecdsa-sha2-nistp384",
                 "ecdsa-sha2-nistp521",
+                "ssh-ed25519",
             ],
             Names(reordered.HostKey)
         );

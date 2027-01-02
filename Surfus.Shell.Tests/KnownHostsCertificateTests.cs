@@ -89,8 +89,13 @@ public sealed class KnownHostsCertificateTests : IDisposable
     [Theory]
     [InlineData("ecdsa", "ecdsa")]
     [InlineData("ecdsa", "rsa")]
+    [InlineData("ecdsa", "ed25519")]
     [InlineData("rsa", "ecdsa")]
     [InlineData("rsa", "rsa")]
+    [InlineData("rsa", "ed25519")]
+    [InlineData("ed25519", "ecdsa")]
+    [InlineData("ed25519", "rsa")]
+    [InlineData("ed25519", "ed25519")]
     public async Task CertAuthority_AcceptsValidHostCertificate(string keyType, string caType)
     {
         var (_, caPublic, _, certBlob) = await CreateHostCertificateAsync($"valid-{keyType}-{caType}", keyType, caType);
@@ -268,10 +273,11 @@ public sealed class KnownHostsCertificateTests : IDisposable
                 Type = OpenSshCertificateType.Host,
                 Principals = ["example.com"],
                 CAKeyBlobOverride = TestCertificates.Concat(
-                    TestCertificates.SshString("ssh-ed25519"),
-                    TestCertificates.SshBinary(new byte[32])
+                    TestCertificates.SshString("sk-ssh-ed25519@openssh.com"),
+                    TestCertificates.SshBinary(new byte[32]),
+                    TestCertificates.SshString("ssh:")
                 ),
-                SignatureOverride = TestCertificates.WrapSignature("ssh-ed25519", new byte[64]),
+                SignatureOverride = TestCertificates.WrapSignature("sk-ssh-ed25519@openssh.com", new byte[64]),
             }
         );
 
@@ -388,8 +394,11 @@ public sealed class KnownHostsCertificateTests : IDisposable
         );
         Assert.False(KnownHosts.PrefersCertificates(callback));
 
-        await OpenSshCertificateTestSupport.WriteLinesAsync(_path, "@cert-authority example.com ssh-ed25519 AAAA");
+        await OpenSshCertificateTestSupport.WriteLinesAsync(_path, "@cert-authority example.com sk-ssh-ed25519@openssh.com AAAA");
         Assert.False(KnownHosts.PrefersCertificates(callback));
+
+        await OpenSshCertificateTestSupport.WriteLinesAsync(_path, "@cert-authority example.com ssh-ed25519 AAAA");
+        Assert.True(KnownHosts.PrefersCertificates(callback));
 
         await OpenSshCertificateTestSupport.WriteLinesAsync(
             _path,

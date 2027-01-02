@@ -84,6 +84,9 @@ public partial class PrivateKeyAuth
                     key = ec;
                     ImportOpenSshEc(ref reader, ec, type);
                     break;
+                case "ssh-ed25519":
+                    key = ImportOpenSshEd25519(ref reader);
+                    break;
                 default:
                     throw new NotSupportedException("Unsupported OpenSSH private key type.");
             }
@@ -248,6 +251,22 @@ public partial class PrivateKeyAuth
         {
             CryptographicOperations.ZeroMemory(scalar);
         }
+    }
+
+    private static Ed25519PrivateKey ImportOpenSshEd25519(ref ByteReader reader)
+    {
+        var publicKey = reader.ReadBinaryMemory().Span;
+        var secretKey = reader.ReadBinaryMemory().Span;
+        if (
+            publicKey.Length != Signing.Ed25519.PublicKeySize
+            || secretKey.Length != Signing.Ed25519.SeedSize + Signing.Ed25519.PublicKeySize
+            || !CryptographicOperations.FixedTimeEquals(secretKey.Slice(Signing.Ed25519.SeedSize), publicKey)
+        )
+        {
+            throw InvalidOpenSshKey();
+        }
+
+        return Ed25519PrivateKey.FromSeedAndPublicKey(secretKey.Slice(0, Signing.Ed25519.SeedSize), publicKey);
     }
 
     private static BigInteger ReadPositiveInteger(ref ByteReader reader, int maxBytes) =>

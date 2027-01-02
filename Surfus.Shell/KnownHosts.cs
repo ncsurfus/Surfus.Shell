@@ -13,7 +13,7 @@ namespace Surfus.Shell
 {
     /// <summary>
     /// OpenSSH known_hosts verifier for <see cref="SshClient.HostKeyCallback"/>.
-    /// Supports the key formats Surfus.Shell supports (RSA and ECDSA, not ssh-ed25519). Plain entries,
+    /// Supports the key formats Surfus.Shell supports (Ed25519, RSA, and ECDSA). Plain entries,
     /// OpenSSH |1| (HMAC-SHA1) hashed entries, host wildcard patterns, @cert-authority entries for host
     /// certificates, and @revoked entries are supported. Host certificates are accepted only when signed by
     /// a matching CA, within their validity window, valid for the target host principal, and free of critical
@@ -344,11 +344,7 @@ namespace Surfus.Shell
 
         // Reject unsupported CA key types before preferring certificate host keys, so plain pins still work when a CA is unusable.
         private static bool IsSupportedCertificateAuthorityKeyType(string keyType) =>
-            keyType
-                is "ssh-rsa"
-                    or "ecdsa-sha2-nistp256"
-                    or "ecdsa-sha2-nistp384"
-                    or "ecdsa-sha2-nistp521";
+            keyType is "ssh-ed25519" or "ssh-rsa" or "ecdsa-sha2-nistp256" or "ecdsa-sha2-nistp384" or "ecdsa-sha2-nistp521";
 
         private static bool HasMatchingCertAuthority(string[] lines, string hostPattern)
         {

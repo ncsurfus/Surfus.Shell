@@ -22,7 +22,7 @@ accepting any host key or on implicit legacy algorithm offers must make those ch
   endpoint, for example `KnownHosts.CreateCallback(targetHost, targetPort, knownHostsPath: path)`.
 - **Modern transport algorithms are the default.** `new SshAlgorithms()` and the
   `SshAlgorithms.Default*` arrays now contain only AES-GCM/AES-CTR encryption, SHA-2 ETM and non-ETM
-  MACs, `none` compression, RSA-SHA2 and ECDSA host-key signatures, and ECDH/SHA-2 Diffie-Hellman key
+  MACs, `none` compression, Ed25519, RSA-SHA2, and ECDSA host-key signatures, and ECDH/SHA-2 Diffie-Hellman key
   exchanges. Each default instance has independent arrays, so mutating one client's lists cannot
   change another client's offers. CBC ciphers, 3DES, SHA-1 MACs and key exchanges, and `ssh-rsa` host
   signatures are no longer offered by default and are not retried automatically.
@@ -78,7 +78,6 @@ accepting any host key or on implicit legacy algorithm offers must make those ch
   fresh compatibility arrays.
 - `SshAlgorithms.CreateModern()` and `SshSecureClient` remain available with the behavior described
   above.
-- Host-key verification supports RSA and ECDSA keys and OpenSSH host certificates for those key types,
-  including `@cert-authority` entries in `known_hosts`. Ed25519 host keys and certificates remain
-  unsupported. See [OpenSSH Certificates](openssh-certificates.md) for certificate behavior and the
+- Host-key verification supports Ed25519, RSA, and ECDSA keys and OpenSSH host certificates for those key types,
+  including `@cert-authority` entries in `known_hosts`. See [OpenSSH Certificates](openssh-certificates.md) for certificate behavior and the
   user-certificate authentication API.

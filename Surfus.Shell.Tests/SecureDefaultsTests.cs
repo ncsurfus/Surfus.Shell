@@ -68,7 +68,6 @@ public sealed class SecureDefaultsTests
     [InlineData("diffie-hellman-group14-sha1", null, null, null, "No common key exchange algorithm")]
     [InlineData(null, "aes128-cbc", null, null, "No common client-to-server encryption algorithm")]
     [InlineData(null, "aes128-ctr", "hmac-sha1", null, "No common client-to-server MAC algorithm")]
-    [InlineData(null, null, null, "ed25519", "No common server host key algorithm")]
     public async Task NegotiationErrors_NameFailedAlgorithmCategory(
         string? kex,
         string? ciphers,
@@ -84,6 +83,37 @@ public sealed class SecureDefaultsTests
 
         Assert.Contains(expectedCategory, error.Message);
         Assert.False(client.IsConnected);
+    }
+
+    [Fact]
+    public async Task NegotiationError_NoCommonHostKeyAlgorithm_NamesFailedAlgorithmCategory()
+    {
+        await using var server = await SshTestServer.StartAsync(hostKey: "ed25519");
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port)
+        {
+            HostKeyCallback = server.HostKeyVerifier,
+            Algorithms = new SshAlgorithms { HostKey = SshAlgorithms.CreateModern().HostKey.Where(d => d.Name != "ssh-ed25519").ToArray() },
+        };
+
+        var error = await Assert.ThrowsAsync<SshException>(() => client.ConnectAsync(Timeout()));
+
+        Assert.Contains("No common server host key algorithm", error.Message);
+        Assert.False(client.IsConnected);
+    }
+
+    [Fact]
+    public async Task Ed25519OnlyServer_ConnectsAndAuthenticatesWithModernDefaults()
+    {
+        await using var server = await SshTestServer.StartAsync(hostKey: "ed25519");
+        var pinned = await File.ReadAllTextAsync(server.KnownHostsPath);
+        Assert.Contains(" ssh-ed25519 ", pinned);
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
+
+        await client.ConnectAsync(Timeout());
+        await client.AuthenticateAsync("testuser", "testpass", Timeout());
+
+        Assert.True(client.IsConnected);
+        Assert.Equal(256, client.ConnectionInfo.ServerCertificateSize);
     }
 
     [Fact]

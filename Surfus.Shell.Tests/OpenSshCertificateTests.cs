@@ -29,8 +29,13 @@ public sealed class OpenSshCertificateTests : IDisposable
     [Theory]
     [InlineData("ecdsa", "ecdsa")]
     [InlineData("ecdsa", "rsa")]
+    [InlineData("ecdsa", "ed25519")]
     [InlineData("rsa", "ecdsa")]
     [InlineData("rsa", "rsa")]
+    [InlineData("rsa", "ed25519")]
+    [InlineData("ed25519", "ecdsa")]
+    [InlineData("ed25519", "rsa")]
+    [InlineData("ed25519", "ed25519")]
     public async Task ParsesSignedUserCertificateAndValidatesPrincipalsAndValidity(string keyType, string caType)
     {
         var (keyPath, _, publicKeyPath) = await OpenSshCertificateTestSupport.GenerateKeyAsync(
@@ -56,9 +61,24 @@ public sealed class OpenSshCertificateTests : IDisposable
         );
 
         var certificate = OpenSshCertificate.Parse(certText);
-        var expectedPublicKeyType = keyType == "rsa" ? "ssh-rsa" : "ecdsa-sha2-nistp256";
-        var expectedCaType = caType == "rsa" ? "ssh-rsa" : "ecdsa-sha2-nistp256";
-        var expectedCaSigner = caType == "rsa" ? "rsa-sha2-512" : "ecdsa-sha2-nistp256";
+        var expectedPublicKeyType = keyType switch
+        {
+            "rsa" => "ssh-rsa",
+            "ed25519" => "ssh-ed25519",
+            _ => "ecdsa-sha2-nistp256",
+        };
+        var expectedCaType = caType switch
+        {
+            "rsa" => "ssh-rsa",
+            "ed25519" => "ssh-ed25519",
+            _ => "ecdsa-sha2-nistp256",
+        };
+        var expectedCaSigner = caType switch
+        {
+            "rsa" => "rsa-sha2-512",
+            "ed25519" => "ssh-ed25519",
+            _ => "ecdsa-sha2-nistp256",
+        };
 
         Assert.Equal(expectedPublicKeyType + "-cert-v01@openssh.com", certificate.CertificateKeyType);
         Assert.Equal(expectedPublicKeyType, certificate.PublicKeyType);
@@ -506,10 +526,11 @@ public sealed class OpenSshCertificateTests : IDisposable
             new TestCertificates.Builder
             {
                 CAKeyBlobOverride = TestCertificates.Concat(
-                    TestCertificates.SshString("ssh-ed25519"),
-                    TestCertificates.SshBinary(new byte[32])
+                    TestCertificates.SshString("sk-ssh-ed25519@openssh.com"),
+                    TestCertificates.SshBinary(new byte[32]),
+                    TestCertificates.SshString("ssh:")
                 ),
-                SignatureOverride = TestCertificates.WrapSignature("ssh-ed25519", new byte[64]),
+                SignatureOverride = TestCertificates.WrapSignature("sk-ssh-ed25519@openssh.com", new byte[64]),
             }
         );
         Assert.Throws<NotSupportedException>(() => OpenSshCertificate.Parse(unsupportedCa));

@@ -35,6 +35,17 @@ public class PrivateKeyAuthTests
         return (pem, pubKeyPath);
     }
 
+    private static (string privateKeyPem, string publicKeyPath) GenerateEd25519TestKey()
+    {
+        var seed = RandomNumberGenerator.GetBytes(32);
+        var publicKey = Signing.Ed25519.GetPublicKey(seed);
+        var pem = Ed25519Tests.BuildOpenSshEd25519PrivateKey(seed, publicKey);
+        var pubKeyPath = Path.GetTempFileName();
+        var blob = BuildSshEd25519Blob(publicKey);
+        File.WriteAllText(pubKeyPath, $"ssh-ed25519 {Convert.ToBase64String(blob)} test@test");
+        return (pem, pubKeyPath);
+    }
+
     [Fact]
     public async Task KeyThenInteractiveCode_AuthenticatesInOneCall()
     {
@@ -135,6 +146,24 @@ public class PrivateKeyAuthTests
     }
 
     [Fact]
+    public async Task Ed25519Key_Authenticates()
+    {
+        var (pem, pubKeyPath) = GenerateEd25519TestKey();
+        try
+        {
+            await using var server = await SshTestServer.StartAsync(hostKey: "ed25519", authorizedKeyPath: pubKeyPath);
+            await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
+            await client.ConnectAsync(Timeout());
+            await client.AuthenticateAsync(User, new PrivateKeyAuth(pem), Timeout());
+            Assert.True(client.IsConnected);
+        }
+        finally
+        {
+            File.Delete(pubKeyPath);
+        }
+    }
+
+    [Fact]
     public async Task WrongKey_Throws()
     {
         // Generate one key for the server, authenticate with a different one
@@ -214,6 +243,14 @@ public class PrivateKeyAuthTests
         WriteSshString(ms, keyType);
         WriteSshString(ms, curveName);
         WriteSshBytes(ms, q);
+        return ms.ToArray();
+    }
+
+    private static byte[] BuildSshEd25519Blob(byte[] publicKey)
+    {
+        using var ms = new MemoryStream();
+        WriteSshString(ms, "ssh-ed25519");
+        WriteSshBytes(ms, publicKey);
         return ms.ToArray();
     }
 

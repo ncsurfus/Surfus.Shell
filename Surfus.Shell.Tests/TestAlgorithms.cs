@@ -33,6 +33,8 @@ internal static class TestAlgorithms
         "ecdsa-sha2-nistp384",
         "ecdsa-sha2-nistp521-cert-v01@openssh.com",
         "ecdsa-sha2-nistp521",
+        "ssh-ed25519-cert-v01@openssh.com",
+        "ssh-ed25519",
     ];
 
     internal static readonly string[] ModernKeyExchange =
