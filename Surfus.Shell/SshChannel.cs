@@ -31,11 +31,12 @@ namespace Surfus.Shell
         // and updated via AddSendWindow. Uses long to safely hold the full uint32 SSH window range.
         private long _sendWindow;
 
-        // Bytes consumed by the reader since the last window adjust. Accumulated via Interlocked.Add;
-        // flushed in FlushWindowAdjustAsync using a CompareExchange loop to avoid losing concurrent additions.
-        // The RFC 4254 window is channel-wide (shared by stdout and stderr); stream overflow closes the
-        // channel rather than refilling window credit that an unread stream could keep exhausting.
+        // Bytes consumed by the reader since the last window adjust. The RFC 4254 window is channel-wide
+        // (shared by stdout and stderr); stream overflow closes the channel rather than refilling window
+        // credit that an unread stream could keep exhausting.
         private long _consumedBytes;
+        private readonly object _windowAdjustLock = new();
+        private Task? _windowAdjustFlushTask;
 
         private readonly Channel<bool> _sendWindowSignal = Channel.CreateBounded<bool>(1);
 
@@ -50,7 +51,7 @@ namespace Surfus.Shell
 
         // Serializes whole stdin writes against EOF so EOF cannot land between chunks of one write.
         private readonly SemaphoreSlim _stdinWriteLock = new(1, 1);
-        private bool _eofSent;
+        private volatile bool _eofSent;
 
         // Marks a server-opened channel whose open confirmation is sent by the client.
         private volatile bool _incomingAccepted;
@@ -73,6 +74,7 @@ namespace Surfus.Shell
 
         internal static readonly TimeSpan CloseSendTimeout = TimeSpan.FromSeconds(2);
         private static readonly TimeSpan PendingOpenCleanupTimeout = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan PreCommitSettlementGrace = TimeSpan.FromMilliseconds(100);
 
         private volatile bool _opened;
         private int _pendingOpenCanceled; // 1 while an abandoned open stays registered for a late confirmation.
@@ -158,14 +160,28 @@ namespace Surfus.Shell
                     _pendingRequests.Enqueue(tcs);
                 }
 
+                var detached = false;
                 try
                 {
-                    await SendWhileOpenAsync(requestMessage, cancellationToken).ConfigureAwait(false);
+                    await SendWhileOpenAsync(
+                            requestMessage,
+                            cancellationToken,
+                            CancellationToken.None,
+                            onDetachedSend: sendTask =>
+                            {
+                                detached = true;
+                                _ = ObserveDetachedRequestAsync(sendTask, tcs);
+                            }
+                        )
+                        .ConfigureAwait(false);
                 }
                 catch
                 {
-                    // The request never reached the wire, so its reply will never come.
-                    RemovePendingRequest(tcs);
+                    if (!detached)
+                    {
+                        // The request never reached the wire, so its reply will never come.
+                        RemovePendingRequest(tcs);
+                    }
                     if (tcs.Task.IsFaulted)
                     {
                         // Close may have faulted the request before removal; observe it.
@@ -197,17 +213,19 @@ namespace Surfus.Shell
 
         internal async Task SendMessageWithPostSendAsync(IClientMessage message, CancellationToken cancellationToken, Action afterSend)
         {
-            await SendWhileOpenAsync(message, cancellationToken, cancellationToken, afterSend).ConfigureAwait(false);
+            await SendWhileOpenAsync(message, cancellationToken, CancellationToken.None, afterSend).ConfigureAwait(false);
         }
 
         private Task SendWhileOpenAsync(IClientMessage message, CancellationToken cancellationToken) =>
-            SendWhileOpenAsync(message, cancellationToken, cancellationToken);
+            SendWhileOpenAsync(message, cancellationToken, CancellationToken.None);
 
         private async Task SendWhileOpenAsync(
             IClientMessage message,
             CancellationToken cancellationToken,
             CancellationToken writeCancellationToken,
-            Action? afterSend = null
+            Action? afterSend = null,
+            bool detachOnCancellation = true,
+            Action<Task>? onDetachedSend = null
         )
         {
             if (Volatile.Read(ref _closed) != 0)
@@ -216,6 +234,7 @@ namespace Surfus.Shell
             }
 
             await _sendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            var releaseGate = true;
             try
             {
                 if (Volatile.Read(ref _closed) != 0)
@@ -223,22 +242,98 @@ namespace Surfus.Shell
                     throw new SshException("Channel closed.");
                 }
 
-                await Inbox.SendAsync(message, cancellationToken, writeCancellationToken).ConfigureAwait(false);
-                if (afterSend != null)
+                var sendTask = Inbox.SendAsync(message, cancellationToken, writeCancellationToken);
+                if (detachOnCancellation)
                 {
                     try
                     {
-                        afterSend();
+                        await sendTask.WaitAsync(cancellationToken).ConfigureAwait(false);
                     }
-                    catch
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                     {
-                        // Observation must not fail an already-sent channel write.
+                        if (!sendTask.IsCompleted)
+                        {
+                            // Give a pre-commit cancellation a chance to settle before detaching a committed write.
+                            await Task.WhenAny(sendTask, Task.Delay(PreCommitSettlementGrace)).ConfigureAwait(false);
+                        }
+                        if (!sendTask.IsCompleted)
+                        {
+                            // Return to the caller; the committed write settles and releases the gate.
+                            releaseGate = false;
+                            onDetachedSend?.Invoke(sendTask);
+                            _ = ObserveDetachedSendAsync(sendTask, afterSend);
+                            throw;
+                        }
+                        await sendTask.ConfigureAwait(false);
                     }
                 }
+                else
+                {
+                    await sendTask.ConfigureAwait(false);
+                }
+
+                InvokeAfterSend(afterSend);
+            }
+            finally
+            {
+                if (releaseGate)
+                {
+                    _sendGate.Release();
+                }
+            }
+        }
+
+        private async Task ObserveDetachedRequestAsync(Task sendTask, TaskCompletionSource<bool> request)
+        {
+            try
+            {
+                await sendTask.ConfigureAwait(false);
+            }
+            catch
+            {
+                RemovePendingRequest(request);
+                _ = request.Task.Exception;
+                return;
+            }
+            _ = request.Task.ContinueWith(
+                static task => _ = task.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default
+            );
+        }
+
+        private static void InvokeAfterSend(Action? afterSend)
+        {
+            if (afterSend == null)
+            {
+                return;
+            }
+            try
+            {
+                afterSend();
+            }
+            catch
+            {
+                // Observation must not fail an already-sent channel write.
+            }
+        }
+
+        private async Task ObserveDetachedSendAsync(Task sendTask, Action? afterSend, SemaphoreSlim? extraRelease = null)
+        {
+            try
+            {
+                await sendTask.ConfigureAwait(false);
+                InvokeAfterSend(afterSend);
+            }
+            catch
+            {
+                // The caller already stopped waiting; observe the committed write's outcome.
             }
             finally
             {
                 _sendGate.Release();
+                extraRelease?.Release();
             }
         }
 
@@ -390,7 +485,8 @@ namespace Surfus.Shell
             ReleasePendingOpen();
         }
 
-        private Task SendCloseOnceAsync(CancellationToken cancellationToken) => SendCloseOnceAsync(cancellationToken, cancellationToken);
+        private Task SendCloseOnceAsync(CancellationToken cancellationToken) =>
+            SendCloseOnceAsync(cancellationToken, CancellationToken.None);
 
         private async Task SendCloseOnceAsync(CancellationToken cancellationToken, CancellationToken writeCancellationToken)
         {
@@ -400,6 +496,7 @@ namespace Surfus.Shell
             }
 
             await _sendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            var releaseGate = true;
             try
             {
                 if (Volatile.Read(ref _closeSent) != 0)
@@ -407,17 +504,38 @@ namespace Surfus.Shell
                     return;
                 }
 
-                await Inbox.SendAsync(new ChannelClose(ServerId), cancellationToken, writeCancellationToken).ConfigureAwait(false);
-                Interlocked.Exchange(ref _closeSent, 1);
+                var sendTask = Inbox.SendAsync(new ChannelClose(ServerId), cancellationToken, writeCancellationToken);
+                try
+                {
+                    await sendTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    if (!sendTask.IsCompleted)
+                    {
+                        // Return to the caller; the committed close settles and releases the gate.
+                        releaseGate = false;
+                        _ = ObserveDetachedSendAsync(sendTask, MarkCloseSent);
+                        throw;
+                    }
+                    await sendTask.ConfigureAwait(false);
+                }
+
+                MarkCloseSent();
             }
             finally
             {
-                _sendGate.Release();
+                if (releaseGate)
+                {
+                    _sendGate.Release();
+                }
             }
         }
 
+        private void MarkCloseSent() => Interlocked.Exchange(ref _closeSent, 1);
+
         internal Task OpenAsync(ChannelOpen openMessage, CancellationToken cancellationToken) =>
-            OpenAsync(openMessage, cancellationToken, cancellationToken);
+            OpenAsync(openMessage, cancellationToken, CancellationToken.None);
 
         internal async Task OpenAsync(
             ChannelOpen openMessage,
@@ -520,7 +638,7 @@ namespace Surfus.Shell
         }
 
         internal Task WriteDataAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken) =>
-            WriteDataAsync(buffer, cancellationToken, cancellationToken);
+            WriteDataAsync(buffer, cancellationToken, CancellationToken.None);
 
         internal Task WriteStandardInputAsync(
             ReadOnlyMemory<byte> buffer,
@@ -604,7 +722,8 @@ namespace Surfus.Shell
                                         // Observation must not fail an already-sent channel write.
                                     }
                                 };
-                        await SendWhileOpenAsync(data, cancellationToken, writeCancellationToken, afterSend).ConfigureAwait(false);
+                        await SendWhileOpenAsync(data, cancellationToken, writeCancellationToken, afterSend, detachOnCancellation: false)
+                            .ConfigureAwait(false);
                     }
                     catch
                     {
@@ -630,6 +749,7 @@ namespace Surfus.Shell
             }
 
             await _stdinWriteLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            var releaseStdinLock = true;
             try
             {
                 if (_eofSent || !IsOpen)
@@ -637,19 +757,62 @@ namespace Surfus.Shell
                     return true;
                 }
 
-                await SendWhileOpenAsync(new ChannelEof(ServerId), cancellationToken).ConfigureAwait(false);
-                _eofSent = true;
-                return true;
-            }
-            catch (SshException) when (!IsOpen)
-            {
-                return true;
+                await _sendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                var releaseGate = true;
+                try
+                {
+                    if (_eofSent)
+                    {
+                        return true;
+                    }
+                    if (Volatile.Read(ref _closed) != 0)
+                    {
+                        throw new SshException("Channel closed.");
+                    }
+
+                    var sendTask = Inbox.SendAsync(new ChannelEof(ServerId), cancellationToken, CancellationToken.None);
+                    try
+                    {
+                        await sendTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        if (!sendTask.IsCompleted)
+                        {
+                            // Return to the caller; the committed EOF settles before the stdin lock is released.
+                            releaseGate = false;
+                            releaseStdinLock = false;
+                            _ = ObserveDetachedSendAsync(sendTask, MarkEofSent, _stdinWriteLock);
+                            throw;
+                        }
+                        await sendTask.ConfigureAwait(false);
+                    }
+
+                    MarkEofSent();
+                    return true;
+                }
+                catch (SshException) when (!IsOpen)
+                {
+                    return true;
+                }
+                finally
+                {
+                    if (releaseGate)
+                    {
+                        _sendGate.Release();
+                    }
+                }
             }
             finally
             {
-                _stdinWriteLock.Release();
+                if (releaseStdinLock)
+                {
+                    _stdinWriteLock.Release();
+                }
             }
         }
+
+        private void MarkEofSent() => _eofSent = true;
 
         Func<IClientMessage, CancellationToken, Task> IMessageHandler.OnSend
         {
@@ -1023,59 +1186,105 @@ namespace Surfus.Shell
             tcs.TrySetResult(success);
         }
 
-        /// <summary>Accumulates consumed bytes and triggers a window adjust when the threshold is reached.</summary>
+        /// <summary>Accumulates consumed bytes and starts a pending window adjust once the threshold is reached.</summary>
         private ValueTask OnBytesConsumedAsync(int count, CancellationToken cancellationToken)
         {
-            if (Volatile.Read(ref _closed) != 0)
+            if (Volatile.Read(ref _closed) != 0 || !IsOpen || WindowRefill <= 0)
             {
                 return ValueTask.CompletedTask;
             }
-            if (Interlocked.Add(ref _consumedBytes, count) >= WindowRefill)
+
+            Task? flushTask;
+            lock (_windowAdjustLock)
             {
-                return FlushWindowAdjustAsync(cancellationToken, retryAfterCancellation: true);
+                if (Volatile.Read(ref _closed) != 0 || !IsOpen || WindowRefill <= 0)
+                {
+                    return ValueTask.CompletedTask;
+                }
+                _consumedBytes += count;
+                if (_consumedBytes < WindowRefill)
+                {
+                    return ValueTask.CompletedTask;
+                }
+                if (_windowAdjustFlushTask is { IsCompleted: false })
+                {
+                    flushTask = _windowAdjustFlushTask;
+                }
+                else
+                {
+                    flushTask = RunWindowAdjustFlushAsync();
+                    if (!flushTask.IsCompleted)
+                    {
+                        _windowAdjustFlushTask = flushTask;
+                    }
+                }
             }
-            return ValueTask.CompletedTask;
+
+            return AwaitWindowAdjustFlushAsync(flushTask, cancellationToken);
         }
 
-        private async ValueTask FlushWindowAdjustAsync(CancellationToken cancellationToken, bool retryAfterCancellation)
+        private static async ValueTask AwaitWindowAdjustFlushAsync(Task flushTask, CancellationToken cancellationToken)
         {
-            // Use CompareExchange loop to subtract only what we're claiming, so concurrent
-            // additions from the other stream's OnConsumed are not lost.
-            long toRefill;
-            while (true)
-            {
-                var current = Volatile.Read(ref _consumedBytes);
-                if (current < WindowRefill)
-                {
-                    return; // Another thread already flushed.
-                }
-                toRefill = current;
-                if (Interlocked.CompareExchange(ref _consumedBytes, 0, current) == current)
-                {
-                    break;
-                }
-            }
-
             try
             {
-                await SendWhileOpenAsync(new ChannelWindowAdjust(ServerId, (uint)toRefill), cancellationToken).ConfigureAwait(false);
+                await flushTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // Caller cancellation stops waiting; the pending flush keeps running until sent or the channel closes.
             }
             catch
             {
-                // Credit is restored once; bytes already copied into the caller's buffer are never lost to cancellation.
-                Interlocked.Add(ref _consumedBytes, toRefill);
-                if (retryAfterCancellation && cancellationToken.IsCancellationRequested && IsOpen)
-                {
-                    // The peer's window may already be exhausted, so finish the adjust on an independent bounded token.
-                    _ = RetryWindowAdjustAsync();
-                }
+                // Window-adjust failures remain pending and never fail a read that already consumed bytes.
             }
         }
 
-        private async Task RetryWindowAdjustAsync()
+        private async Task RunWindowAdjustFlushAsync()
         {
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            await FlushWindowAdjustAsync(cts.Token, retryAfterCancellation: false).ConfigureAwait(false);
+            while (true)
+            {
+                long toRefill;
+                lock (_windowAdjustLock)
+                {
+                    if (Volatile.Read(ref _closed) != 0 || !IsOpen || _consumedBytes < WindowRefill)
+                    {
+                        _windowAdjustFlushTask = null;
+                        return;
+                    }
+                    toRefill = _consumedBytes;
+                    _consumedBytes = 0;
+                }
+
+                try
+                {
+                    await SendWhileOpenAsync(new ChannelWindowAdjust(ServerId, (uint)toRefill), _closeCts.Token, CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+                catch
+                {
+                    lock (_windowAdjustLock)
+                    {
+                        _consumedBytes += toRefill;
+                        if (Volatile.Read(ref _closed) != 0 || !IsOpen || _closeCts.IsCancellationRequested)
+                        {
+                            _windowAdjustFlushTask = null;
+                            return;
+                        }
+                    }
+                    try
+                    {
+                        await Task.Delay(50, _closeCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        lock (_windowAdjustLock)
+                        {
+                            _windowAdjustFlushTask = null;
+                        }
+                        return;
+                    }
+                }
+            }
         }
 
         // RFC 4254 §6.10 names signals without the SIG prefix; accept both forms for interoperability.

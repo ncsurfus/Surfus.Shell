@@ -1399,7 +1399,7 @@ namespace Surfus.Shell
         /// <param name="cancellationToken">Cancellation token.</param>
         /// <returns>An opened SSH channel.</returns>
         public Task<SshChannel> OpenChannelAsync(ChannelOpen openMessage, CancellationToken cancellationToken) =>
-            OpenChannelAsync(openMessage, cancellationToken, cancellationToken);
+            OpenChannelAsync(openMessage, cancellationToken, CancellationToken.None);
 
         internal async Task<SshChannel> OpenChannelAsync(
             ChannelOpen openMessage,
