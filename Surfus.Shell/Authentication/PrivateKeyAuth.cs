@@ -33,6 +33,7 @@ namespace Surfus.Shell.Authentication
         private readonly string _keyType;
         private readonly string _publicKeyAlgorithm;
         private readonly byte[] _publicKeyBlob;
+        private readonly OpenSshCertificate? _certificate;
 
         /// <summary>
         /// Creates a PrivateKeyAuth from a PEM or OpenSSH private key string.
@@ -44,12 +45,34 @@ namespace Surfus.Shell.Authentication
         }
 
         /// <summary>
-        /// Creates a PrivateKeyAuth from a PEM or OpenSSH private key with a passphrase.
+        /// Creates a PrivateKeyAuth from a PEM or OpenSSH private key string and a paired user certificate.
+        /// </summary>
+        public PrivateKeyAuth(string pemKey, OpenSshCertificate certificate)
+        {
+            ArgumentNullException.ThrowIfNull(certificate);
+            (_key, _keyType, _publicKeyBlob) = LoadKeyWithCertificate(pemKey, null, certificate);
+            _publicKeyAlgorithm = GetPublicKeyAlgorithm(_keyType);
+            _certificate = certificate;
+        }
+
+        /// <summary>
+        /// Creates a PrivateKeyAuth from a PEM or OpenSSH private key string with a passphrase.
         /// </summary>
         public PrivateKeyAuth(string pemKey, string passphrase)
         {
             (_key, _keyType, _publicKeyBlob) = LoadKey(pemKey, passphrase);
             _publicKeyAlgorithm = GetPublicKeyAlgorithm(_keyType);
+        }
+
+        /// <summary>
+        /// Creates a PrivateKeyAuth from a passphrase-protected PEM or OpenSSH private key and a paired user certificate.
+        /// </summary>
+        public PrivateKeyAuth(string pemKey, string passphrase, OpenSshCertificate certificate)
+        {
+            ArgumentNullException.ThrowIfNull(certificate);
+            (_key, _keyType, _publicKeyBlob) = LoadKeyWithCertificate(pemKey, passphrase, certificate);
+            _publicKeyAlgorithm = GetPublicKeyAlgorithm(_keyType);
+            _certificate = certificate;
         }
 
         /// <summary>
@@ -62,15 +85,82 @@ namespace Surfus.Shell.Authentication
             _publicKeyAlgorithm = GetPublicKeyAlgorithm(_keyType);
         }
 
+        /// <summary>
+        /// Creates a PrivateKeyAuth from a pre-loaded asymmetric key and a paired user certificate.
+        /// </summary>
+        public PrivateKeyAuth(AsymmetricAlgorithm key, OpenSshCertificate certificate)
+        {
+            ArgumentNullException.ThrowIfNull(key);
+            ArgumentNullException.ThrowIfNull(certificate);
+            _key = key;
+            (_keyType, _publicKeyBlob) = DeriveKeyInfo(key);
+            _publicKeyAlgorithm = GetPublicKeyAlgorithm(_keyType);
+            ValidateCertificate(certificate, _keyType, _publicKeyBlob);
+            _certificate = certificate;
+        }
+
+        /// <summary>
+        /// The OpenSSH user certificate paired with this private key, or null for plain public-key authentication.
+        /// </summary>
+        public OpenSshCertificate? Certificate => _certificate;
+
+        private static (AsymmetricAlgorithm Key, string KeyType, byte[] PublicKeyBlob) LoadKeyWithCertificate(
+            string pemKey,
+            string? passphrase,
+            OpenSshCertificate certificate
+        )
+        {
+            var loaded = LoadKey(pemKey, passphrase);
+            try
+            {
+                ValidateCertificate(certificate, loaded.keyType, loaded.publicBlob);
+                return loaded;
+            }
+            catch
+            {
+                loaded.key.Dispose();
+                throw;
+            }
+        }
+
+        private static void ValidateCertificate(OpenSshCertificate certificate, string keyType, byte[] publicKeyBlob)
+        {
+            if (certificate.Type != OpenSshCertificateType.User)
+            {
+                throw new SshException("An OpenSSH user certificate is required for user authentication.");
+            }
+            if (
+                !string.Equals(certificate.PublicKeyType, keyType, StringComparison.Ordinal)
+                || !certificate.PublicKeyBlob.Span.SequenceEqual(publicKeyBlob)
+            )
+            {
+                throw new SshException("The OpenSSH certificate public key does not match the private key.");
+            }
+        }
+
         // RFC 8332: the publickey request algorithm must match the signature algorithm
         // (rsa-sha2-512 for RSA here), while the public key blob keeps the "ssh-rsa" key type.
         private static string GetPublicKeyAlgorithm(string keyType) =>
             keyType == "ssh-rsa" ? "rsa-sha2-512" : keyType;
 
-        public Task<IClientMessage> CreateRequestAsync(string username, CancellationToken cancellationToken) =>
-            Task.FromResult<IClientMessage>(
-                new UaRequest(username, "ssh-connection", _publicKeyAlgorithm, (ReadOnlyMemory<byte>)_publicKeyBlob, ReadOnlyMemory<byte>.Empty)
+        private string GetRequestAlgorithm()
+        {
+            if (_certificate == null)
+            {
+                return _publicKeyAlgorithm;
+            }
+            return _keyType == "ssh-rsa" ? "rsa-sha2-512-cert-v01@openssh.com" : $"{_keyType}-cert-v01@openssh.com";
+        }
+
+        private ReadOnlyMemory<byte> GetRequestBlob() => _certificate != null ? _certificate.CertificateBlob : _publicKeyBlob;
+
+        public Task<IClientMessage> CreateRequestAsync(string username, CancellationToken cancellationToken)
+        {
+            _certificate?.EnsureValidForUser(username, TimeProvider.System.GetUtcNow());
+            return Task.FromResult<IClientMessage>(
+                new UaRequest(username, "ssh-connection", GetRequestAlgorithm(), GetRequestBlob(), ReadOnlyMemory<byte>.Empty)
             );
+        }
 
         public Task<IClientMessage?> HandleMessage60Async(
             string username,
@@ -79,7 +169,9 @@ namespace Surfus.Shell.Authentication
             CancellationToken cancellationToken
         )
         {
-            var blobMem = (ReadOnlyMemory<byte>)_publicKeyBlob;
+            _certificate?.EnsureValidForUser(username, TimeProvider.System.GetUtcNow());
+            var requestAlgorithm = GetRequestAlgorithm();
+            var requestBlob = GetRequestBlob();
             var dataSize =
                 sessionIdentifier.GetBinaryStringSize()
                 + 1
@@ -87,8 +179,8 @@ namespace Surfus.Shell.Authentication
                 + "ssh-connection".GetAsciiStringSize()
                 + "publickey".GetAsciiStringSize()
                 + 1
-                + _publicKeyAlgorithm.GetAsciiStringSize()
-                + blobMem.GetBinaryStringSize();
+                + requestAlgorithm.GetAsciiStringSize()
+                + requestBlob.GetBinaryStringSize();
 
             var w = new ByteWriter(dataSize);
             w.WriteBinaryString(sessionIdentifier);
@@ -97,12 +189,12 @@ namespace Surfus.Shell.Authentication
             w.WriteAsciiString("ssh-connection");
             w.WriteAsciiString("publickey");
             w.WriteByte(1);
-            w.WriteAsciiString(_publicKeyAlgorithm);
-            w.WriteBinaryString(blobMem);
+            w.WriteAsciiString(requestAlgorithm);
+            w.WriteBinaryString(requestBlob);
 
             var signature = Sign(w.Bytes);
             return Task.FromResult<IClientMessage?>(
-                new UaRequest(username, "ssh-connection", _publicKeyAlgorithm, blobMem, (ReadOnlyMemory<byte>)signature)
+                new UaRequest(username, "ssh-connection", requestAlgorithm, requestBlob, (ReadOnlyMemory<byte>)signature)
             );
         }
 
@@ -115,13 +207,11 @@ namespace Surfus.Shell.Authentication
                     return WrapSignature("rsa-sha2-512", rsaSig);
 
                 case ECDsa ecdsa:
-                    var hashAlg = _keyType switch
+                    if (!OpenSshEcCurve.TryFromKeyType(_keyType, out var curve))
                     {
-                        "ecdsa-sha2-nistp256" => HashAlgorithmName.SHA256,
-                        "ecdsa-sha2-nistp384" => HashAlgorithmName.SHA384,
-                        _ => HashAlgorithmName.SHA512,
-                    };
-                    var ieeeSig = ecdsa.SignData(data, hashAlg);
+                        throw new NotSupportedException($"Unsupported EC curve key type: {_keyType}");
+                    }
+                    var ieeeSig = ecdsa.SignData(data, curve.HashName);
                     var sshSig = ConvertIeeeToSshEcdsaSignature(ieeeSig);
                     return WrapSignature(_keyType, sshSig);
 
@@ -368,17 +458,9 @@ namespace Surfus.Shell.Authentication
 
         private static string GetCurveName(ECCurve curve)
         {
-            if (curve.Oid?.Value == "1.2.840.10045.3.1.7" || curve.Oid?.FriendlyName is "NIST P-256" or "nistP256")
+            if (OpenSshEcCurve.TryFromECCurve(curve, out var result))
             {
-                return "nistp256";
-            }
-            if (curve.Oid?.Value == "1.3.132.0.34" || curve.Oid?.FriendlyName is "NIST P-384" or "nistP384")
-            {
-                return "nistp384";
-            }
-            if (curve.Oid?.Value == "1.3.132.0.35" || curve.Oid?.FriendlyName is "NIST P-521" or "nistP521")
-            {
-                return "nistp521";
+                return result.CurveName;
             }
             throw new NotSupportedException($"Unsupported EC curve: {curve.Oid?.FriendlyName ?? curve.Oid?.Value}");
         }

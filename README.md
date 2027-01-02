@@ -10,8 +10,8 @@ Surfus.Shell is an asynchronous SSH client library for .NET. Use it to connect t
 - SCP file transfers (upload and download, files or streams)
 - NETCONF-over-SSH sessions with hello/capability negotiation, RPCs, and structured errors
 - Local and reverse port forwarding, dynamic SOCKS5 port forwarding, and direct TCP/IP channels
-- Password, private-key, SSH-agent, and keyboard-interactive authentication
-- Host-key verification with OpenSSH `known_hosts` support
+- Password, private-key, OpenSSH user-certificate, SSH-agent, and keyboard-interactive authentication
+- Host-key verification with OpenSSH `known_hosts` entries, host certificates, and certificate authorities
 - Low-level channel API for custom SSH extensions
 
 ## Requirements and Installation
@@ -245,6 +245,15 @@ await client.AuthenticateAsync("user", key, ct);
 ```
 
 ```csharp
+// Pair a private key with its OpenSSH user certificate.
+var pem = await File.ReadAllTextAsync("/path/to/id_ecdsa", ct);
+var certificate = await OpenSshCertificate.LoadFileAsync("/path/to/id_ecdsa-cert.pub", ct);
+var certifiedKey = new PrivateKeyAuth(pem, certificate);
+// For an encrypted key: new PrivateKeyAuth(pem, passphrase, certificate).
+await client.AuthenticateAsync("user", certifiedKey, ct);
+```
+
+```csharp
 // Keyboard-interactive prompts.
 await client.AuthenticateAsync(
     "user",
@@ -265,7 +274,7 @@ await client.AuthenticateAsync("user", [
 
 The client tries methods in the order you pass them and stops at the first success. After a rejection or partial success it advances to the next method in your list, regardless of the order in the server's `AllowedMethods` list. Order the list to match what the server expects, such as a private key before a one-time code.
 
-`PrivateKeyAuth`, `PasswordAuth`, `KeyboardInteractiveAuth`, `AgentAuth(agent, key)` (using a `key` from `await agent.ListKeysAsync(ct)`), and custom `IAuthMethod` implementations can all appear in the list. Include only credentials you are willing to offer as fallbacks. If a method cannot answer a challenge or throws a non-disconnect `SshException` while preparing a request or response, the client tries the next method. Cancel the operation to stop all remaining attempts.
+`PrivateKeyAuth` (with or without an `OpenSshCertificate`), `PasswordAuth`, `KeyboardInteractiveAuth`, `AgentAuth(agent, key)` (using a `key` from `await agent.ListKeysAsync(ct)`), and custom `IAuthMethod` implementations can all appear in the list. Include only credentials you are willing to offer as fallbacks. If a method cannot answer a challenge or throws a non-disconnect `SshException` while preparing a request or response, the client tries the next method. Cancel the operation to stop all remaining attempts.
 
 If no method succeeds, the last method's failure is thrown directly: `SshPartialSuccessException` when another factor is still required, or `SshInvalidCredentials` when credentials are rejected. Both expose the server's `AllowedMethods` list. A single-method call (or a single-method list) that receives partial success therefore throws `SshPartialSuccessException`, and you can continue on the same connected client with a follow-up `AuthenticateAsync` call for the remaining factor.
 
@@ -312,8 +321,10 @@ Host-key verification protects against man-in-the-middle attacks. Configure `Hos
 
 `KnownHosts.CreateCallback(host, port)` checks the presented host key against an OpenSSH `known_hosts` file. It accepts `addNewHosts` (default `false`) and `knownHostsPath` (default `KnownHosts.DefaultFilePath`, which is `~/.ssh/known_hosts`). With `addNewHosts: true`, an unknown host's key is appended on first connection (trust on first use, which cannot detect an attacker on that first connection).
 
-- Matching uses exact host/alias or hashed `|1|` entries, including `[host]:port` for non-22 ports, and `@revoked` entries reject a matching key regardless of their host field. Wildcards and `@cert-authority` entries are not matched for pinning; with `addNewHosts: true`, hosts covered only by those entry types are treated as unknown and fall back to first-use trust.
-- The host-key algorithm list supports RSA and ECDSA keys, not `ssh-ed25519`.
+- Matching uses exact host/alias, `*`/`?` host wildcard patterns, or hashed `|1|` entries, including `[host]:port` for non-22 ports, with `!negation` vetoing a line. `@revoked` entries reject a matching presented key, underlying host key, or CA key regardless of their host field.
+- `@cert-authority` entries trust host certificates signed by the listed CA key, including wildcard host entries such as `*.example.com`. A host certificate is accepted only when its CA signature verifies, it is a host certificate, the principal list is non-empty and matches the target host (host principal `*`/`?` wildcards are supported), the current time is within `valid after <= time < valid before`, and it has no critical options.
+- A presented certificate that is not trusted through a `@cert-authority` entry, or cannot be validated with a supported CA, falls back to a matching plain host-key pin for its underlying key. With `addNewHosts: true`, an unknown host presenting a certificate stores the underlying plain host key, never the certificate; a host with a matching `@cert-authority` entry counts as having entries, so plain keys and invalid certificates are not enrolled, and unsupported certificates are never enrolled. Host certificates carrying critical options are rejected during key exchange.
+- The host-key algorithm list supports RSA and ECDSA keys and their OpenSSH certificates, not `ssh-ed25519`. Certificate authorities may be RSA or ECDSA keys; certificate authority signatures must use RSA-SHA2 or ECDSA.
 
 For custom verification, call `KnownHosts.VerifyAsync` inside your own callback:
 
@@ -329,7 +340,7 @@ When `HostKeyCallback` is omitted or set to `null` on a hostname/port client, co
 
 Stream and stream-factory clients have no trustworthy host identity in the constructor, so they require an explicit non-null verifier. Otherwise `ConnectAsync` throws `InvalidOperationException` before opening the transport or starting the handshake. Bind the verifier to the target SSH server, not the proxy or tunnel endpoint.
 
-The default `Algorithms` list is modern-only: AES-GCM and AES-CTR encryption, SHA-2 ETM and non-ETM MACs, `none` compression, RSA-SHA2 and ECDSA host-key signatures, and ECDH/SHA-2 Diffie-Hellman key exchanges. CBC ciphers, 3DES, SHA-1 MACs, SHA-1 key exchanges, and `ssh-rsa` host signatures are not offered by default, and the client never retries with them automatically. OpenSSH strict key exchange is negotiated automatically when the server supports it.
+The default `Algorithms` list is modern-only: AES-GCM and AES-CTR encryption, SHA-2 ETM and non-ETM MACs, `none` compression, RSA-SHA2 and ECDSA host-key signatures (including their OpenSSH certificate algorithm variants), and ECDH/SHA-2 Diffie-Hellman key exchanges. CBC ciphers, 3DES, SHA-1 MACs, SHA-1 key exchanges, and `ssh-rsa` host signatures are not offered by default, and the client never retries with them automatically. OpenSSH strict key exchange is negotiated automatically when the server supports it.
 
 For servers that require legacy algorithms, `SshAlgorithms.CreateLegacyCompatible()` returns fresh arrays and descriptors with the legacy-compatible ordered sets. Select only the descriptors that endpoint needs; opting into legacy algorithms does not relax host-key verification. `SshAlgorithms.CreateModern()` remains available and returns a fresh copy of the modern defaults. See [Security Defaults Migration](https://github.com/ncsurfus/Surfus.Shell/blob/master/docs/security-migration.md) for an example and migration steps.
 
@@ -341,7 +352,7 @@ await using var modernClient = SshSecureClient.CreateHostClient(host, port, know
 
 `SshSecureClient.CreateHostClientWithVerifier(host, port, verifier)` uses a caller-supplied verifier instead of `known_hosts`. `SshSecureClient.CreateStreamClient(stream, verifier)` and `CreateStreamClientFromFactory(streamFactory, verifier)` require a non-null verifier before any transport work.
 
-Current host-key compatibility is RSA and ECDSA (P-256, P-384, P-521); Ed25519 host keys and OpenSSH certificates are not supported yet. `known_hosts` matching uses the key blob type (`ssh-rsa` for RSA keys even when negotiated with `rsa-sha2-256` or `rsa-sha2-512`, or the ECDSA key type), with bare `host` for port 22 and `[host]:port` for non-standard ports. Applications upgrading need pre-provisioned `known_hosts` entries (or an explicit verifier) and servers that support at least one offered modern algorithm. See [Security Defaults Migration](https://github.com/ncsurfus/Surfus.Shell/blob/master/docs/security-migration.md) for migration steps and behavior changes.
+Current host-key compatibility is RSA and ECDSA (P-256, P-384, P-521), including OpenSSH user and host certificates for those key types; Ed25519 keys and certificates are not supported. `known_hosts` matching uses the key blob type (`ssh-rsa` for RSA keys even when negotiated with `rsa-sha2-256` or `rsa-sha2-512`, or the ECDSA key type), with bare `host` for port 22 and `[host]:port` for non-standard ports. Applications upgrading need pre-provisioned `known_hosts` entries (or an explicit verifier) and servers that support at least one offered modern algorithm. See [OpenSSH Certificates](https://github.com/ncsurfus/Surfus.Shell/blob/master/docs/openssh-certificates.md) for certificate APIs and security rules, and [Security Defaults Migration](https://github.com/ncsurfus/Surfus.Shell/blob/master/docs/security-migration.md) for migration steps and behavior changes.
 
 ## OpenSSH Config Resolution
 

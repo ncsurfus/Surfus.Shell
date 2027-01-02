@@ -134,10 +134,30 @@ namespace Surfus.Shell
 
         private static SignerDescriptor[] CreateModernHostKey() =>
             [
+                new SignerDescriptor(
+                    "rsa-sha2-512-cert-v01@openssh.com",
+                    key => CertificateSigner.Create("rsa-sha2-512-cert-v01@openssh.com", key)
+                ),
+                new SignerDescriptor(
+                    "rsa-sha2-256-cert-v01@openssh.com",
+                    key => CertificateSigner.Create("rsa-sha2-256-cert-v01@openssh.com", key)
+                ),
                 new SignerDescriptor("rsa-sha2-512", key => new RsaSha512(key)),
                 new SignerDescriptor("rsa-sha2-256", key => new RsaSha256(key)),
+                new SignerDescriptor(
+                    "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+                    key => CertificateSigner.Create("ecdsa-sha2-nistp256-cert-v01@openssh.com", key)
+                ),
                 new SignerDescriptor("ecdsa-sha2-nistp256", key => new ECDsaSha2Nistp256(key)),
+                new SignerDescriptor(
+                    "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+                    key => CertificateSigner.Create("ecdsa-sha2-nistp384-cert-v01@openssh.com", key)
+                ),
                 new SignerDescriptor("ecdsa-sha2-nistp384", key => new ECDsaSha2Nistp384(key)),
+                new SignerDescriptor(
+                    "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+                    key => CertificateSigner.Create("ecdsa-sha2-nistp521-cert-v01@openssh.com", key)
+                ),
                 new SignerDescriptor("ecdsa-sha2-nistp521", key => new ECDsaSha2Nistp521(key)),
             ];
 
@@ -181,7 +201,11 @@ namespace Surfus.Shell
             ];
 
         private static SignerDescriptor[] CreateLegacyCompatibleHostKey() =>
-            [.. CreateModernHostKey(), new SignerDescriptor("ssh-rsa", key => new SshRsa(key))];
+            [
+                .. CreateModernHostKey(),
+                new SignerDescriptor("ssh-rsa-cert-v01@openssh.com", key => CertificateSigner.Create("ssh-rsa-cert-v01@openssh.com", key)),
+                new SignerDescriptor("ssh-rsa", key => new SshRsa(key)),
+            ];
 
         private static KeyExchangeDescriptor[] CreateLegacyCompatibleKeyExchange() =>
             [

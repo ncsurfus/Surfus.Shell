@@ -212,13 +212,11 @@ public partial class PrivateKeyAuth
         {
             throw InvalidOpenSshKey();
         }
-        var (curve, width) = name switch
+        if (!OpenSshEcCurve.TryFromCurveName(name, out var curve))
         {
-            "nistp256" => (ECCurve.NamedCurves.nistP256, 32),
-            "nistp384" => (ECCurve.NamedCurves.nistP384, 48),
-            "nistp521" => (ECCurve.NamedCurves.nistP521, 66),
-            _ => throw InvalidOpenSshKey(),
-        };
+            throw InvalidOpenSshKey();
+        }
+        var width = curve.FieldSizeBytes;
         var point = reader.ReadBinaryMemory().Span;
         if (point.Length != 1 + width * 2 || point[0] != 4)
         {
@@ -232,7 +230,7 @@ public partial class PrivateKeyAuth
         {
             var parameters = new ECParameters
             {
-                Curve = curve,
+                Curve = curve.Curve,
                 Q = new ECPoint { X = point.Slice(1, width).ToArray(), Y = point[(1 + width)..].ToArray() },
                 D = scalar,
             };
