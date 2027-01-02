@@ -144,6 +144,33 @@ public sealed class SshSecureClientTests : IDisposable
     }
 
     [Fact]
+    public void WithCertificatesPreferred_MovesCertificateAlgorithmsAheadWithoutMutatingDefaults()
+    {
+        var reordered = SshAlgorithms.CreateModern().WithCertificatesPreferred();
+
+        Assert.Equal(
+            [
+                "rsa-sha2-512-cert-v01@openssh.com",
+                "rsa-sha2-256-cert-v01@openssh.com",
+                "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+                "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+                "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+                "rsa-sha2-512",
+                "rsa-sha2-256",
+                "ecdsa-sha2-nistp256",
+                "ecdsa-sha2-nistp384",
+                "ecdsa-sha2-nistp521",
+            ],
+            Names(reordered.HostKey)
+        );
+        Assert.Equal(ModernHostKey, Names(SshAlgorithms.CreateModern().HostKey));
+        Assert.Equal(ModernHostKey, Names(SshAlgorithms.DefaultHostKey));
+
+        var plainOnly = new SshAlgorithms { HostKey = SshAlgorithms.DefaultHostKey.Where(d => !d.Name.Contains("-cert-")).ToArray() };
+        Assert.Equal(Names(plainOnly.HostKey), Names(plainOnly.WithCertificatesPreferred().HostKey));
+    }
+
+    [Fact]
     public async Task CreateModern_ReturnsFreshConfigurationWithoutContaminatingDefaults()
     {
         var defaults = new SshAlgorithms();

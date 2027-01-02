@@ -36,6 +36,7 @@ public sealed class OpenSshTestServer : IAsyncDisposable
     public Func<ReadOnlyMemory<byte>, CancellationToken, Task<bool>> HostKeyVerifier { get; }
     public string PrivateKeyPath { get; }
     public string RsaPrivateKeyPath { get; }
+    public string? RsaHostKeyPath { get; }
     public string? HostCertificateAuthorityPublicKeyPath { get; }
     public string Stderr => _stderr.Text;
 
@@ -44,6 +45,7 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         string tempDir,
         int port,
         string hostKeyPath,
+        string? rsaHostKeyPath,
         string privateKeyPath,
         string rsaPrivateKeyPath,
         string? hostCertificateAuthorityPublicKeyPath,
@@ -55,6 +57,7 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         _tempDir = tempDir;
         Port = port;
         HostKeyPath = hostKeyPath;
+        RsaHostKeyPath = rsaHostKeyPath;
         KnownHostsPath = Path.Combine(tempDir, "known_hosts");
         var knownHostsLine = TestHostKeys.FormatKnownHostsLine(
             $"[127.0.0.1]:{port}",
@@ -83,7 +86,8 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         string? clientAliveCountMax = null,
         string? trustedUserCaKeysPath = null,
         string? hostCertificatePrincipal = null,
-        string? hostCertificateValidity = null) =>
+        string? hostCertificateValidity = null,
+        bool offerPlainRsaHostKey = false) =>
         StartCoreAsync(
             ResolveTools(),
             kexAlgorithms,
@@ -96,7 +100,8 @@ public sealed class OpenSshTestServer : IAsyncDisposable
             clientAliveCountMax: clientAliveCountMax,
             trustedUserCaKeysPath: trustedUserCaKeysPath,
             hostCertificatePrincipal: hostCertificatePrincipal,
-            hostCertificateValidity: hostCertificateValidity);
+            hostCertificateValidity: hostCertificateValidity,
+            offerPlainRsaHostKey: offerPlainRsaHostKey);
 
     internal static async Task<OpenSshTestServer> StartCoreAsync(
         OpenSshTools tools,
@@ -110,7 +115,8 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         string? clientAliveCountMax = null,
         string? trustedUserCaKeysPath = null,
         string? hostCertificatePrincipal = null,
-        string? hostCertificateValidity = null)
+        string? hostCertificateValidity = null,
+        bool offerPlainRsaHostKey = false)
     {
         var tempDir = Path.Combine(tempParent ?? Path.GetTempPath(), $"surfus-sshd-{Guid.NewGuid():N}");
         CreatePrivateDirectory(tempDir);
@@ -120,6 +126,13 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         {
             var hostKeyPath = Path.Combine(tempDir, "host_key");
             await RunAsync(tools.SshKeygen, ["-t", "ecdsa", "-b", "256", "-f", hostKeyPath, "-N", ""]);
+
+            string? rsaHostKeyPath = null;
+            if (offerPlainRsaHostKey)
+            {
+                rsaHostKeyPath = Path.Combine(tempDir, "host_key_rsa");
+                await RunAsync(tools.SshKeygen, ["-t", "rsa", "-b", "2048", "-f", rsaHostKeyPath, "-N", ""]);
+            }
 
             string? hostCertificatePath = null;
             string? hostCertificateCaPublicKeyPath = null;
@@ -170,6 +183,7 @@ public sealed class OpenSshTestServer : IAsyncDisposable
                     Port {port}
                     ListenAddress 127.0.0.1
                     HostKey {QuoteConfigValue(hostKeyPath)}
+                    {(rsaHostKeyPath != null ? $"HostKey {QuoteConfigValue(rsaHostKeyPath)}" : "")}
                     {(hostCertificatePath != null ? $"HostCertificate {QuoteConfigValue(hostCertificatePath)}" : "")}
                     AuthorizedKeysFile {QuoteConfigValue(authKeysPath)}
                     {(trustedUserCaKeysPath != null ? $"TrustedUserCAKeys {QuoteConfigValue(trustedUserCaKeysPath)}" : "")}
@@ -211,6 +225,7 @@ public sealed class OpenSshTestServer : IAsyncDisposable
                         tempDir,
                         startup.Port > 0 ? startup.Port : port,
                         hostKeyPath,
+                        rsaHostKeyPath,
                         userKeyPath,
                         rsaKeyPath,
                         hostCertificateCaPublicKeyPath,

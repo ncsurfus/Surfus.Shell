@@ -577,8 +577,24 @@ namespace Surfus.Shell
         /// <summary>
         /// Configures which algorithms are offered during key exchange. Defaults to modern algorithms;
         /// use <see cref="SshAlgorithms.CreateLegacyCompatible"/> only for endpoints that require legacy algorithms.
+        /// With default algorithms and a <see cref="KnownHosts.CreateCallback"/> verifier whose known_hosts file
+        /// has a matching certificate authority entry, certificate host key algorithms are preferred.
         /// </summary>
-        public SshAlgorithms Algorithms { get; init; } = new();
+        public SshAlgorithms Algorithms
+        {
+            get => _algorithms;
+            init
+            {
+                _algorithms = value;
+                _algorithmsExplicitlyConfigured = true;
+            }
+        }
+
+        private SshAlgorithms _algorithms = new();
+        private bool _algorithmsExplicitlyConfigured;
+
+        // Pooled clients inherit the pool option's default policy rather than an explicit caller choice.
+        internal void UseDefaultAlgorithmPolicy() => _algorithmsExplicitlyConfigured = false;
 
         /// <summary>
         /// When set, sends keepalive@openssh.com probes after authentication and fails the connection
@@ -673,6 +689,11 @@ namespace Surfus.Shell
         public async Task ConnectAsync(CancellationToken cancellationToken)
         {
             var hostKeyCallback = ResolveHostKeyCallback();
+            var algorithms = Algorithms;
+            if (!_algorithmsExplicitlyConfigured && KnownHosts.PrefersCertificates(hostKeyCallback))
+            {
+                algorithms = algorithms.WithCertificatesPreferred();
+            }
             CancellationToken closeToken;
             TaskCompletionSource completion;
             lock (_lifecycleLock)
@@ -737,7 +758,7 @@ namespace Surfus.Shell
                     {
                         throw new OperationCanceledException("The connection attempt was cancelled.", connectToken);
                     }
-                    keyExchanger = new SshKeyExchanger(ConnectionInfo, hostKeyCallback, Algorithms)
+                    keyExchanger = new SshKeyExchanger(ConnectionInfo, hostKeyCallback, algorithms)
                     {
                         OnSend = WriteMessageAsync,
                         CloseToken = closeToken

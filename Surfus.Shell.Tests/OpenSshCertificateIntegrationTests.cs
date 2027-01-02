@@ -214,4 +214,142 @@ public sealed class OpenSshCertificateIntegrationTests : IDisposable
         await client.ConnectAsync(Timeout());
         Assert.True(client.IsConnected);
     }
+
+    [Fact]
+    public async Task HostCertificate_CertAuthorityPreferredWhenPlainRsaHostKeyIsAlsoOffered()
+    {
+        await using var server = await OpenSshTestServer.StartAsync(
+            hostCertificatePrincipal: "127.0.0.1",
+            hostCertificateValidity: "-1h:+1h",
+            offerPlainRsaHostKey: true
+        );
+        Assert.NotNull(server.RsaHostKeyPath);
+        Assert.NotNull(server.HostCertificateAuthorityPublicKeyPath);
+        var knownHostsPath = Path.Combine(_dir, "known_hosts_preferred");
+        await OpenSshCertificateTestSupport.WriteLinesAsync(
+            knownHostsPath,
+            OpenSshCertificateTestSupport.CertAuthorityKnownHostsLine(
+                $"[127.0.0.1]:{server.Port}",
+                await File.ReadAllTextAsync(server.HostCertificateAuthorityPublicKeyPath!)
+            )
+        );
+
+        await using (var client = new SshClient("127.0.0.1", (ushort)server.Port)
+        {
+            HostKeyCallback = KnownHosts.CreateCallback("127.0.0.1", (ushort)server.Port, knownHostsPath: knownHostsPath),
+        })
+        {
+            await client.ConnectAsync(Timeout());
+            Assert.True(client.IsConnected);
+            var certificate = OpenSshCertificate.Parse(client.ConnectionInfo.ServerCertificate);
+            Assert.Equal(OpenSshCertificateType.Host, certificate.Type);
+            Assert.Equal("ecdsa-sha2-nistp256-cert-v01@openssh.com", certificate.CertificateKeyType);
+            Assert.Equal("127.0.0.1", Assert.Single(certificate.Principals));
+        }
+
+        await using (var secure = SshSecureClient.CreateHostClient("127.0.0.1", (ushort)server.Port, knownHostsPath))
+        {
+            await secure.ConnectAsync(Timeout());
+            Assert.True(secure.IsConnected);
+            var certificate = OpenSshCertificate.Parse(secure.ConnectionInfo.ServerCertificate);
+            Assert.Equal(OpenSshCertificateType.Host, certificate.Type);
+        }
+    }
+
+    [Fact]
+    public async Task HostCertificate_ExplicitAlgorithmPolicyTakesPrecedenceOverCertAuthorityPreference()
+    {
+        await using var server = await OpenSshTestServer.StartAsync(
+            hostCertificatePrincipal: "127.0.0.1",
+            hostCertificateValidity: "-1h:+1h",
+            offerPlainRsaHostKey: true
+        );
+        Assert.NotNull(server.RsaHostKeyPath);
+        Assert.NotNull(server.HostCertificateAuthorityPublicKeyPath);
+        var caPublicKey = await File.ReadAllTextAsync(server.HostCertificateAuthorityPublicKeyPath!);
+        var caOnlyPath = Path.Combine(_dir, "known_hosts_ca_only");
+        await OpenSshCertificateTestSupport.WriteLinesAsync(
+            caOnlyPath,
+            OpenSshCertificateTestSupport.CertAuthorityKnownHostsLine($"[127.0.0.1]:{server.Port}", caPublicKey)
+        );
+        var plainRsaPublicKey = await File.ReadAllTextAsync(server.RsaHostKeyPath + ".pub");
+        var caAndPinPath = Path.Combine(_dir, "known_hosts_ca_and_pin");
+        await OpenSshCertificateTestSupport.WriteLinesAsync(
+            caAndPinPath,
+            OpenSshCertificateTestSupport.CertAuthorityKnownHostsLine($"[127.0.0.1]:{server.Port}", caPublicKey),
+            OpenSshCertificateTestSupport.KnownHostsLine($"[127.0.0.1]:{server.Port}", plainRsaPublicKey)
+        );
+
+        var modern = SshAlgorithms.CreateModern();
+        var explicitHostKeys = modern
+            .HostKey.Where(a => a.Name is "rsa-sha2-512" or "rsa-sha2-256" or "ecdsa-sha2-nistp256-cert-v01@openssh.com")
+            .OrderBy(a => a.Name.EndsWith("-cert-v01@openssh.com", StringComparison.Ordinal))
+            .ToArray();
+        var explicitAlgorithms = modern with { HostKey = explicitHostKeys };
+
+        await using (var rejected = new SshClient("127.0.0.1", (ushort)server.Port)
+        {
+            HostKeyCallback = KnownHosts.CreateCallback("127.0.0.1", (ushort)server.Port, knownHostsPath: caOnlyPath),
+            Algorithms = explicitAlgorithms,
+        })
+        {
+            var error = await Assert.ThrowsAsync<SshException>(() => rejected.ConnectAsync(Timeout()));
+            Assert.Contains("Rejected Host Key", error.Message);
+            Assert.False(rejected.IsConnected);
+        }
+
+        await using (var pinned = new SshClient("127.0.0.1", (ushort)server.Port)
+        {
+            HostKeyCallback = KnownHosts.CreateCallback("127.0.0.1", (ushort)server.Port, knownHostsPath: caAndPinPath),
+            Algorithms = explicitAlgorithms,
+        })
+        {
+            await pinned.ConnectAsync(Timeout());
+            Assert.True(pinned.IsConnected);
+            var expectedPlainKey = OpenSshCertificateTestSupport.ReadPublicKey(plainRsaPublicKey).Blob;
+            Assert.Equal(expectedPlainKey, pinned.ConnectionInfo.ServerCertificate.ToArray());
+            Assert.False(OpenSshCertificate.TryParse(pinned.ConnectionInfo.ServerCertificate.Span, out _));
+        }
+    }
+
+    [Fact]
+    public async Task HostCertificate_PoolDefaultAlgorithmsPreferCertAuthority()
+    {
+        await using var server = await OpenSshTestServer.StartAsync(
+            hostCertificatePrincipal: "127.0.0.1",
+            hostCertificateValidity: "-1h:+1h",
+            offerPlainRsaHostKey: true
+        );
+        Assert.NotNull(server.HostCertificateAuthorityPublicKeyPath);
+        var knownHostsPath = Path.Combine(_dir, "known_hosts_pool");
+        await OpenSshCertificateTestSupport.WriteLinesAsync(
+            knownHostsPath,
+            OpenSshCertificateTestSupport.CertAuthorityKnownHostsLine(
+                $"[127.0.0.1]:{server.Port}",
+                await File.ReadAllTextAsync(server.HostCertificateAuthorityPublicKeyPath!)
+            )
+        );
+
+        var pool = new SshConnectionPool(
+            "127.0.0.1",
+            server.Port,
+            KnownHosts.CreateCallback("127.0.0.1", (ushort)server.Port, knownHostsPath: knownHostsPath),
+            async (client, cancellationToken) =>
+            {
+                var privateKey = new PrivateKeyAuth(await File.ReadAllTextAsync(server.PrivateKeyPath, cancellationToken));
+                await client.AuthenticateAsync(Environment.UserName, privateKey, cancellationToken);
+            },
+            new SshConnectionPoolOptions { MaxConnections = 1 }
+        );
+        try
+        {
+            await using var lease = await pool.AcquireAsync(Timeout());
+            var certificate = OpenSshCertificate.Parse(lease.Client.ConnectionInfo.ServerCertificate);
+            Assert.Equal(OpenSshCertificateType.Host, certificate.Type);
+        }
+        finally
+        {
+            await pool.DisposeAsync();
+        }
+    }
 }

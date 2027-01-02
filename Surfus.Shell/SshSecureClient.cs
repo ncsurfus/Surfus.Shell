@@ -26,11 +26,7 @@ namespace Surfus.Shell
                 addNewHosts: false,
                 knownHostsPath: knownHostsPath
             );
-            return new SshClient(hostname, port)
-            {
-                HostKeyCallback = hostKeyVerifier,
-                Algorithms = SshAlgorithms.CreateModern(),
-            };
+            return new SshClient(hostname, port) { HostKeyCallback = hostKeyVerifier };
         }
 
         /// <summary>
@@ -45,11 +41,7 @@ namespace Surfus.Shell
         {
             KnownHosts.BuildHostPattern(hostname, port);
             ArgumentNullException.ThrowIfNull(hostKeyVerifier);
-            return new SshClient(hostname, port)
-            {
-                HostKeyCallback = hostKeyVerifier,
-                Algorithms = SshAlgorithms.CreateModern(),
-            };
+            return new SshClient(hostname, port) { HostKeyCallback = hostKeyVerifier };
         }
 
         /// <summary>
@@ -63,11 +55,7 @@ namespace Surfus.Shell
         {
             ArgumentNullException.ThrowIfNull(hostKeyVerifier);
             ArgumentNullException.ThrowIfNull(stream);
-            return new SshClient(stream)
-            {
-                HostKeyCallback = hostKeyVerifier,
-                Algorithms = SshAlgorithms.CreateModern(),
-            };
+            return new SshClient(stream) { HostKeyCallback = hostKeyVerifier };
         }
 
         /// <summary>
@@ -81,11 +69,7 @@ namespace Surfus.Shell
         {
             ArgumentNullException.ThrowIfNull(hostKeyVerifier);
             ArgumentNullException.ThrowIfNull(streamFactory);
-            return new SshClient(streamFactory)
-            {
-                HostKeyCallback = hostKeyVerifier,
-                Algorithms = SshAlgorithms.CreateModern(),
-            };
+            return new SshClient(streamFactory) { HostKeyCallback = hostKeyVerifier };
         }
     }
 }

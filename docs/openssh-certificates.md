@@ -97,7 +97,10 @@ host field:
 `KnownHosts.CreateCallback` and `KnownHosts.VerifyAsync` accept RSA and ECDSA host
 certificates signed by an RSA or ECDSA certificate authority. Host certificate algorithm
 variants are offered by default for RSA-SHA2 and ECDSA, and the legacy-compatible profile
-additionally offers `ssh-rsa-cert-v01@openssh.com`.
+additionally offers `ssh-rsa-cert-v01@openssh.com`. With default client algorithms, a
+`KnownHosts` verifier that finds a matching supported, non-revoked `@cert-authority` entry
+prefers certificate host-key algorithms over plain ones; an explicit
+`SshClient.Algorithms` policy still takes precedence.
 
 For a presented host certificate the default verifier accepts it only when all of these
 hold:

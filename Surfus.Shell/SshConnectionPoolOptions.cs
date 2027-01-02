@@ -27,7 +27,19 @@ namespace Surfus.Shell
         /// Algorithms offered by pooled clients. Defaults to modern algorithms; assign
         /// <see cref="SshAlgorithms.CreateLegacyCompatible"/> only for endpoints that require legacy algorithms.
         /// </summary>
-        public SshAlgorithms Algorithms { get; init; } = SshAlgorithms.CreateModern();
+        public SshAlgorithms Algorithms
+        {
+            get => _algorithms;
+            init
+            {
+                _algorithms = value;
+                AlgorithmsExplicitlyConfigured = true;
+            }
+        }
+
+        private SshAlgorithms _algorithms = SshAlgorithms.CreateModern();
+
+        internal bool AlgorithmsExplicitlyConfigured { get; private init; }
 
         /// <summary>
         /// Optional keepalive settings applied to pooled clients.
