@@ -16,7 +16,6 @@ namespace Surfus.Shell
     {
         private const int MaxCapturedStderrBytes = 8 * 1024;
         private const int MaxLineBytes = 64 * 1024;
-        private const int MaxDisplayedServerText = 256;
         private const int ReadBufferSize = 4 * 1024;
         private static readonly TimeSpan StderrDrainTimeout = TimeSpan.FromSeconds(2);
 
@@ -189,13 +188,13 @@ namespace Surfus.Shell
                             markAccepted();
                             if (headerLine[0] != 'C')
                             {
-                                throw new SshException($"Unexpected SCP response: {SanitizeServerText(headerLine)}");
+                                throw new SshException($"Unexpected SCP response: {ServerText.Sanitize(headerLine)}");
                             }
 
                             var parts = headerLine.Substring(1).Split(' ', 3);
                             if (parts.Length < 3 || !long.TryParse(parts[1], out var fileSize) || fileSize < 0)
                             {
-                                throw new SshException($"Invalid SCP file header: {SanitizeServerText(headerLine)}");
+                                throw new SshException($"Invalid SCP file header: {ServerText.Sanitize(headerLine)}");
                             }
 
                             await SendAckAsync(command.StandardInput, cancellationToken).ConfigureAwait(false);
@@ -223,7 +222,7 @@ namespace Surfus.Shell
                             if (completion != 0)
                             {
                                 var msg = await stdout.ReadLineAsync(cancellationToken).ConfigureAwait(false);
-                                throw new SshException($"SCP error: {SanitizeServerText(msg)}");
+                                throw new SshException($"SCP error: {ServerText.Sanitize(msg)}");
                             }
 
                             await SendAckAsync(command.StandardInput, cancellationToken).ConfigureAwait(false);
@@ -408,17 +407,10 @@ namespace Surfus.Shell
                 case 1: // Warning
                 case 2: // Error
                     var msg = await stdout.ReadLineAsync(cancellationToken).ConfigureAwait(false);
-                    throw new SshException($"SCP error: {SanitizeServerText(msg)}");
+                    throw new SshException($"SCP error: {ServerText.Sanitize(msg)}");
                 default:
                     throw new SshException($"SCP: unexpected response byte: {response}");
             }
-        }
-
-        private static string SanitizeServerText(string text)
-        {
-            // Keep server-controlled text from injecting terminal escapes, and cap what an error message carries.
-            var sanitized = new string(text.Select(ch => char.IsControl(ch) ? ' ' : ch).ToArray()).Trim();
-            return sanitized.Length <= MaxDisplayedServerText ? sanitized : sanitized.Substring(0, MaxDisplayedServerText) + "...";
         }
 
         /// <summary>

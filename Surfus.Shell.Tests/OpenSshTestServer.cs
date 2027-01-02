@@ -175,6 +175,7 @@ public sealed class OpenSshTestServer : IAsyncDisposable
                     {(trustedUserCaKeysPath != null ? $"TrustedUserCAKeys {QuoteConfigValue(trustedUserCaKeysPath)}" : "")}
                     PasswordAuthentication no
                     PubkeyAuthentication yes
+                    Subsystem sftp internal-sftp
                     StrictModes no
                     PidFile {QuoteConfigValue(pidFile)}
                     LogLevel DEBUG
