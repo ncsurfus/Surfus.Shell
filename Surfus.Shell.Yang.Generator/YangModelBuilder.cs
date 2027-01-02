@@ -931,23 +931,46 @@ namespace Surfus.Shell.Yang.Generator
             if (list.KeyStatement is not null)
             {
                 var seen = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var keyName in list.KeyStatement.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                foreach (
+                    var keyIdentifier in list.KeyStatement.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+                )
                 {
-                    if (!seen.Add(keyName))
+                    if (!TryParsePathSegment(keyIdentifier, out var prefix, out var keyName, out var keyError))
                     {
                         Error(
                             YangDiagnostics.InvalidKey,
                             list.KeyLocation,
-                            "List '{0}' declares key '{1}' more than once.",
+                            "List '{0}' key '{1}' is invalid. {2}",
                             list.Name,
-                            keyName
+                            keyIdentifier,
+                            keyError
                         );
                         continue;
+                    }
+                    string? expectedModule = null;
+                    if (prefix is not null)
+                    {
+                        if (list.KeyPrefixes is null || !list.KeyPrefixes.TryGetValue(prefix, out expectedModule))
+                        {
+                            Error(
+                                YangDiagnostics.InvalidKey,
+                                list.KeyLocation,
+                                "List '{0}' key '{1}' uses undeclared prefix '{2}'.",
+                                list.Name,
+                                keyIdentifier,
+                                prefix
+                            );
+                            continue;
+                        }
                     }
                     YangSchemaNode? keyNode = null;
                     foreach (var child in list.Children)
                     {
-                        if (child.Kind == YangNodeKind.Leaf && child.Name == keyName)
+                        if (
+                            child.Kind == YangNodeKind.Leaf
+                            && child.Name == keyName
+                            && (expectedModule is null || child.TargetModule.Name == expectedModule)
+                        )
                         {
                             keyNode = child;
                             break;
@@ -960,7 +983,18 @@ namespace Surfus.Shell.Yang.Generator
                             list.KeyLocation,
                             "List '{0}' key '{1}' must reference a direct child leaf.",
                             list.Name,
-                            keyName
+                            keyIdentifier
+                        );
+                        continue;
+                    }
+                    if (!seen.Add(keyNode.Name))
+                    {
+                        Error(
+                            YangDiagnostics.InvalidKey,
+                            list.KeyLocation,
+                            "List '{0}' declares key '{1}' more than once.",
+                            list.Name,
+                            keyIdentifier
                         );
                         continue;
                     }
@@ -971,13 +1005,24 @@ namespace Surfus.Shell.Yang.Generator
                             list.KeyLocation,
                             "List '{0}' key '{1}' cannot be a choice case node.",
                             list.Name,
-                            keyName
+                            keyIdentifier
+                        );
+                        continue;
+                    }
+                    if (list.Config && !keyNode.Config)
+                    {
+                        Error(
+                            YangDiagnostics.InvalidKey,
+                            list.KeyLocation,
+                            "List '{0}' key '{1}' must be configuration data because the list is configuration data.",
+                            list.Name,
+                            keyIdentifier
                         );
                         continue;
                     }
                     keyNode.Mandatory = true;
                     keyNode.Default = null;
-                    list.Keys.Add(keyName);
+                    list.Keys.Add(keyNode.Name);
                 }
             }
             else if (list.Config)
@@ -1701,6 +1746,7 @@ namespace Surfus.Shell.Yang.Generator
                             else
                             {
                                 node.KeyStatement = keyArgument;
+                                node.KeyPrefixes = context.Prefixes;
                                 node.KeyLocation = child.Location;
                             }
                         }
@@ -1927,10 +1973,6 @@ namespace Surfus.Shell.Yang.Generator
                     {
                         node.Extensions.Add(extension);
                     }
-                    if (node.Default is null)
-                    {
-                        node.Default = node.Type.Default;
-                    }
                     if (node.Mandatory && node.Default is not null)
                     {
                         Error(
@@ -1940,6 +1982,10 @@ namespace Surfus.Shell.Yang.Generator
                             "no default",
                             "A mandatory leaf cannot declare a default value."
                         );
+                    }
+                    else if (node.Default is null && !node.Mandatory)
+                    {
+                        node.Default = node.Type.Default;
                     }
                     if (kind == YangNodeKind.LeafList && node.Type.ValueKind == YangValueKind.Empty)
                     {
@@ -2205,7 +2251,9 @@ namespace Surfus.Shell.Yang.Generator
                     Name = operation.Name,
                     Kind = YangNodeKind.Container,
                     TargetModule = targetModule,
+                    Parent = parent,
                     Config = false,
+                    Operation = operation,
                     Location = statement.Location,
                 };
                 var context = new ChildrenContext
@@ -2232,7 +2280,9 @@ namespace Surfus.Shell.Yang.Generator
                     Name = operation.Name,
                     Kind = YangNodeKind.Container,
                     TargetModule = targetModule,
+                    Parent = parent,
                     Config = false,
+                    Operation = operation,
                     Location = statement.Location,
                 };
                 operation.InputOwner = owner;
@@ -2269,7 +2319,9 @@ namespace Surfus.Shell.Yang.Generator
                 Name = operation.Name + (isOutput ? "_output" : "_input"),
                 Kind = YangNodeKind.Container,
                 TargetModule = targetModule,
+                Parent = operation.Parent,
                 Config = false,
+                Operation = operation,
                 Location = blockStatement.Location,
             };
             var body = new List<YangStatement>();
@@ -3151,7 +3203,15 @@ namespace Surfus.Shell.Yang.Generator
                     {
                         if (unionDefinition.Alternatives.Count >= MaxUnionAlternatives)
                         {
-                            break;
+                            Error(
+                                YangDiagnostics.UnsupportedType,
+                                memberStatement.Location,
+                                "union",
+                                "A union may contain at most "
+                                    + MaxUnionAlternatives.ToString(CultureInfo.InvariantCulture)
+                                    + " alternatives."
+                            );
+                            return;
                         }
                         AddUnionAlternative(unionDefinition, nestedAlternative, moduleLevel);
                     }
@@ -3532,7 +3592,7 @@ namespace Surfus.Shell.Yang.Generator
                 {
                     node.Extensions.Add(extension);
                 }
-                if (node.Default is null)
+                if (node.Default is null && !node.Mandatory)
                 {
                     node.Default = node.Type.Default;
                 }
@@ -3580,7 +3640,6 @@ namespace Surfus.Shell.Yang.Generator
                 error = "The leafref path is empty.";
                 return false;
             }
-            var scope = leafNode.LeafRefScope ?? leafNode.TargetModule.Scope;
             var prefixes =
                 leafNode.LeafRefPrefixes
                 ?? (leafNode.TargetModule.Units.Count > 0 ? leafNode.TargetModule.Units[0].Prefixes : new Dictionary<string, string>());
@@ -3605,7 +3664,7 @@ namespace Surfus.Shell.Yang.Generator
                         string? moduleName;
                         if (prefix is null)
                         {
-                            moduleName = scope.Module.Name;
+                            moduleName = leafNode.TargetModule.Name;
                         }
                         else
                         {
@@ -3621,7 +3680,7 @@ namespace Surfus.Shell.Yang.Generator
                             error = "Module '" + (moduleName ?? string.Empty) + "' was not provided as a .yang AdditionalFile.";
                             return false;
                         }
-                        current = FindTopLevelNode(module, localName);
+                        current = FindTopLevelReferenceTarget(leafNode, module, localName);
                         if (current is null)
                         {
                             error = "Top-level node '" + localName + "' was not found in module '" + module.Name + "'.";
@@ -3636,7 +3695,7 @@ namespace Surfus.Shell.Yang.Generator
                             error = "Segment '" + localName + "' cannot be resolved because the previous node has no children.";
                             return false;
                         }
-                        current = FindChildNode(current, localName, prefix, prefixes, out var childError);
+                        current = FindChildNode(current, localName, prefix, prefixes, leafNode, out var childError);
                         if (current is null)
                         {
                             error = childError ?? ("Node '" + localName + "' was not found.");
@@ -3745,7 +3804,7 @@ namespace Surfus.Shell.Yang.Generator
                             return false;
                         }
                     }
-                    currentRelative = FindTopLevelNode(module, localName);
+                    currentRelative = FindTopLevelReferenceTarget(leafNode, module, localName);
                     if (currentRelative is null)
                     {
                         error = "Top-level node '" + localName + "' was not found in module '" + module.Name + "'.";
@@ -3762,7 +3821,7 @@ namespace Surfus.Shell.Yang.Generator
                     error = "Segment '" + localName + "' cannot be resolved because the previous node has no children.";
                     return false;
                 }
-                currentRelative = FindChildNode(currentRelative, localName, prefix, prefixes, out var childError);
+                currentRelative = FindChildNode(currentRelative, localName, prefix, prefixes, leafNode, out var childError);
                 if (currentRelative is null)
                 {
                     error = childError ?? ("Node '" + localName + "' was not found.");
@@ -3808,11 +3867,43 @@ namespace Surfus.Shell.Yang.Generator
             return null;
         }
 
+        private static YangSchemaNode? FindOperationOwner(YangSchemaNode node)
+        {
+            for (var current = node; current is not null; current = current.Parent)
+            {
+                if (current.Operation is not null)
+                {
+                    return current;
+                }
+            }
+            return null;
+        }
+
+        private static YangSchemaNode? FindTopLevelReferenceTarget(YangSchemaNode leafNode, YangModule module, string name)
+        {
+            var dataNode = FindTopLevelNode(module, name);
+            if (dataNode is not null)
+            {
+                return dataNode;
+            }
+            var owner = FindOperationOwner(leafNode);
+            if (owner?.Operation is not { } operation || operation.Parent is not null)
+            {
+                return null;
+            }
+            if (operation.Name != name || operation.TargetModule.Name != module.Name)
+            {
+                return null;
+            }
+            return owner;
+        }
+
         private YangSchemaNode? FindChildNode(
             YangSchemaNode parent,
             string name,
             string? prefix,
             Dictionary<string, string> prefixes,
+            YangSchemaNode leafNode,
             out string? error
         )
         {
@@ -3838,6 +3929,16 @@ namespace Surfus.Shell.Yang.Generator
                     continue;
                 }
                 return child;
+            }
+            var owner = FindOperationOwner(leafNode);
+            if (
+                owner?.Operation is { } operation
+                && operation.Parent == parent
+                && operation.Name == name
+                && (expectedModule is null || operation.TargetModule.Name == expectedModule)
+            )
+            {
+                return owner;
             }
             return null;
         }
@@ -3881,7 +3982,7 @@ namespace Surfus.Shell.Yang.Generator
                 foreach (var operation in module.Operations)
                 {
                     AddGeneratedTypeName(namespaceNames, operation.CSharpName, operation.Location, "operation type");
-                    if (operation.OutputCSharpName is not null)
+                    if (operation.HasOutput && operation.OutputCSharpName is not null)
                     {
                         AddGeneratedTypeName(namespaceNames, operation.OutputCSharpName, operation.Location, "operation output type");
                     }
@@ -3977,7 +4078,7 @@ namespace Surfus.Shell.Yang.Generator
                 foreach (var operation in operations)
                 {
                     AddMember(members, operation.CSharpName, operation.Location);
-                    if (operation.OutputCSharpName is not null)
+                    if (operation.HasOutput && operation.OutputCSharpName is not null)
                     {
                         AddMember(members, operation.OutputCSharpName, operation.Location);
                     }

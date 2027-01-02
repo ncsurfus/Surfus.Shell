@@ -1363,4 +1363,264 @@ public class YangGeneratorTests
 
         Assert.Contains(run.GeneratorDiagnostics, diagnostic => diagnostic.Id == "YANG006");
     }
+
+    [Fact]
+    public void Generate_LeafRefAbsoluteUnprefixedPaths_ResolveInConsumingModuleNamespace()
+    {
+        var common = """
+            module common {
+              yang-version 1.1;
+              namespace "urn:example:common";
+              prefix c;
+              typedef absolute-ref {
+                type leafref { path "/target/value"; }
+              }
+              grouping absolute-ref-group {
+                leaf grouped-ref {
+                  type leafref { path "/target/value"; }
+                }
+                leaf lexical-ref {
+                  type leafref { path "/c:target/c:value"; }
+                }
+              }
+              container target {
+                leaf value { type uint16; }
+              }
+            }
+            """;
+        var consumer = """
+            module consumer {
+              yang-version 1.1;
+              namespace "urn:example:consumer";
+              prefix con;
+              import common { prefix c; }
+              container target {
+                leaf value { type boolean; }
+              }
+              container refs {
+                uses c:absolute-ref-group;
+                leaf typedef-ref { type c:absolute-ref; }
+              }
+            }
+            """;
+
+        var run = YangGeneratorTestHost.Run("Example.Generated", ("common.yang", common), ("consumer.yang", consumer));
+
+        Assert.Empty(run.GeneratorDiagnostics);
+        YangGeneratorTestHost.AssertCompiles(run);
+        Assert.Contains("public bool? GroupedRef", run.GeneratedSource);
+        Assert.Contains("public bool? TypedefRef", run.GeneratedSource);
+        Assert.Contains("public ushort? LexicalRef", run.GeneratedSource);
+    }
+
+    [Fact]
+    public void Generate_LeafRefInOperations_SeesAncestorsAndOperationRoot()
+    {
+        var yang = Module(
+            """
+            list interface {
+              key "id";
+              leaf id { type uint16; }
+              action reset {
+                input {
+                  leaf target { type leafref { path "../../id"; } }
+                }
+                output {
+                  leaf output-target { type leafref { path "../../id"; } }
+                }
+              }
+              notification changed {
+                leaf notification-target { type leafref { path "../../id"; } }
+              }
+            }
+            rpc ping {
+              input {
+                leaf message { type uint32; }
+                leaf target { type leafref { path "/ex:ping/ex:message"; } }
+              }
+              output {
+                leaf result { type boolean; }
+                leaf copy { type leafref { path "/ex:ping/ex:result"; } }
+              }
+            }
+            """
+        );
+
+        var run = YangGeneratorTestHost.Run("Example.Generated", ("example.yang", yang));
+
+        Assert.Empty(run.GeneratorDiagnostics);
+        YangGeneratorTestHost.AssertCompiles(run);
+        Assert.Matches(@"public ushort\?? Target \{ get; set; \}", run.GeneratedSource);
+        Assert.Matches(@"public ushort\?? OutputTarget \{ get; set; \}", run.GeneratedSource);
+        Assert.Matches(@"public ushort\?? NotificationTarget \{ get; set; \}", run.GeneratedSource);
+        Assert.Matches(@"public uint\?? Target \{ get; set; \}", run.GeneratedSource);
+        Assert.Matches(@"public bool\?? Copy \{ get; set; \}", run.GeneratedSource);
+    }
+
+    [Fact]
+    public void Generate_LeafRefInInput_CannotTargetOperationOutputParameter()
+    {
+        var yang = Module(
+            """
+            rpc ping {
+              input {
+                leaf target { type leafref { path "/ex:ping/ex:result"; } }
+              }
+              output {
+                leaf result { type boolean; }
+              }
+            }
+            """
+        );
+
+        var run = YangGeneratorTestHost.Run("Example.Generated", ("example.yang", yang));
+
+        Assert.Contains(run.GeneratorDiagnostics, diagnostic => diagnostic.Id == "YANG014");
+    }
+
+    [Fact]
+    public void Generate_QualifiedListKeys_ResolveAndValidateConfigParity()
+    {
+        var selfQualified = Module(
+            """
+            list item {
+              key "ex:name";
+              leaf name { type string; }
+            }
+            """
+        );
+        var selfRun = YangGeneratorTestHost.Run("Example.Generated", ("self.yang", selfQualified));
+        Assert.Empty(selfRun.GeneratorDiagnostics);
+        YangGeneratorTestHost.AssertCompiles(selfRun);
+        Assert.Contains("YangListKeysAttribute(\"name\")", selfRun.GeneratedSource);
+
+        var duplicate = Module(
+            """
+            list item {
+              key "name ex:name";
+              leaf name { type string; }
+            }
+            """
+        );
+        var duplicateRun = YangGeneratorTestHost.Run("Example.Generated", ("duplicate.yang", duplicate));
+        Assert.Contains(
+            duplicateRun.GeneratorDiagnostics,
+            diagnostic => diagnostic.Id == "YANG009" && diagnostic.GetMessage().Contains("more than once")
+        );
+
+        var stateKey = Module(
+            """
+            list item {
+              key "name";
+              leaf name {
+                type string;
+                config false;
+              }
+            }
+            """
+        );
+        var stateRun = YangGeneratorTestHost.Run("Example.Generated", ("state.yang", stateKey));
+        Assert.Contains(stateRun.GeneratorDiagnostics, diagnostic => diagnostic.Id == "YANG009");
+    }
+
+    [Fact]
+    public void Generate_MandatoryLeaf_DoesNotInheritTypedefDefault()
+    {
+        var yang = Module(
+            """
+            typedef label {
+              type string;
+              default "from-type";
+            }
+            container root {
+              leaf optional-leaf { type label; }
+              leaf mandatory-leaf {
+                type label;
+                mandatory true;
+              }
+            }
+            """
+        );
+
+        var run = YangGeneratorTestHost.Run("Example.Generated", ("example.yang", yang));
+
+        Assert.Empty(run.GeneratorDiagnostics);
+        YangGeneratorTestHost.AssertCompiles(run);
+        Assert.Equal(1, CountOccurrences(run.GeneratedSource, "Default = \"from-type\""));
+
+        var explicitDefault = Module(
+            "leaf value { type label; mandatory true; default \"local\"; } typedef label { type string; default \"from-type\"; }"
+        );
+        var explicitRun = YangGeneratorTestHost.Run("Example.Generated", ("explicit.yang", explicitDefault));
+        Assert.Contains(explicitRun.GeneratorDiagnostics, diagnostic => diagnostic.Id == "YANG012");
+    }
+
+    [Fact]
+    public void Generate_FlattenedUnionMemberLimit_Allows128AndDiagnoses129()
+    {
+        static string UnionModule(int inlineCount)
+        {
+            var builder = new System.Text.StringBuilder();
+            builder.AppendLine("module example { yang-version 1.1; namespace \"urn:example:test\"; prefix ex;");
+            builder.AppendLine("typedef extra { type union { type uint16; type boolean; } }");
+            builder.AppendLine("leaf value { type union {");
+            for (var i = 0; i < inlineCount; i++)
+            {
+                builder.AppendLine("type uint8;");
+            }
+            builder.AppendLine("type extra; } } }");
+            return builder.ToString();
+        }
+
+        var exact = YangGeneratorTestHost.Run("Example.Generated", ("exact.yang", UnionModule(126)));
+        Assert.Empty(exact.GeneratorDiagnostics);
+        YangGeneratorTestHost.AssertCompiles(exact);
+
+        var overflow = YangGeneratorTestHost.Run("Example.Generated", ("overflow.yang", UnionModule(127)));
+        Assert.Contains(overflow.GeneratorDiagnostics, diagnostic => diagnostic.Id == "YANG011" && diagnostic.GetMessage().Contains("128"));
+    }
+
+    [Fact]
+    public void Generate_ActionOutputNameCollision_OnlyAppliesWhenOutputTypeIsEmitted()
+    {
+        var inputOnly = Module(
+            """
+            container root {
+              action reset {
+                input { leaf target { type string; } }
+              }
+              leaf reset-action-output { type string; }
+            }
+            """
+        );
+        var inputOnlyRun = YangGeneratorTestHost.Run("Example.Generated", ("input-only.yang", inputOnly));
+        Assert.Empty(inputOnlyRun.GeneratorDiagnostics);
+        YangGeneratorTestHost.AssertCompiles(inputOnlyRun);
+
+        var withOutput = Module(
+            """
+            container root {
+              action reset {
+                input { leaf target { type string; } }
+                output { leaf result { type string; } }
+              }
+              leaf reset-action-output { type string; }
+            }
+            """
+        );
+        var withOutputRun = YangGeneratorTestHost.Run("Example.Generated", ("with-output.yang", withOutput));
+        Assert.Contains(withOutputRun.GeneratorDiagnostics, diagnostic => diagnostic.Id == "YANG013");
+    }
+
+    private static int CountOccurrences(string text, string value)
+    {
+        var count = 0;
+        var index = 0;
+        while ((index = text.IndexOf(value, index, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            index += value.Length;
+        }
+        return count;
+    }
 }
