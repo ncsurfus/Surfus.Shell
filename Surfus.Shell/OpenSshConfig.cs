@@ -177,6 +177,8 @@ namespace Surfus.Shell
 
         private sealed class Resolver
         {
+            private const int MaxGlobTraversalEntries = 4096;
+
             private readonly string _alias;
             private readonly string? _rootDirectory;
             private readonly bool _allowIncludes;
@@ -214,7 +216,7 @@ namespace Surfus.Shell
 
             public OpenSshHostSettings BuildResult()
             {
-                var hostName = _overrideHostName ?? _configHostName ?? _alias;
+                var hostName = _overrideHostName ?? NormalizeHostName(_configHostName ?? _alias);
                 var port = _overridePort ?? _configPort ?? DefaultPort;
 
                 string user;
@@ -274,6 +276,41 @@ namespace Surfus.Shell
                 }
 
                 return new OpenSshHostSettings(hostName, port, user, Array.AsReadOnly(identities.ToArray()));
+            }
+
+            private static string NormalizeHostName(string hostName)
+            {
+                if (IsAddressLiteral(hostName))
+                {
+                    return hostName;
+                }
+                return hostName.ToLowerInvariant();
+            }
+
+            private static bool IsAddressLiteral(string value)
+            {
+                if (value.Length == 0)
+                {
+                    return false;
+                }
+                if (value.IndexOf('%') >= 0 || value.IndexOf(':') >= 0)
+                {
+                    return true;
+                }
+                var allDigitsOrDots = true;
+                foreach (var c in value)
+                {
+                    if ((c < '0' || c > '9') && c != '.')
+                    {
+                        allDigitsOrDots = false;
+                        break;
+                    }
+                }
+                if (allDigitsOrDots)
+                {
+                    return true;
+                }
+                return System.Net.IPAddress.TryParse(value, out _);
             }
 
             private static bool IsNoneIdentitySentinel(string value)
@@ -524,7 +561,7 @@ namespace Surfus.Shell
                     {
                         throw Error(sourcePath, lineNumber, "IdentityFile requires a non-empty argument.");
                     }
-                    if (IsNoneIdentitySentinel(value))
+                    if (_overrideIdentityFiles != null || IsNoneIdentitySentinel(value))
                     {
                         return;
                     }
@@ -695,7 +732,18 @@ namespace Surfus.Shell
                 }
 
                 var results = new List<string>();
-                ExpandIncludeSegments(basePath, segments, 0, results, pattern, sourcePath, lineNumber, cancellationToken);
+                var traversalEntries = 0;
+                ExpandIncludeSegments(
+                    basePath,
+                    segments,
+                    0,
+                    results,
+                    pattern,
+                    sourcePath,
+                    lineNumber,
+                    ref traversalEntries,
+                    cancellationToken
+                );
                 if (results.Count > 1)
                 {
                     results.Sort(StringComparer.Ordinal);
@@ -722,6 +770,7 @@ namespace Surfus.Shell
                 string originalPattern,
                 string sourcePath,
                 int lineNumber,
+                ref int traversalEntries,
                 CancellationToken cancellationToken
             )
             {
@@ -749,6 +798,7 @@ namespace Surfus.Shell
                             originalPattern,
                             sourcePath,
                             lineNumber,
+                            ref traversalEntries,
                             cancellationToken
                         );
                     }
@@ -766,6 +816,15 @@ namespace Surfus.Shell
                     foreach (var entry in Directory.EnumerateFileSystemEntries(current))
                     {
                         cancellationToken.ThrowIfCancellationRequested();
+                        traversalEntries++;
+                        if (traversalEntries > MaxGlobTraversalEntries)
+                        {
+                            throw Error(
+                                sourcePath,
+                                lineNumber,
+                                $"Include pattern '{originalPattern}' traversal exceeds the maximum of {MaxGlobTraversalEntries} entries."
+                            );
+                        }
                         var name = Path.GetFileName(entry);
                         if (name.Length == 0)
                         {
@@ -776,6 +835,10 @@ namespace Surfus.Shell
                             continue;
                         }
                         if (!WildcardMatch(segment.AsSpan(), name.AsSpan()))
+                        {
+                            continue;
+                        }
+                        if (last ? !File.Exists(entry) : !Directory.Exists(entry))
                         {
                             continue;
                         }
@@ -820,6 +883,7 @@ namespace Surfus.Shell
                             originalPattern,
                             sourcePath,
                             lineNumber,
+                            ref traversalEntries,
                             cancellationToken
                         );
                     }
@@ -1074,52 +1138,58 @@ namespace Surfus.Shell
 
                     var builder = new StringBuilder();
                     var hasContent = false;
+                    var quote = '\0';
                     while (index < line.Length)
                     {
                         var c = line[index];
-                        if (char.IsWhiteSpace(c))
+                        if (quote == '\0' && char.IsWhiteSpace(c))
                         {
                             break;
                         }
                         // '=' separates only the leading keyword; values may contain '=' unquoted.
-                        if (c == '=' && tokens.Count == 0)
+                        if (quote == '\0' && c == '=' && tokens.Count == 0)
                         {
                             index++;
                             break;
                         }
-                        if (c == '"')
+                        if (c == '\\')
                         {
                             hasContent = true;
-                            index++;
-                            var closed = false;
-                            while (index < line.Length)
+                            if (index + 1 < line.Length)
                             {
-                                c = line[index];
-                                if (c == '"')
+                                var next = line[index + 1];
+                                if (next is '\'' or '"' or '\\' || (quote == '\0' && next == ' '))
                                 {
-                                    closed = true;
-                                    index++;
-                                    break;
-                                }
-                                if (c == '\\' && index + 1 < line.Length && (line[index + 1] == '"' || line[index + 1] == '\\'))
-                                {
-                                    builder.Append(line[index + 1]);
+                                    builder.Append(next);
                                     index += 2;
                                     continue;
                                 }
-                                builder.Append(c);
-                                index++;
                             }
-                            if (!closed)
-                            {
-                                error = "Unterminated double quote.";
-                                return null;
-                            }
+                            builder.Append(c);
+                            index++;
+                            continue;
+                        }
+                        if (quote == '\0' && (c == '"' || c == '\''))
+                        {
+                            hasContent = true;
+                            quote = c;
+                            index++;
+                            continue;
+                        }
+                        if (quote != '\0' && c == quote)
+                        {
+                            quote = '\0';
+                            index++;
                             continue;
                         }
                         hasContent = true;
                         builder.Append(c);
                         index++;
+                    }
+                    if (quote != '\0')
+                    {
+                        error = "Unterminated quote.";
+                        return null;
                     }
                     if (hasContent)
                     {

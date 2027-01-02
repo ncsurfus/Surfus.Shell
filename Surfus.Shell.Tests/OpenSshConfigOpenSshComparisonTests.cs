@@ -291,4 +291,56 @@ public sealed class OpenSshConfigOpenSshComparisonTests : IDisposable
 
         await AssertMatchesSshGAsync("alias", config, "%.example", 22, LocalUser, ["/keys/percent"]);
     }
+
+    [Fact]
+    public async Task MatchesSshG_ForMixedCaseHostNormalizationTokensAndQuotedPaths()
+    {
+        var ssh = ResolveSsh();
+        var tokens = WriteConfig(
+            "mixedcase/config",
+            """
+            Host MixedAlias
+              HostName MixedHost.Example
+              Port 2222
+              User %h_%n_%p
+              IdentityFile /keys/%h_%n_%r
+            """
+        );
+
+        var settings = await OpenSshConfig.ResolveFileAsync("MixedAlias", tokens);
+        var sshValues = await RunSshGAsync(ssh, tokens, "MixedAlias");
+
+        Assert.Equal(["mixedhost.example"], sshValues["hostname"]);
+        Assert.Equal(["mixedhost.example_MixedAlias_2222"], sshValues["user"]);
+        Assert.Equal("mixedhost.example", settings.HostName);
+        Assert.Equal("mixedhost.example_MixedAlias_2222", settings.User);
+        Assert.Equal(["/keys/mixedhost.example_MixedAlias_mixedhost.example_MixedAlias_2222"], settings.IdentityFiles);
+
+        var quoted = WriteConfig(
+            "quoted/config",
+            """
+            Host alias
+              User 'quoted user'
+              IdentityFile '/keys/single quoted/key'
+              IdentityFile "/keys/double quoted/key"
+              IdentityFile /keys/unquoted\ escaped\ space/key
+              IdentityFile '/keys/escaped\'quote'
+            """
+        );
+
+        string[] expectedPaths =
+        [
+            "/keys/single quoted/key",
+            "/keys/double quoted/key",
+            "/keys/unquoted escaped space/key",
+            "/keys/escaped'quote",
+        ];
+        var quotedSettings = await OpenSshConfig.ResolveFileAsync("alias", quoted);
+        var quotedSshValues = await RunSshGAsync(ssh, quoted, "alias");
+
+        Assert.Equal(["quoted user"], quotedSshValues["user"]);
+        Assert.Equal(expectedPaths, quotedSshValues["identityfile"]);
+        Assert.Equal("quoted user", quotedSettings.User);
+        Assert.Equal(expectedPaths, quotedSettings.IdentityFiles);
+    }
 }
