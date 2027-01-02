@@ -26,12 +26,6 @@
     <None Include="README.md" Pack="true" PackagePath="/" />
     <None Include="..\LICENSE" Pack="true" PackagePath="/" />
     <None Include="buildTransitive\Surfus.Shell.Yang.props" Pack="true" PackagePath="buildTransitive/" />
-    <None
-      Include="..\Surfus.Shell.Yang.Generator\bin\$(Configuration)\netstandard2.0\Surfus.Shell.Yang.Generator.dll"
-      Pack="true"
-      PackagePath="analyzers/dotnet/cs/"
-      Visible="false"
-    />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference
@@ -40,4 +34,16 @@
       PrivateAssets="all"
     />
   </ItemGroup>
+  <Target Name="_PackYangGenerator" BeforeTargets="_GetPackageFiles">
+    <MSBuild
+      Projects="..\Surfus.Shell.Yang.Generator\Surfus.Shell.Yang.Generator.csproj"
+      Targets="GetTargetPath"
+      Properties="Configuration=$(Configuration)"
+    >
+      <Output TaskParameter="TargetOutputs" ItemName="_YangGeneratorAnalyzer" />
+    </MSBuild>
+    <ItemGroup>
+      <None Include="@(_YangGeneratorAnalyzer)" Pack="true" PackagePath="analyzers/dotnet/cs/" Visible="false" />
+    </ItemGroup>
+  </Target>
 </Project>

@@ -55,7 +55,7 @@ The throughput benchmarks use the Go test server; this builds it and runs Benchm
 dotnet run --project Surfus.Shell.Benchmarks -c Release -- --filter "*Throughput*" --job short --exporters json
 ```
 
-CI runs this benchmark on pushes to `master` and `main`, then uploads `Surfus.Shell.Benchmarks/BenchmarkDotNet.Artifacts/` as a build artifact.
+The benchmark runner pins the test server's announced host key in a temporary `known_hosts` file and exits non-zero unless every executed benchmark produces a numeric measurement. CI runs this benchmark on pushes to `master` and `main`, requires all three throughput benchmarks, then uploads `BenchmarkDotNet.Artifacts/` as a build artifact.
 
 ## Packaging
 
@@ -63,8 +63,11 @@ Build the NuGet packages with:
 
 ```sh
 dotnet pack Surfus.Shell -c Release
+dotnet pack Surfus.Shell.Network -c Release
 dotnet pack Surfus.Shell.Yang -c Release
 ```
+
+Verify release packaging with `bash scripts/verify-release-packages.sh`. It restores Core and Network from a clean staging feed into a consumer that compiles the quick start and checks that default and `--artifacts-path` YANG packs include the generator built by the invocation. Publishing `Surfus.Shell.Network` requires NuGet trusted-publisher authorization for that package ID in addition to the existing packages; that policy is configured outside this repository.
 
 Emit the YANG source generator output for inspection with:
 

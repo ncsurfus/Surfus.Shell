@@ -39,6 +39,16 @@ jobs:
         with:
           fail_ci_if_error: false
 
+  packages:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2.4.4
+
+      - name: Verify release packages
+        run: bash scripts/verify-release-packages.sh
+
   benchmark:
     runs-on: ubuntu-latest
     if: github.event_name == 'push'
@@ -51,10 +61,16 @@ jobs:
         run: cd Surfus.Shell.Tests/testserver && go build -o testserver .
 
       - name: Run benchmarks
+        env:
+          SURFUS_REQUIRED_BENCHMARKS: Surfus.Shell.Benchmarks.SshThroughputBenchmarks.Download_100MB,Surfus.Shell.Benchmarks.SshThroughputBenchmarks.Upload_100MB,Surfus.Shell.Benchmarks.SshThroughputBenchmarks.ConnectAuthDisconnect
         run: dotnet run --project Surfus.Shell.Benchmarks -c Release -- --filter "*Throughput*" --job short --exporters json
+
+      - name: Verify benchmark report
+        run: test -s BenchmarkDotNet.Artifacts/results/Surfus.Shell.Benchmarks.SshThroughputBenchmarks-report-full-compressed.json
 
       - name: Upload benchmark results
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: benchmark-results
-          path: Surfus.Shell.Benchmarks/BenchmarkDotNet.Artifacts/
+          path: BenchmarkDotNet.Artifacts/
+          if-no-files-found: error

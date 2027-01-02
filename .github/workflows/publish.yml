@@ -28,6 +28,9 @@ jobs:
       - name: Pack
         run: dotnet pack Surfus.Shell -c Release
 
+      - name: Pack Network package
+        run: dotnet pack Surfus.Shell.Network -c Release
+
       - name: Pack YANG package
         run: dotnet pack Surfus.Shell.Yang -c Release
 
@@ -41,6 +44,11 @@ jobs:
         env:
           NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
         run: dotnet nuget push "Surfus.Shell/bin/Release/*.nupkg" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+
+      - name: Push Network package to NuGet
+        env:
+          NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
+        run: dotnet nuget push "Surfus.Shell.Network/bin/Release/*.nupkg" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
 
       - name: Push YANG package to NuGet
         env:

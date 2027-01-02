@@ -15,6 +15,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Surfus.Shell\Surfus.Shell.csproj" />
+    <ProjectReference Include="..\Surfus.Shell.Benchmarks\Surfus.Shell.Benchmarks.csproj" />
     <ProjectReference Include="..\Surfus.Shell.Cisco\Surfus.Shell.Cisco.csproj" />
     <ProjectReference Include="..\Surfus.Shell.Network\Surfus.Shell.Network.csproj" />
     <ProjectReference Include="..\Surfus.Shell.Yang\Surfus.Shell.Yang.csproj" />
