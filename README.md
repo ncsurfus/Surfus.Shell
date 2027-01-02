@@ -7,6 +7,7 @@ Surfus.Shell is an asynchronous SSH client library for .NET. Use it to connect t
 - Interactive terminal sessions with configurable terminal modes and window size
 - Command execution with stdout, stderr, and exit codes
 - SCP file transfers (upload and download, files or streams)
+- SFTP v3 directory browsing, stream and file transfers, and basic filesystem operations
 - NETCONF-over-SSH sessions with hello/capability negotiation, RPCs, and structured errors
 - Local and reverse port forwarding, dynamic SOCKS5 port forwarding, and direct TCP/IP channels
 - Password, private-key, SSH-agent, and keyboard-interactive authentication
@@ -149,6 +150,53 @@ catch (NetconfRpcException ex)
 ```
 
 `SendRpcAsync` assigns a fresh `message-id`, matches replies by id so concurrent RPCs can complete out of order, and returns the full `rpc-reply` (`Root`) plus the first child element other than `rpc-error` (`Content`). An `rpc-reply` containing an `rpc-error` with error severity or an unrecognized severity throws `NetconfRpcException` with the structured `Errors` list (`ErrorType`, `ErrorTag`, `Severity`, `AppTag`, `Path`, `Message`, `Info`); warning-only replies return normally. Outgoing RPCs that exceed `MaxMessageSize` or contain the end-of-message delimiter on a base:1.0 session are rejected without closing the session. Malformed framing, invalid hellos, unexpected message ids, or malformed or empty replies throw `NetconfProtocolException` and close only the NETCONF channel.
+
+### SFTP Client
+
+The SFTP v3 client uses the server's `sftp` subsystem rather than remote `scp`.
+
+```csharp
+await using var sftp = new SftpClient(client);
+await sftp.ConnectAsync(ct);
+
+await sftp.UploadAsync("/local/file.txt", "/remote/file.txt", ct);
+await sftp.DownloadAsync("/remote/file.txt", "/local/downloaded.txt", ct);
+
+await using (var local = File.OpenRead("/local/stream.bin"))
+await using (var remote = await sftp.OpenWriteAsync("/remote/stream.bin", ct))
+{
+    await local.CopyToAsync(remote, ct);
+}
+
+await using (var remote = await sftp.OpenReadAsync("/remote/stream.bin", ct))
+await using (var local = File.Create("/local/downloaded.bin"))
+{
+    await remote.CopyToAsync(local, ct);
+}
+
+await sftp.CreateDirectoryAsync("/remote/newdir", cancellationToken: ct);
+foreach (var entry in await sftp.ListDirectoryAsync("/remote/newdir", ct))
+{
+    Console.WriteLine(entry.IsDirectory ? $"{entry.Name}/" : $"{entry.Name} ({entry.Attributes.Size ?? 0} bytes)");
+}
+
+await sftp.SetAttributesAsync(
+    "/remote/file.txt",
+    new SftpFileAttributes { Permissions = 0x1A4 }, // 0644
+    ct
+);
+var attributes = await sftp.GetAttributesAsync("/remote/file.txt", cancellationToken: ct);
+Console.WriteLine($"Size: {attributes.Size ?? 0} bytes");
+await sftp.RenameAsync("/remote/file.txt", "/remote/renamed.txt", ct);
+await sftp.DeleteFileAsync("/remote/renamed.txt", ct);
+await sftp.DeleteDirectoryAsync("/remote/newdir", ct);
+```
+
+`OpenReadAsync` and `OpenWriteAsync` return forward-only, asynchronous, non-seekable streams; `OpenWriteAsync` creates or truncates the file. `UploadAsync` and `DownloadAsync` accept either local paths or streams.
+
+Local-path downloads stage a temporary sibling file and replace the destination only after a complete transfer; existing destination permissions are preserved on Unix, new files are created owner-only (0600), and the destination directory should not be writable by untrusted users. Failed or cancelled uploads can leave a partial remote file.
+
+`GetRealPathAsync`, `ReadLinkAsync`, and `CreateSymbolicLinkAsync` cover path resolution and links; `CreateSymbolicLinkAsync(linkPath, targetPath)` sends `targetPath` before `linkPath` on the wire to match OpenSSH servers. `GetAttributesAsync` and `SetAttributesAsync` read and update POSIX metadata; `UserId`/`GroupId` and `AccessedAt`/`ModifiedAt` must each be supplied in pairs. Server failures throw `SftpException`, with the server status in `StatusCode`. Disposing the client closes open handles and the subsystem channel.
 
 ### Local Port Forwarding
 
