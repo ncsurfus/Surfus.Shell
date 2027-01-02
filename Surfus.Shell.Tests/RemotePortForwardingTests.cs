@@ -326,6 +326,93 @@ public class RemotePortForwardingTests
     }
 
     [Fact]
+    public async Task ForwardRemotePort_DisposeWhileWriteGateClosed_ResumesCancelAfterBoundedDispose()
+    {
+        var logPath = NewLogPath();
+        try
+        {
+            await using var server = await SshTestServer.StartAsync(tcpipForwardLogPath: logPath);
+            await using var client = await ConnectAsync(server);
+            var forward = await client.ForwardRemotePortAsync(0, "127.0.0.1", 8080, Timeout());
+            var boundPort = forward.RemotePort;
+            var closeWriteGate = typeof(SshClient).GetMethod("CloseWriteGate", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var openWriteGate = typeof(SshClient).GetMethod("OpenWriteGate", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            closeWriteGate.Invoke(client, null);
+            try
+            {
+                var stopwatch = Stopwatch.StartNew();
+                await forward.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(6));
+                Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(5));
+                var remaining = TimeSpan.FromMilliseconds(2300) - stopwatch.Elapsed;
+                if (remaining > TimeSpan.Zero)
+                {
+                    await Task.Delay(remaining);
+                }
+            }
+            finally
+            {
+                openWriteGate.Invoke(client, null);
+            }
+
+            await forward.Completion.WaitAsync(Timeout(10));
+            await WaitForLogAsync(
+                logPath,
+                line => line.StartsWith($"CANCEL_TCPIP_FORWARD_OK:127.0.0.1:{boundPort}", StringComparison.Ordinal)
+            );
+            await AssertListenerClosedAsync(boundPort, Timeout(5));
+            await AssertSessionUsableAsync(client);
+        }
+        finally
+        {
+            File.Delete(logPath);
+        }
+    }
+
+    [Fact]
+    public async Task ForwardRemotePort_FixedPortRetryAfterCanceledBinding_CancelsBeforeNewBind()
+    {
+        var remotePort = GetFreePort();
+        var logPath = NewLogPath();
+        try
+        {
+            await using var server = await SshTestServer.StartAsync(tcpipForwardMode: "delayed-reply", tcpipForwardLogPath: logPath);
+            await using var client = await ConnectAsync(server);
+
+            using var cts = new CancellationTokenSource();
+            var firstTask = client.ForwardRemotePortAsync(remotePort, "127.0.0.1", 8080, cts.Token);
+            await WaitForLogAsync(logPath, line => line == $"TCPIP_FORWARD:127.0.0.1:{remotePort}");
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => firstTask.WaitAsync(Timeout(3)));
+
+            var retryTask = client.ForwardRemotePortAsync(remotePort, "127.0.0.1", 8080, Timeout(10));
+            await using var retry = await retryTask.WaitAsync(Timeout(10));
+            Assert.Equal(remotePort, retry.RemotePort);
+
+            await WaitForLogAsync(
+                logPath,
+                line =>
+                    line == $"TCPIP_FORWARD:127.0.0.1:{remotePort}"
+                    && File.ReadAllText(logPath).Split('\n').Count(item => item == line) >= 2
+            );
+            var lines = (await File.ReadAllTextAsync(logPath)).Split('\n');
+            var bindLines = lines
+                .Select((line, index) => (line, index))
+                .Where(item => item.line == $"TCPIP_FORWARD:127.0.0.1:{remotePort}")
+                .Select(item => item.index)
+                .ToArray();
+            Assert.Equal(2, bindLines.Length);
+            var cancelIndex = Array.FindIndex(lines, line => line == $"CANCEL_TCPIP_FORWARD_OK:127.0.0.1:{remotePort}");
+            Assert.True(cancelIndex >= 0);
+            Assert.True(cancelIndex < bindLines[1]);
+            await AssertSessionUsableAsync(client);
+        }
+        finally
+        {
+            File.Delete(logPath);
+        }
+    }
+
+    [Fact]
     public async Task ForwardRemotePort_DisposeOnCancelRejected_DoesNotThrowAndKeepsSessionUsable()
     {
         using var echoServer = StartEchoServer(out var echoPort);
@@ -651,10 +738,7 @@ public class RemotePortForwardingTests
         cancelled.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.ForwardRemotePortAsync(0, "127.0.0.1", 8080, cancelled.Token));
 
-        await using var unauthenticated = new SshClient("127.0.0.1", (ushort)server.Port)
-        {
-            HostKeyCallback = server.HostKeyVerifier,
-        };
+        await using var unauthenticated = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         await unauthenticated.ConnectAsync(Timeout());
         await Assert.ThrowsAsync<InvalidOperationException>(() => unauthenticated.ForwardRemotePortAsync(0, "127.0.0.1", 8080, Timeout()));
     }
@@ -730,10 +814,7 @@ public class RemotePortForwardingTests
 
     private static async Task<SshClient> ConnectAsync(SshTestServer server)
     {
-        var client = new SshClient("127.0.0.1", (ushort)server.Port)
-        {
-            HostKeyCallback = server.HostKeyVerifier,
-        };
+        var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
         try
         {
             await client.ConnectAsync(Timeout());

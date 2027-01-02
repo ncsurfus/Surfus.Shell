@@ -49,6 +49,11 @@ namespace Surfus.Shell
         private bool _replyReceived;
         private uint _replyReportedPort;
         private string? _replyError;
+        private Task? _cleanupTask;
+        private int _operationCompleted;
+        private int _startupAbandoned;
+        private bool _startupCleanupConfirmed = true;
+        private bool _lifetimeCtsDisposed;
 
         internal RemotePortForwarder(
             SshClient client,
@@ -65,6 +70,7 @@ namespace Surfus.Shell
             _localHost = localHost;
             _localPort = localPort;
             _lifetimeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            _client.EnterRemoteForwardOperation();
         }
 
         /// <summary>
@@ -114,20 +120,28 @@ namespace Surfus.Shell
             }
         }
 
-        internal void OnAbandonedForwardReply(GlobalRequestReply reply)
+        internal void OnStartupRequestAbandoned() => Volatile.Write(ref _startupAbandoned, 1);
+
+        internal Task? OnAbandonedForwardReply(GlobalRequestReply reply)
         {
             if (!reply.Success)
             {
-                return;
+                CompleteForward(confirmed: true);
+                return null;
             }
-            // Reply callbacks run on the read loop; defer cleanup so the callback returns first.
+            // Reply callbacks run on the read loop; start cleanup without blocking the read loop.
             if (!TryParseForwardReply(reply, _requestedPort, out var boundPort, out var reportedPort, out var error))
             {
                 _replyReportedPort = reportedPort;
-                _ = CleanupInvalidSuccessReplyAsync(error!);
-                return;
+                if (_requestedPort != 0 && (reportedPort == 0 || reportedPort == _requestedPort))
+                {
+                    return StartCleanupCancelAndComplete(_requestedPort);
+                }
+                _client.PoisonConnection(new SshException(error!));
+                CompleteForward(confirmed: false);
+                return null;
             }
-            _ = SendCancelRequestAsync(boundPort);
+            return StartCleanupCancelAndComplete(boundPort);
         }
 
         internal StartupResult CompleteStartup(out string? error)
@@ -151,26 +165,52 @@ namespace Surfus.Shell
             }
         }
 
-        internal async Task CleanupInvalidSuccessReplyAsync(string error)
+        internal async Task<bool> CleanupInvalidSuccessReplyAsync(string error)
         {
             if (_requestedPort != 0 && (_replyReportedPort == 0 || _replyReportedPort == _requestedPort))
             {
-                await SendCancelRequestAsync(_requestedPort).ConfigureAwait(false);
-                return;
+                var confirmed = await SendCancelRequestAsync(_requestedPort).ConfigureAwait(false);
+                _startupCleanupConfirmed = confirmed;
+                return confirmed;
             }
             // The server may have bound an unknown or mismatched port; closing the connection releases it.
             _client.PoisonConnection(new SshException(error));
+            _startupCleanupConfirmed = false;
+            return false;
         }
 
         internal void AbortStartup()
         {
             var registration = Interlocked.Exchange(ref _registration, null);
             registration?.Dispose();
+            if (Volatile.Read(ref _operationCompleted) != 0)
+            {
+                return;
+            }
+            if (Volatile.Read(ref _startupAbandoned) != 0)
+            {
+                var alreadyStopping = false;
+                lock (_connectionsLock)
+                {
+                    alreadyStopping = State >= ForwardState.Stopping;
+                    if (!alreadyStopping)
+                    {
+                        State = ForwardState.Stopping;
+                    }
+                }
+                if (!alreadyStopping)
+                {
+                    _lifetimeCts.Cancel();
+                    _cancelRegistration.Dispose();
+                    DisposeLifetimeCts();
+                }
+                return;
+            }
             _ = StartStop(sendCancelRequest: false);
         }
 
         /// <inheritdoc/>
-        public ValueTask DisposeAsync() => new(StartStop(sendCancelRequest: true));
+        public ValueTask DisposeAsync() => new(TaskHelpers.WaitBoundedAsync(StartStop(sendCancelRequest: true), CancelRequestTimeout));
 
         private void OnLifetimeCanceled() => _ = StartStop(sendCancelRequest: true);
 
@@ -183,7 +223,7 @@ namespace Surfus.Shell
                     return _completionTcs.Task;
                 }
                 State = ForwardState.Stopping;
-                _ = StopAndCompleteAsync(sendCancelRequest);
+                _cleanupTask = StopAndCompleteAsync(sendCancelRequest);
                 return _completionTcs.Task;
             }
         }
@@ -191,9 +231,10 @@ namespace Surfus.Shell
         private async Task StopAndCompleteAsync(bool sendCancelRequest)
         {
             await Task.Yield();
+            var confirmed = false;
             try
             {
-                await StopCoreAsync(sendCancelRequest).ConfigureAwait(false);
+                confirmed = await StopCoreAsync(sendCancelRequest).ConfigureAwait(false);
             }
             catch
             {
@@ -201,15 +242,11 @@ namespace Surfus.Shell
             }
             finally
             {
-                lock (_connectionsLock)
-                {
-                    State = ForwardState.Stopped;
-                }
-                _completionTcs.TrySetResult();
+                CompleteForward(confirmed);
             }
         }
 
-        private async Task StopCoreAsync(bool sendCancelRequest)
+        private async Task<bool> StopCoreAsync(bool sendCancelRequest)
         {
             var connections = _trackedConnections.Snapshot();
 
@@ -218,45 +255,101 @@ namespace Surfus.Shell
             _lifetimeCts.Cancel();
             _cancelRegistration.Dispose();
 
-            Task? cancelTask = null;
-            if (sendCancelRequest && Volatile.Read(ref _boundPort) != 0)
+            Task<bool>? cancelTask = null;
+            var boundPort = Volatile.Read(ref _boundPort);
+            if (sendCancelRequest && boundPort != 0)
             {
-                cancelTask = SendCancelRequestAsync(Volatile.Read(ref _boundPort));
+                cancelTask = SendCancelRequestAsync(boundPort);
             }
 
             var settlement = Task.WhenAll(connections);
             await TaskHelpers.WaitBoundedAsync(settlement, ConnectionSettlementTimeout).ConfigureAwait(false);
-            if (cancelTask != null)
-            {
-                await TaskHelpers.WaitBoundedAsync(cancelTask, CancelRequestTimeout).ConfigureAwait(false);
-            }
+            var confirmed = cancelTask != null ? await cancelTask.ConfigureAwait(false) : _startupCleanupConfirmed;
             if (settlement.IsCompleted)
             {
-                _lifetimeCts.Dispose();
+                DisposeLifetimeCts();
             }
             else
             {
                 _ = DisposeLifetimeCtsWhenSettledAsync(settlement);
             }
+            return confirmed;
+        }
+
+        private void CompleteForward(bool confirmed)
+        {
+            if (Interlocked.Exchange(ref _operationCompleted, 1) != 0)
+            {
+                return;
+            }
+            lock (_connectionsLock)
+            {
+                State = ForwardState.Stopped;
+            }
+            _client.LeaveRemoteForwardOperation(confirmed);
+            _completionTcs.TrySetResult();
+        }
+
+        private void DisposeLifetimeCts()
+        {
+            lock (_connectionsLock)
+            {
+                if (_lifetimeCtsDisposed)
+                {
+                    return;
+                }
+                _lifetimeCtsDisposed = true;
+            }
+            _lifetimeCts.Dispose();
         }
 
         private async Task DisposeLifetimeCtsWhenSettledAsync(Task settlement)
         {
             await TaskHelpers.ObserveAsync(settlement).ConfigureAwait(false);
-            _lifetimeCts.Dispose();
+            DisposeLifetimeCts();
         }
 
-        internal async Task SendCancelRequestAsync(uint boundPort)
+        private Task StartCleanupCancelAndComplete(uint boundPort)
+        {
+            var ordered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _cleanupTask = RunCleanupCancelAndCompleteAsync(boundPort, ordered);
+            return ordered.Task;
+        }
+
+        private async Task RunCleanupCancelAndCompleteAsync(uint boundPort, TaskCompletionSource ordered)
+        {
+            var confirmed = false;
+            try
+            {
+                var request = RemotePortForwardingExtensions.CreateCancelRequest(_requestedRemoteAddress, boundPort);
+                var reply = await _client
+                    .SendCleanupGlobalRequestAsync(request, CancelRequestTimeout, () => ordered.TrySetResult())
+                    .ConfigureAwait(false);
+                confirmed = reply.Success;
+            }
+            catch
+            {
+                confirmed = false;
+            }
+            finally
+            {
+                ordered.TrySetResult();
+                CompleteForward(confirmed);
+            }
+        }
+
+        internal async Task<bool> SendCancelRequestAsync(uint boundPort)
         {
             try
             {
-                using var cts = new CancellationTokenSource(CancelRequestTimeout);
                 var request = RemotePortForwardingExtensions.CreateCancelRequest(_requestedRemoteAddress, boundPort);
-                await _client.SendGlobalRequestAsync(request, cts.Token, waitForAbandoned: false).ConfigureAwait(false);
+                var reply = await _client.SendCleanupGlobalRequestAsync(request, CancelRequestTimeout).ConfigureAwait(false);
+                return reply.Success;
             }
             catch
             {
                 // Canceling the listener is best-effort when the connection is already gone or blocked.
+                return false;
             }
         }
 

@@ -25,7 +25,8 @@ namespace Surfus.Shell
             CancellationToken connectionToken,
             Action<Exception>? onFailure = null,
             int capacity = DefaultCapacity,
-            TimeSpan? sendTimeout = null)
+            TimeSpan? sendTimeout = null
+        )
         {
             if (capacity <= 0)
                 throw new ArgumentOutOfRangeException(nameof(capacity));
@@ -67,22 +68,29 @@ namespace Surfus.Shell
                             return;
 
                         using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(_connectionToken);
-                        sendCts.CancelAfter(_sendTimeout);
+                        var sendTask = Task.Run(() => send(sendCts.Token), CancellationToken.None);
                         try
                         {
-                            await send(sendCts.Token).ConfigureAwait(false);
+                            await sendTask.WaitAsync(_sendTimeout, _connectionToken).ConfigureAwait(false);
+                        }
+                        catch (TimeoutException)
+                        {
+                            sendCts.Cancel();
+                            Fail(new SshException("Timed out while sending a request reply.", new TimeoutException()));
+                            // Closing the transport unblocks even streams that ignore cancellation; keep ordering intact.
+                            await TaskHelpers.ObserveAsync(sendTask).ConfigureAwait(false);
+                            return;
                         }
                         catch (OperationCanceledException) when (_connectionToken.IsCancellationRequested)
                         {
-                            return;
-                        }
-                        catch (OperationCanceledException ex) when (sendCts.IsCancellationRequested)
-                        {
-                            Fail(new SshException("Timed out while sending a request reply.", ex));
+                            sendCts.Cancel();
+                            await TaskHelpers.ObserveAsync(sendTask).ConfigureAwait(false);
                             return;
                         }
                         catch (Exception ex)
                         {
+                            sendCts.Cancel();
+                            await TaskHelpers.ObserveAsync(sendTask).ConfigureAwait(false);
                             if (!_connectionToken.IsCancellationRequested)
                             {
                                 Fail(ex);
