@@ -1,6 +1,10 @@
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Security.Cryptography;
 using Surfus.Shell.Exceptions;
 using Surfus.Shell.Extensions;
 using Surfus.Shell.KeyExchange;
+using Surfus.Shell.Messages;
 using Surfus.Shell.Messages.KeyExchange;
 
 namespace Surfus.Shell.Tests;
@@ -131,6 +135,76 @@ public class KexInitExchangeResultTests
         var result = CreateResult(client, serverPayload);
         Assert.Equal(client.Bytes.Length, result.ClientBytes.Length);
         Assert.True(result.ServerBytes.Length > 0);
+    }
+
+    [Fact]
+    public async Task ServerBytes_RemainStableAfterEventDisposalAndBufferReuse()
+    {
+        var captured = new TaskCompletionSource<KexInitExchangeResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var algorithms = new SshAlgorithms
+        {
+            KeyExchange =
+            [
+                new KeyExchangeDescriptor(
+                    "test-kex",
+                    (_, result) =>
+                    {
+                        captured.TrySetResult(result);
+                        return new FailingKeyExchange();
+                    }
+                ),
+            ],
+        };
+        var cipherName = algorithms.Encryption[0].Name;
+        var macName = algorithms.Mac[0].Name;
+        var compressionName = algorithms.Compression[0].Name;
+        var serverPayload = CreateServerPayload(
+            kex: ["test-kex"],
+            hostKey: [algorithms.HostKey[0].Name],
+            encryptionC2S: [cipherName],
+            encryptionS2C: [cipherName],
+            macC2S: [macName],
+            macS2C: [macName],
+            compressionC2S: [compressionName],
+            compressionS2C: [compressionName]
+        );
+        var packetLengthField = 1 + 1 + serverPayload.Length + 4;
+        var rented = ArrayPool<byte>.Shared.Rent(4 + 4 + packetLengthField);
+        try
+        {
+            BinaryPrimitives.WriteUInt32BigEndian(rented.AsSpan(4), (uint)packetLengthField);
+            rented[8] = 4;
+            rented[9] = (byte)MessageType.SSH_MSG_KEXINIT;
+            serverPayload.CopyTo(rented.AsSpan(10));
+            var packet = new SshPacket(rented, packetStart: 4, packetLength: 4 + packetLengthField, pooled: true);
+            var messageEvent = new MessageEvent(packet);
+            var expected = new byte[] { (byte)MessageType.SSH_MSG_KEXINIT }
+                .Concat(serverPayload)
+                .ToArray();
+            using var connectionInfo = new SshConnectionInfo();
+            using var exchanger = new SshKeyExchanger(connectionInfo, null, algorithms);
+            exchanger.OnSend = (_, _) => Task.CompletedTask;
+            Exception? exchangeFailure = null;
+            var exchangeTask = exchanger.HandleKeyExchangeAsync(
+                CancellationToken.None,
+                CancellationToken.None,
+                error => exchangeFailure = error
+            );
+
+            Assert.True(await ((IMessageHandler)exchanger).ProcessMessageAsync(messageEvent));
+            await exchangeTask.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsType<InvalidOperationException>(exchangeFailure);
+            var result = await captured.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Throws<ObjectDisposedException>(() => messageEvent.CopyRawMessage());
+
+            rented.AsSpan().Fill(0xEE);
+
+            Assert.Equal(expected, result.ServerBytes.ToArray());
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 
     private static KexInit CreateKexInit(
@@ -291,5 +365,13 @@ public class KexInitExchangeResultTests
         pos += 4;
         Array.Copy(bytes, 0, buffer, pos, bytes.Length);
         pos += bytes.Length;
+    }
+
+    private sealed class FailingKeyExchange : KeyExchangeAlgorithm
+    {
+        public override Task<KeyExchangeResult> ExchangeAsync(CancellationToken cancellationToken) =>
+            throw new InvalidOperationException("Synthetic key exchange failure.");
+
+        protected override HashAlgorithm CreateHashAlgorithm() => SHA256.Create();
     }
 }

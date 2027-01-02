@@ -153,7 +153,8 @@ namespace Surfus.Shell
 
                 var kexResult = new KexInitExchangeResult(
                     clientKexInit,
-                    serverMsg.RawMessage.Slice(0, 1 + serverView.BytesConsumed),
+                    // Retain an owned copy: kexResult outlives serverMsg's pooled buffer.
+                    serverMsg.CopyRawMessage().Slice(0, 1 + serverView.BytesConsumed),
                     keyExchangeAlgorithm: keyExchangeAlgorithm,
                     serverHostKeyAlgorithm: serverHostKeyAlgorithm,
                     encryptionClientToServer: encryptionClientToServer,
@@ -172,7 +173,7 @@ namespace Surfus.Shell
                     kexResult.ServerHostKeyAlgorithm
                 );
 
-                // Now safe to await — view is no longer referenced
+                // Server KEXINIT bytes are owned; the payload view is not used after negotiation.
                 await _inbox.SendAsync(clientKexInit, cancellationToken).ConfigureAwait(false);
 
                 if (discardGuessedKexPacket)

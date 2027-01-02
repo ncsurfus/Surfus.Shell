@@ -92,10 +92,8 @@ public class ChannelCancellationIsolationTests
             stream.ClearWrites();
             stream.BlockNextWriteType = MessageType.SSH_MSG_CHANNEL_WINDOW_ADJUST;
             var data = CreateChannelData(18_000);
-            using (var message = CreateChannelDataMessage(channel.ClientId, data))
-            {
-                Assert.True(await ((IMessageHandler)channel).ProcessMessageAsync(message));
-            }
+            var message = CreateChannelDataMessage(channel.ClientId, data);
+            Assert.True(await ((IMessageHandler)channel).ProcessMessageAsync(message));
             await stream.WriteStarted.Task.WaitAsync(Timeout());
             Assert.Equal(MessageType.SSH_MSG_CHANNEL_WINDOW_ADJUST, stream.BlockedWriteType);
             Assert.Equal(CancellationToken.None, stream.BlockedWriteToken);

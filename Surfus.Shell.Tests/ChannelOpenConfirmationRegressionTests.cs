@@ -38,7 +38,7 @@ public class ChannelOpenConfirmationRegressionTests
         {
             var payload = Encoding.ASCII.GetBytes($"{i:D4}----");
             expected.Append(Encoding.ASCII.GetString(payload));
-            using var data = TestMessageFactory.CreateChannelData(payload, channel.ClientId);
+            var data = TestMessageFactory.CreateChannelData(payload, channel.ClientId);
             Assert.True(await ((IMessageHandler)channel).ProcessMessageAsync(data));
         }
         Assert.False(channel.IsClosed);
@@ -73,7 +73,7 @@ public class ChannelOpenConfirmationRegressionTests
         {
             var payload = Encoding.ASCII.GetBytes($"{i:D4}----");
             expected.Append(Encoding.ASCII.GetString(payload));
-            using var data = TestMessageFactory.CreateChannelData(payload, channel.ClientId);
+            var data = TestMessageFactory.CreateChannelData(payload, channel.ClientId);
             Assert.True(await ((IMessageHandler)channel).ProcessMessageAsync(data));
         }
         Assert.False(channel.IsClosed);
@@ -209,10 +209,8 @@ public class ChannelOpenConfirmationRegressionTests
         {
             DeliverSynchronously(channel, confirmation, expectClaimed: false);
         }
-        using (var data = TestMessageFactory.CreateChannelData(reply, channel.ClientId))
-        {
-            DeliverSynchronously(channel, data, expectClaimed: true);
-        }
+        var data = TestMessageFactory.CreateChannelData(reply, channel.ClientId);
+        DeliverSynchronously(channel, data, expectClaimed: true);
         using (var eof = CreateRecipientMessage(MessageType.SSH_MSG_CHANNEL_EOF, channel.ClientId))
         {
             DeliverSynchronously(channel, eof, expectClaimed: false);
