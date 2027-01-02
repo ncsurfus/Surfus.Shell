@@ -33,6 +33,9 @@ namespace Surfus.Shell
 
         internal Func<int, CancellationToken, ValueTask>? OnConsumed { get; init; }
 
+        // Runs before OnConsumed so callers can reject data before a stalled window adjustment blocks the read.
+        internal Action<int>? OnRead { get; set; }
+
         internal ChannelStream() { }
 
         public override bool CanRead => true;
@@ -206,6 +209,10 @@ namespace Surfus.Shell
                         }
                     }
                 }
+
+                var onRead = OnRead;
+                if (onRead != null)
+                    onRead(totalCopied);
 
                 var handler = OnConsumed;
                 if (handler != null)

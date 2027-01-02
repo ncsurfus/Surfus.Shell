@@ -3,8 +3,11 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.ExceptionServices;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Surfus.Shell.Exceptions;
 using Surfus.Shell.Messages.Channel.Open;
 using Surfus.Shell.Messages.Channel.Requests;
 
@@ -14,6 +17,7 @@ namespace Surfus.Shell
     {
         private const string DefaultOriginatorAddress = "127.0.0.1";
         private const uint DefaultOriginatorPort = 0;
+        private const int DefaultMaxOutputBytes = 16 * 1024 * 1024;
 
         /// <summary>
         /// Opens a terminal session on the SSH server.
@@ -42,6 +46,210 @@ namespace Surfus.Shell
         {
             var channel = await client.OpenChannelAsync(new ChannelOpenSession(0, 50000), cancellationToken).ConfigureAwait(false);
             return new SshCommand(channel) { CombineStderr = combineStderr };
+        }
+
+        /// <summary>
+        /// Runs a command and returns its standard output, standard error, and exit status.
+        /// Both output streams are read concurrently and standard input is closed immediately.
+        /// </summary>
+        /// <remarks>
+        /// Output is buffered in memory up to <paramref name="maxOutputBytes"/> combined bytes (16 MiB by default).
+        /// Use <see cref="CreateCommandAsync"/> for interactive or long-running commands.
+        /// </remarks>
+        public static async Task<SshCommandResult> RunCommandAsync(
+            this SshClient client,
+            string command,
+            CancellationToken cancellationToken = default,
+            int maxOutputBytes = DefaultMaxOutputBytes
+        )
+        {
+            ArgumentNullException.ThrowIfNull(client);
+            ArgumentNullException.ThrowIfNull(command);
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxOutputBytes);
+
+            var sshCommand = await client.CreateCommandAsync(cancellationToken).ConfigureAwait(false);
+            using var commandCts = new CancellationTokenSource();
+            var stopLock = new object();
+            Task? disposeTask = null;
+
+            // Mark the channel closed before canceling the token so a canceled window adjustment
+            // cannot start a retry that holds the send gate past the close timeout.
+            Task Stop()
+            {
+                lock (stopLock)
+                {
+                    if (disposeTask is null)
+                    {
+                        disposeTask = sshCommand.DisposeAsync().AsTask();
+                        commandCts.Cancel();
+                    }
+                    return disposeTask;
+                }
+            }
+
+            using var callerRegistration = cancellationToken.Register(() => _ = Stop());
+            var startTask = StartCommandAsync(sshCommand, command, Stop, commandCts.Token);
+            return await CollectCommandResultAsync(
+                    sshCommand,
+                    startTask,
+                    Stop,
+                    commandCts.Token,
+                    cancellationToken,
+                    maxOutputBytes
+                )
+                .ConfigureAwait(false);
+        }
+
+        private static async Task<SshCommandResult> CollectCommandResultAsync(
+            SshCommand sshCommand,
+            Task startTask,
+            Func<Task> stop,
+            CancellationToken commandToken,
+            CancellationToken cancellationToken,
+            int maxOutputBytes
+        )
+        {
+            var limit = new OutputLimit(maxOutputBytes);
+            sshCommand.SetReadObserver(limit.Reserve);
+            var stdoutTask = ReadStreamAsync(sshCommand.StandardOutput, stop, commandToken);
+            var stderrTask = ReadStreamAsync(sshCommand.StandardError, stop, commandToken);
+            SshCommandResult? result = null;
+            ExceptionDispatchInfo? failure = null;
+            try
+            {
+                await WaitForTasksAsync(
+                        startTask,
+                        WaitForCleanCompletionAsync(sshCommand, commandToken),
+                        stdoutTask,
+                        stderrTask
+                    )
+                    .ConfigureAwait(false);
+                result = new SshCommandResult(
+                    await stdoutTask.ConfigureAwait(false),
+                    await stderrTask.ConfigureAwait(false),
+                    sshCommand.ExitCode
+                );
+            }
+            catch (Exception ex)
+            {
+                failure = ExceptionDispatchInfo.Capture(ex);
+            }
+            finally
+            {
+                await stop().ConfigureAwait(false);
+                try
+                {
+                    await Task.WhenAll(startTask, stdoutTask, stderrTask).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Stop has already closed the channel; observe task faults without masking the primary failure.
+                }
+            }
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            if (failure is not null)
+            {
+                if (failure.SourceException is OperationCanceledException)
+                {
+                    if (startTask.IsFaulted || stdoutTask.IsFaulted || stderrTask.IsFaulted)
+                    {
+                        await Task.WhenAll(startTask, stdoutTask, stderrTask).ConfigureAwait(false);
+                    }
+                }
+                failure.Throw();
+            }
+
+            return result!;
+        }
+
+        private static async Task StartCommandAsync(
+            SshCommand sshCommand,
+            string command,
+            Func<Task> stop,
+            CancellationToken commandToken
+        )
+        {
+            try
+            {
+                await sshCommand.StartAsync(command, commandToken).ConfigureAwait(false);
+                await sshCommand.StandardInput.DisposeAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                _ = stop();
+                throw;
+            }
+        }
+
+        private static async Task<string> ReadStreamAsync(Stream stream, Func<Task> stop, CancellationToken commandToken)
+        {
+            try
+            {
+                return await ReadToEndUtf8Async(stream, commandToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                _ = stop();
+                throw;
+            }
+        }
+
+        private static async Task WaitForCleanCompletionAsync(SshCommand sshCommand, CancellationToken cancellationToken)
+        {
+            await sshCommand.Completion.WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (sshCommand.CompletionError is { } error)
+            {
+                ExceptionDispatchInfo.Capture(error).Throw();
+            }
+        }
+
+        // Stops waiting on the first failed task so the caller can dispose the command and unblock its readers.
+        private static async Task WaitForTasksAsync(params Task[] tasks)
+        {
+            var pending = new List<Task>(tasks);
+            while (pending.Count > 0)
+            {
+                var finished = await Task.WhenAny(pending).ConfigureAwait(false);
+                pending.Remove(finished);
+                await finished.ConfigureAwait(false);
+            }
+        }
+
+        private static async Task<string> ReadToEndUtf8Async(Stream stream, CancellationToken cancellationToken)
+        {
+            using var buffer = new MemoryStream();
+            var chunk = new byte[8192];
+            while (true)
+            {
+                var read = await stream.ReadAsync(chunk.AsMemory(), cancellationToken).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    break;
+                }
+                buffer.Write(chunk, 0, read);
+            }
+            return Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
+        }
+
+        private sealed class OutputLimit
+        {
+            private readonly long _maxBytes;
+            private long _capturedBytes;
+
+            public OutputLimit(int maxBytes) => _maxBytes = maxBytes;
+
+            public void Reserve(int count)
+            {
+                if (Interlocked.Add(ref _capturedBytes, count) > _maxBytes)
+                {
+                    throw new SshException($"Command output exceeded the maximum capture size of {_maxBytes} bytes.");
+                }
+            }
         }
 
         /// <summary>

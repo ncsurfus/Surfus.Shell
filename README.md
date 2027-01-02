@@ -55,18 +55,14 @@ using (var connectTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(30)
 
 var ct = CancellationToken.None;
 using var commandTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-await using var command = await client.CreateCommandAsync(ct, combineStderr: true);
-await command.StartAsync("echo hello", commandTimeout.Token);
+var result = await client.RunCommandAsync("echo hello", commandTimeout.Token);
 
-var output = new MemoryStream();
-await command.StandardOutput.CopyToAsync(output, commandTimeout.Token);
-
-// Wait for the channel to close instead of polling ExitCode, which may never arrive.
-await command.Completion.WaitAsync(commandTimeout.Token);
-
-Console.WriteLine(Encoding.UTF8.GetString(output.ToArray()).Trim());
-Console.WriteLine($"Exit code: {command.ExitCode?.ToString() ?? "(not provided)"}");
+Console.WriteLine(result.StandardOutput.Trim());
+Console.Write(result.StandardError);
+Console.WriteLine($"Exit code: {result.ExitCode?.ToString() ?? "(not provided)"}");
 ```
+
+`RunCommandAsync` closes standard input, reads both output streams concurrently, and waits for the command to finish. It buffers up to 16 MiB of combined output by default (configurable with `maxOutputBytes`), so use `CreateCommandAsync` and read its streams directly for interactive or long-running commands.
 
 The remaining examples assume the connected and authenticated `client` from above and a `ct` token for ongoing application work.
 
