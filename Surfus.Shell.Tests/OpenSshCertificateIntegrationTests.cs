@@ -91,6 +91,109 @@ public sealed class OpenSshCertificateIntegrationTests : IDisposable
     }
 
     [Fact]
+    public async Task UserCertificate_RolePrincipal_RequiresOptInAndServerAuthorization()
+    {
+        var (caPath, _, caPublicPath) = await OpenSshCertificateTestSupport.GenerateKeyAsync(_dir, "role-ca");
+        var role = "surfus-role-" + Guid.NewGuid().ToString("N");
+        Assert.NotEqual(Environment.UserName, role);
+        var principalsPath = Path.Combine(_dir, "authorized_principals");
+        await File.WriteAllTextAsync(principalsPath, role + "\n");
+        await using var server = await OpenSshTestServer.StartAsync(
+            trustedUserCaKeysPath: caPublicPath,
+            authorizedPrincipalsFile: principalsPath
+        );
+        var (_, certText) = await OpenSshCertificateTestSupport.SignCertificateAsync(
+            caPath,
+            server.RsaPrivateKeyPath + ".pub",
+            principals: role,
+            validity: "-1h:+1h"
+        );
+        var certificate = OpenSshCertificate.Parse(certText);
+        var pem = await File.ReadAllTextAsync(server.RsaPrivateKeyPath);
+
+        await using (var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier })
+        {
+            await client.ConnectAsync(Timeout());
+            var auth = new PrivateKeyAuth(pem, certificate);
+            var error = await Assert.ThrowsAsync<SshException>(() => client.AuthenticateAsync(Environment.UserName, auth, Timeout()));
+            Assert.Contains("requested user", error.Message);
+        }
+
+        await using (var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier })
+        {
+            await client.ConnectAsync(Timeout());
+            var auth = new PrivateKeyAuth(pem, certificate) { AllowServerAuthorizedCertificatePrincipal = true };
+            await client.AuthenticateAsync(Environment.UserName, auth, Timeout());
+            Assert.True(client.IsConnected);
+            var result = await client.RunCommandAsync("echo role-cert-auth-ok", Timeout());
+            Assert.Contains("role-cert-auth-ok", result.StandardOutput);
+        }
+
+        var otherRole = "surfus-other-" + Guid.NewGuid().ToString("N");
+        var (_, otherCertText) = await OpenSshCertificateTestSupport.SignCertificateAsync(
+            caPath,
+            server.RsaPrivateKeyPath + ".pub",
+            principals: otherRole,
+            validity: "-1h:+1h"
+        );
+        await using (var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier })
+        {
+            await client.ConnectAsync(Timeout());
+            var auth = new PrivateKeyAuth(pem, OpenSshCertificate.Parse(otherCertText))
+            {
+                AllowServerAuthorizedCertificatePrincipal = true,
+            };
+            await Assert.ThrowsAsync<SshInvalidCredentials>(() => client.AuthenticateAsync(Environment.UserName, auth, Timeout()));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RsaUserCertificate_AuthenticatesWhenServerAllowsOnlyRsaSha2_256(bool explicitPolicy)
+    {
+        var (caPath, _, caPublicPath) = await OpenSshCertificateTestSupport.GenerateKeyAsync(_dir, "rsa256-ca");
+        await using var server = await OpenSshTestServer.StartAsync(
+            trustedUserCaKeysPath: caPublicPath,
+            pubkeyAcceptedAlgorithms: "rsa-sha2-256-cert-v01@openssh.com"
+        );
+        var (_, certText) = await OpenSshCertificateTestSupport.SignCertificateAsync(
+            caPath,
+            server.RsaPrivateKeyPath + ".pub",
+            principals: Environment.UserName,
+            validity: "-1h:+1h",
+            options: ["permit-pty", "permit-user-rc"]
+        );
+        var certificate = OpenSshCertificate.Parse(certText);
+        var pem = await File.ReadAllTextAsync(server.RsaPrivateKeyPath);
+        var auth = explicitPolicy
+            ? new PrivateKeyAuth(pem, certificate) { RsaSignatureAlgorithms = ["rsa-sha2-256"] }
+            : new PrivateKeyAuth(pem, certificate);
+
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
+        await client.ConnectAsync(Timeout());
+        await client.AuthenticateAsync(Environment.UserName, auth, Timeout());
+        Assert.True(client.IsConnected);
+        var result = await client.RunCommandAsync("echo rsa256-cert-ok", Timeout());
+        Assert.Contains("rsa256-cert-ok", result.StandardOutput);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PlainRsa_AuthenticatesWhenServerAllowsOnlyRsaSha2_256(bool explicitPolicy)
+    {
+        await using var server = await OpenSshTestServer.StartAsync(pubkeyAcceptedAlgorithms: "rsa-sha2-256");
+        var pem = await File.ReadAllTextAsync(server.RsaPrivateKeyPath);
+        var auth = explicitPolicy ? new PrivateKeyAuth(pem) { RsaSignatureAlgorithms = ["rsa-sha2-256"] } : new PrivateKeyAuth(pem);
+
+        await using var client = new SshClient("127.0.0.1", (ushort)server.Port) { HostKeyCallback = server.HostKeyVerifier };
+        await client.ConnectAsync(Timeout());
+        await client.AuthenticateAsync(Environment.UserName, auth, Timeout());
+        Assert.True(client.IsConnected);
+    }
+
+    [Fact]
     public async Task HostCertificate_ConnectsThroughCertAuthorityEntry()
     {
         await using var server = await OpenSshTestServer.StartAsync(

@@ -28,11 +28,13 @@ public class AuthFailureAndNullResponseTests
     {
         using var auth = CreateAuth();
         using var cts = new CancellationTokenSource();
-        var interactive = new KeyboardInteractiveAuth((KeyboardInteractivePrompt prompt, CancellationToken _) =>
-        {
-            cts.Cancel();
-            return Task.FromResult("123456");
-        });
+        var interactive = new KeyboardInteractiveAuth(
+            (KeyboardInteractivePrompt prompt, CancellationToken _) =>
+            {
+                cts.Cancel();
+                return Task.FromResult("123456");
+            }
+        );
         var task = auth.LoginAsync("user", [interactive, new PasswordAuth("skip")], cts.Token);
         await auth.ProcessMessageAsync(FakeMessage(MessageType.SSH_MSG_SERVICE_ACCEPT));
         await auth.ProcessMessageAsync(FakeInfoRequest("Code: "));
@@ -138,8 +140,8 @@ public class AuthFailureAndNullResponseTests
         var task = auth.LoginAsync("user", methods, CancellationToken.None);
 
         await auth.ProcessMessageAsync(FakeMessage(MessageType.SSH_MSG_SERVICE_ACCEPT));
-        await auth.ProcessMessageAsync(FakeInfoRequest(""));
-        await auth.ProcessMessageAsync(FakeInfoRequest(""));
+        await auth.ProcessMessageAsync(UserAuthTestMessages.PkOk(key1.KeyType, key1.KeyBlob.Span));
+        await auth.ProcessMessageAsync(UserAuthTestMessages.PkOk(key2.KeyType, key2.KeyBlob.Span));
         await auth.ProcessMessageAsync(FakeMessage(MessageType.SSH_MSG_USERAUTH_SUCCESS));
 
         await task;
@@ -259,14 +261,20 @@ public class AuthFailureAndNullResponseTests
         }
 
         public override int Read(byte[] buffer, int offset, int count) => readStream.Read(buffer, offset, count);
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default) =>
-            readStream.ReadAsync(buffer, ct);
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default) => readStream.ReadAsync(buffer, ct);
+
         public override void Write(byte[] buffer, int offset, int count) => writeStream.Write(buffer, offset, count);
+
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default) =>
             writeStream.WriteAsync(buffer, ct);
+
         public override Task FlushAsync(CancellationToken ct) => writeStream.FlushAsync(ct);
+
         public override void Flush() => writeStream.Flush();
+
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
         public override void SetLength(long value) => throw new NotSupportedException();
 
         protected override void Dispose(bool disposing)

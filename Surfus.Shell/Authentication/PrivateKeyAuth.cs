@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Formats.Asn1;
 using System.Security.Cryptography;
 using System.Threading;
@@ -22,18 +23,43 @@ namespace Surfus.Shell.Authentication
     /// Authenticates using a PEM or OpenSSH private key.
     /// Supports RSA and ECDSA (nistp256/384/521) keys.
     /// </summary>
-    public partial class PrivateKeyAuth : IAuthMethod
+    public partial class PrivateKeyAuth : IAuthMethod, IAuthMethodCandidates
     {
         // ImportFromEncryptedPem has no cancellation and runs PBKDF2 synchronously, so bound attacker-supplied KDF work.
         private const int MaxPbkdf2Iterations = 2_000_000;
         private const string Pbes2Oid = "1.2.840.113549.1.5.13";
         private const string Pbkdf2Oid = "1.2.840.113549.1.5.12";
+        private const string Pkcs12PbeSha1TripleDesOid = "1.2.840.113549.1.12.1.3";
 
         private readonly AsymmetricAlgorithm _key;
         private readonly string _keyType;
-        private readonly string _publicKeyAlgorithm;
         private readonly byte[] _publicKeyBlob;
         private readonly OpenSshCertificate? _certificate;
+        private readonly string? _selectedRsaSignatureAlgorithm;
+        private readonly bool _allowServerAuthorizedCertificatePrincipal;
+        private IReadOnlyList<string> _rsaSignatureAlgorithms = RsaSignatureAlgorithmPolicy.Default;
+
+        /// <summary>
+        /// RSA signature algorithms attempted in preference order for plain RSA keys and RSA user certificates.
+        /// Supported values are rsa-sha2-512 and rsa-sha2-256. Defaults to rsa-sha2-512 then rsa-sha2-256.
+        /// </summary>
+        public IReadOnlyList<string> RsaSignatureAlgorithms
+        {
+            get => _rsaSignatureAlgorithms;
+            init => _rsaSignatureAlgorithms = RsaSignatureAlgorithmPolicy.Validate(value);
+        }
+
+        /// <summary>
+        /// When true, allows a user certificate whose principals do not include the login name to be offered
+        /// so the server can authorize the mapping, for example with AuthorizedPrincipalsFile or
+        /// AuthorizedPrincipalsCommand. Certificate type, validity, principal-list, and critical-option checks
+        /// still apply, and the server still decides whether the principal is allowed to log in as the requested user.
+        /// </summary>
+        public bool AllowServerAuthorizedCertificatePrincipal
+        {
+            get => _allowServerAuthorizedCertificatePrincipal;
+            init => _allowServerAuthorizedCertificatePrincipal = value;
+        }
 
         /// <summary>
         /// Creates a PrivateKeyAuth from a PEM or OpenSSH private key string.
@@ -41,7 +67,6 @@ namespace Surfus.Shell.Authentication
         public PrivateKeyAuth(string pemKey)
         {
             (_key, _keyType, _publicKeyBlob) = LoadKey(pemKey);
-            _publicKeyAlgorithm = GetPublicKeyAlgorithm(_keyType);
         }
 
         /// <summary>
@@ -51,7 +76,6 @@ namespace Surfus.Shell.Authentication
         {
             ArgumentNullException.ThrowIfNull(certificate);
             (_key, _keyType, _publicKeyBlob) = LoadKeyWithCertificate(pemKey, null, certificate);
-            _publicKeyAlgorithm = GetPublicKeyAlgorithm(_keyType);
             _certificate = certificate;
         }
 
@@ -61,7 +85,6 @@ namespace Surfus.Shell.Authentication
         public PrivateKeyAuth(string pemKey, string passphrase)
         {
             (_key, _keyType, _publicKeyBlob) = LoadKey(pemKey, passphrase);
-            _publicKeyAlgorithm = GetPublicKeyAlgorithm(_keyType);
         }
 
         /// <summary>
@@ -71,7 +94,6 @@ namespace Surfus.Shell.Authentication
         {
             ArgumentNullException.ThrowIfNull(certificate);
             (_key, _keyType, _publicKeyBlob) = LoadKeyWithCertificate(pemKey, passphrase, certificate);
-            _publicKeyAlgorithm = GetPublicKeyAlgorithm(_keyType);
             _certificate = certificate;
         }
 
@@ -82,7 +104,6 @@ namespace Surfus.Shell.Authentication
         {
             _key = key;
             (_keyType, _publicKeyBlob) = DeriveKeyInfo(key);
-            _publicKeyAlgorithm = GetPublicKeyAlgorithm(_keyType);
         }
 
         /// <summary>
@@ -94,9 +115,50 @@ namespace Surfus.Shell.Authentication
             ArgumentNullException.ThrowIfNull(certificate);
             _key = key;
             (_keyType, _publicKeyBlob) = DeriveKeyInfo(key);
-            _publicKeyAlgorithm = GetPublicKeyAlgorithm(_keyType);
             ValidateCertificate(certificate, _keyType, _publicKeyBlob);
             _certificate = certificate;
+        }
+
+        private PrivateKeyAuth(
+            AsymmetricAlgorithm key,
+            string keyType,
+            byte[] publicKeyBlob,
+            OpenSshCertificate? certificate,
+            IReadOnlyList<string> rsaSignatureAlgorithms,
+            string? selectedRsaSignatureAlgorithm,
+            bool allowServerAuthorizedCertificatePrincipal
+        )
+        {
+            _key = key;
+            _keyType = keyType;
+            _publicKeyBlob = publicKeyBlob;
+            _certificate = certificate;
+            _rsaSignatureAlgorithms = rsaSignatureAlgorithms;
+            _selectedRsaSignatureAlgorithm = selectedRsaSignatureAlgorithm;
+            _allowServerAuthorizedCertificatePrincipal = allowServerAuthorizedCertificatePrincipal;
+        }
+
+        IReadOnlyList<IAuthMethod> IAuthMethodCandidates.CreateAuthenticationMethods()
+        {
+            if (_keyType != "ssh-rsa")
+            {
+                return [this];
+            }
+
+            var methods = new IAuthMethod[_rsaSignatureAlgorithms.Count];
+            for (var i = 0; i < methods.Length; i++)
+            {
+                methods[i] = new PrivateKeyAuth(
+                    _key,
+                    _keyType,
+                    _publicKeyBlob,
+                    _certificate,
+                    _rsaSignatureAlgorithms,
+                    _rsaSignatureAlgorithms[i],
+                    _allowServerAuthorizedCertificatePrincipal
+                );
+            }
+            return methods;
         }
 
         /// <summary>
@@ -138,25 +200,27 @@ namespace Surfus.Shell.Authentication
             }
         }
 
-        // RFC 8332: the publickey request algorithm must match the signature algorithm
-        // (rsa-sha2-512 for RSA here), while the public key blob keeps the "ssh-rsa" key type.
-        private static string GetPublicKeyAlgorithm(string keyType) =>
-            keyType == "ssh-rsa" ? "rsa-sha2-512" : keyType;
+        // RFC 8332: the publickey request algorithm must match the signature algorithm,
+        // while the public key blob keeps the "ssh-rsa" key type.
+        private string GetSignatureAlgorithm() =>
+            _keyType == "ssh-rsa" ? _selectedRsaSignatureAlgorithm ?? _rsaSignatureAlgorithms[0] : _keyType;
 
         private string GetRequestAlgorithm()
         {
-            if (_certificate == null)
-            {
-                return _publicKeyAlgorithm;
-            }
-            return _keyType == "ssh-rsa" ? "rsa-sha2-512-cert-v01@openssh.com" : $"{_keyType}-cert-v01@openssh.com";
+            var signatureAlgorithm = GetSignatureAlgorithm();
+            return _certificate == null ? signatureAlgorithm : signatureAlgorithm + "-cert-v01@openssh.com";
         }
 
         private ReadOnlyMemory<byte> GetRequestBlob() => _certificate != null ? _certificate.CertificateBlob : _publicKeyBlob;
 
+        private void EnsureCertificateValidForAuthentication(string username)
+        {
+            _certificate?.EnsureValidForUser(username, TimeProvider.System.GetUtcNow(), _allowServerAuthorizedCertificatePrincipal);
+        }
+
         public Task<IClientMessage> CreateRequestAsync(string username, CancellationToken cancellationToken)
         {
-            _certificate?.EnsureValidForUser(username, TimeProvider.System.GetUtcNow());
+            EnsureCertificateValidForAuthentication(username);
             return Task.FromResult<IClientMessage>(
                 new UaRequest(username, "ssh-connection", GetRequestAlgorithm(), GetRequestBlob(), ReadOnlyMemory<byte>.Empty)
             );
@@ -169,9 +233,10 @@ namespace Surfus.Shell.Authentication
             CancellationToken cancellationToken
         )
         {
-            _certificate?.EnsureValidForUser(username, TimeProvider.System.GetUtcNow());
+            EnsureCertificateValidForAuthentication(username);
             var requestAlgorithm = GetRequestAlgorithm();
             var requestBlob = GetRequestBlob();
+            PublicKeyAuthPkOk.EnsureMatches(messageEvent, requestAlgorithm, requestBlob);
             var dataSize =
                 sessionIdentifier.GetBinaryStringSize()
                 + 1
@@ -203,8 +268,13 @@ namespace Surfus.Shell.Authentication
             switch (_key)
             {
                 case RSA rsa:
-                    var rsaSig = rsa.SignData(data, HashAlgorithmName.SHA512, RSASignaturePadding.Pkcs1);
-                    return WrapSignature("rsa-sha2-512", rsaSig);
+                    var signatureAlgorithm = GetSignatureAlgorithm();
+                    var rsaSig = rsa.SignData(
+                        data,
+                        RsaSignatureAlgorithmPolicy.GetHashAlgorithm(signatureAlgorithm),
+                        RSASignaturePadding.Pkcs1
+                    );
+                    return WrapSignature(signatureAlgorithm, rsaSig);
 
                 case ECDsa ecdsa:
                     if (!OpenSshEcCurve.TryFromKeyType(_keyType, out var curve))
@@ -368,38 +438,49 @@ namespace Surfus.Shell.Authentication
                     var reader = new AsnReader(der, AsnEncodingRules.DER);
                     var outer = reader.ReadSequence();
                     var algorithm = outer.ReadSequence();
-                    if (algorithm.ReadObjectIdentifier() != Pbes2Oid)
+                    var scheme = algorithm.ReadObjectIdentifier();
+                    if (scheme == Pbes2Oid)
                     {
-                        throw new SshException("Unsupported encrypted private key encryption scheme (expected PBES2).");
-                    }
+                        var pbes2Params = algorithm.ReadSequence();
+                        var kdf = pbes2Params.ReadSequence();
+                        if (kdf.ReadObjectIdentifier() != Pbkdf2Oid)
+                        {
+                            throw new SshException("Unsupported encrypted private key key derivation function (expected PBKDF2).");
+                        }
 
-                    var pbes2Params = algorithm.ReadSequence();
-                    var kdf = pbes2Params.ReadSequence();
-                    if (kdf.ReadObjectIdentifier() != Pbkdf2Oid)
-                    {
-                        throw new SshException(
-                            "Unsupported encrypted private key key derivation function (expected PBKDF2)."
-                        );
+                        var kdfParams = kdf.ReadSequence();
+                        kdfParams.ReadOctetString(); // salt
+                        ValidateIterationCount(kdfParams.ReadInteger());
                     }
-
-                    var kdfParams = kdf.ReadSequence();
-                    kdfParams.ReadOctetString(); // salt
-                    var iterations = kdfParams.ReadInteger();
-                    if (iterations <= 0 || iterations > MaxPbkdf2Iterations)
+                    else if (scheme == Pkcs12PbeSha1TripleDesOid)
                     {
-                        throw new SshException(
-                            $"Private key PBKDF2 iteration count must be between 1 and {MaxPbkdf2Iterations}."
-                        );
+                        // Preserve bounded .NET PKCS#12 3DES PKCS#8 imports; PBEParameter is salt then iterations.
+                        var pbeParams = algorithm.ReadSequence();
+                        pbeParams.ReadOctetString(); // salt
+                        ValidateIterationCount(pbeParams.ReadInteger());
+                    }
+                    else
+                    {
+                        throw new SshException("Unsupported encrypted private key encryption scheme (expected PBES2 or PKCS#12 3DES).");
                     }
                 }
                 catch (SshException)
                 {
                     throw;
                 }
-                catch (Exception ex) when (ex is CryptographicException or InvalidOperationException or FormatException or ArgumentException)
+                catch (Exception ex)
+                    when (ex is CryptographicException or InvalidOperationException or FormatException or ArgumentException)
                 {
-                    throw new SshException("Encrypted private key has invalid PBES2 parameters.", ex);
+                    throw new SshException("Encrypted private key has invalid encryption parameters.", ex);
                 }
+            }
+        }
+
+        private static void ValidateIterationCount(System.Numerics.BigInteger iterations)
+        {
+            if (iterations <= 0 || iterations > MaxPbkdf2Iterations)
+            {
+                throw new SshException($"Private key encryption iteration count must be between 1 and {MaxPbkdf2Iterations}.");
             }
         }
 

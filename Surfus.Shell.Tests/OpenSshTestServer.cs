@@ -52,7 +52,8 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         string? hostCertificateAuthorityPublicKeyPath,
         StderrSink stderr,
         Task stdoutPump,
-        Task stderrPump)
+        Task stderrPump
+    )
     {
         _process = process;
         _tempDir = tempDir;
@@ -60,15 +61,8 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         HostKeyPath = hostKeyPath;
         RsaHostKeyPath = rsaHostKeyPath;
         KnownHostsPath = Path.Combine(tempDir, "known_hosts");
-        var knownHostsLine = TestHostKeys.FormatKnownHostsLine(
-            $"[127.0.0.1]:{port}",
-            File.ReadAllText(hostKeyPath + ".pub")
-        );
-        File.WriteAllText(
-            KnownHostsPath,
-            knownHostsLine + "\n",
-            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)
-        );
+        var knownHostsLine = TestHostKeys.FormatKnownHostsLine($"[127.0.0.1]:{port}", File.ReadAllText(hostKeyPath + ".pub"));
+        File.WriteAllText(KnownHostsPath, knownHostsLine + "\n", new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
         HostKeyVerifier = KnownHosts.CreateCallback("127.0.0.1", (ushort)port, knownHostsPath: KnownHostsPath);
         PrivateKeyPath = privateKeyPath;
         RsaPrivateKeyPath = rsaPrivateKeyPath;
@@ -88,7 +82,10 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         string? trustedUserCaKeysPath = null,
         string? hostCertificatePrincipal = null,
         string? hostCertificateValidity = null,
-        bool offerPlainRsaHostKey = false) =>
+        bool offerPlainRsaHostKey = false,
+        string? authorizedPrincipalsFile = null,
+        string? pubkeyAcceptedAlgorithms = null
+    ) =>
         StartCoreAsync(
             ResolveTools(),
             kexAlgorithms,
@@ -102,7 +99,10 @@ public sealed class OpenSshTestServer : IAsyncDisposable
             trustedUserCaKeysPath: trustedUserCaKeysPath,
             hostCertificatePrincipal: hostCertificatePrincipal,
             hostCertificateValidity: hostCertificateValidity,
-            offerPlainRsaHostKey: offerPlainRsaHostKey);
+            offerPlainRsaHostKey: offerPlainRsaHostKey,
+            authorizedPrincipalsFile: authorizedPrincipalsFile,
+            pubkeyAcceptedAlgorithms: pubkeyAcceptedAlgorithms
+        );
 
     internal static async Task<OpenSshTestServer> StartCoreAsync(
         OpenSshTools tools,
@@ -117,7 +117,10 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         string? trustedUserCaKeysPath = null,
         string? hostCertificatePrincipal = null,
         string? hostCertificateValidity = null,
-        bool offerPlainRsaHostKey = false)
+        bool offerPlainRsaHostKey = false,
+        string? authorizedPrincipalsFile = null,
+        string? pubkeyAcceptedAlgorithms = null
+    )
     {
         var tempDir = Path.Combine(tempParent ?? Path.GetTempPath(), $"surfus-sshd-{Guid.NewGuid():N}");
         CreatePrivateDirectory(tempDir);
@@ -180,7 +183,9 @@ public sealed class OpenSshTestServer : IAsyncDisposable
             for (var attempt = 1; ; attempt++)
             {
                 var port = Random.Shared.Next(10000, 60000);
-                await File.WriteAllTextAsync(configPath, $"""
+                await File.WriteAllTextAsync(
+                    configPath,
+                    $"""
                     Port {port}
                     ListenAddress 127.0.0.1
                     HostKey {QuoteConfigValue(hostKeyPath)}
@@ -188,6 +193,8 @@ public sealed class OpenSshTestServer : IAsyncDisposable
                     {(hostCertificatePath != null ? $"HostCertificate {QuoteConfigValue(hostCertificatePath)}" : "")}
                     AuthorizedKeysFile {QuoteConfigValue(authKeysPath)}
                     {(trustedUserCaKeysPath != null ? $"TrustedUserCAKeys {QuoteConfigValue(trustedUserCaKeysPath)}" : "")}
+                    {(authorizedPrincipalsFile != null ? $"AuthorizedPrincipalsFile {QuoteConfigValue(authorizedPrincipalsFile)}" : "")}
+                    {(pubkeyAcceptedAlgorithms != null ? $"PubkeyAcceptedAlgorithms {pubkeyAcceptedAlgorithms}" : "")}
                     PasswordAuthentication no
                     PubkeyAuthentication yes
                     Subsystem sftp internal-sftp
@@ -200,7 +207,8 @@ public sealed class OpenSshTestServer : IAsyncDisposable
                     {(rekeyLimit != null ? $"RekeyLimit {rekeyLimit}" : "")}
                     {(clientAliveInterval != null ? $"ClientAliveInterval {clientAliveInterval}" : "")}
                     {(clientAliveCountMax != null ? $"ClientAliveCountMax {clientAliveCountMax}" : "")}
-                    """);
+                    """
+                );
 
                 var psi = new ProcessStartInfo(tools.Sshd)
                 {
@@ -232,22 +240,28 @@ public sealed class OpenSshTestServer : IAsyncDisposable
                         hostCertificateCaPublicKeyPath,
                         sink,
                         stdoutPump,
-                        stderrPump);
+                        stderrPump
+                    );
                 }
 
                 KillAndDispose(process);
                 process = null;
                 if (attempt >= 5 || !sink.Text.Contains("Address already in use", StringComparison.Ordinal))
                     throw new InvalidOperationException(
-                        $"sshd did not report listening within {startupTimeout.TotalSeconds:0.#}s ({startup.Error}).\n" +
-                        $"Captured stderr:\n{sink.Text}");
+                        $"sshd did not report listening within {startupTimeout.TotalSeconds:0.#}s ({startup.Error}).\n"
+                            + $"Captured stderr:\n{sink.Text}"
+                    );
             }
         }
         catch
         {
             if (process != null)
                 KillAndDispose(process);
-            try { Directory.Delete(tempDir, recursive: true); } catch { }
+            try
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+            catch { }
             throw;
         }
     }
@@ -267,17 +281,35 @@ public sealed class OpenSshTestServer : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        try { if (!_process.HasExited) _process.Kill(entireProcessTree: true); } catch { }
-        try { await _process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
-        try { await Task.WhenAll(_stdoutPump, _stderrPump).WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+        try
+        {
+            if (!_process.HasExited)
+                _process.Kill(entireProcessTree: true);
+        }
+        catch { }
+        try
+        {
+            await _process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        catch { }
+        try
+        {
+            await Task.WhenAll(_stdoutPump, _stderrPump).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        catch { }
         _process.Dispose();
-        try { Directory.Delete(_tempDir, recursive: true); } catch { }
+        try
+        {
+            Directory.Delete(_tempDir, recursive: true);
+        }
+        catch { }
     }
 
     private static async Task<(bool Listening, int Port, string? Error)> WaitForListeningAsync(
         Process process,
         StderrSink sink,
-        TimeSpan timeout)
+        TimeSpan timeout
+    )
     {
         using var cts = new CancellationTokenSource(timeout);
         try
@@ -298,15 +330,16 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         }
     }
 
-    private static Task PumpAsync(StreamReader reader, Action<string> onLine) => Task.Run(async () =>
-    {
-        try
+    private static Task PumpAsync(StreamReader reader, Action<string> onLine) =>
+        Task.Run(async () =>
         {
-            while (await reader.ReadLineAsync() is { } line)
-                onLine(line);
-        }
-        catch { }
-    });
+            try
+            {
+                while (await reader.ReadLineAsync() is { } line)
+                    onLine(line);
+            }
+            catch { }
+        });
 
     private static int ParseListeningPort(string line)
     {
@@ -314,14 +347,26 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         return match.Success && int.TryParse(match.Groups[1].Value, out var port) ? port : 0;
     }
 
-    private static string ExitCodeOrUnknown(Process process) =>
-        process.HasExited ? process.ExitCode.ToString() : "unknown";
+    private static string ExitCodeOrUnknown(Process process) => process.HasExited ? process.ExitCode.ToString() : "unknown";
 
     private static void KillAndDispose(Process process)
     {
-        try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
-        try { process.WaitForExit(5000); } catch { }
-        try { process.Dispose(); } catch { }
+        try
+        {
+            if (!process.HasExited)
+                process.Kill(entireProcessTree: true);
+        }
+        catch { }
+        try
+        {
+            process.WaitForExit(5000);
+        }
+        catch { }
+        try
+        {
+            process.Dispose();
+        }
+        catch { }
     }
 
     private static string QuoteConfigValue(string value)
@@ -339,13 +384,17 @@ public sealed class OpenSshTestServer : IAsyncDisposable
             Directory.CreateDirectory(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
     }
 
-    internal static OpenSshTools ResolveTools() => ResolveTools(
-        Environment.GetEnvironmentVariable("SURFUS_TEST_SSHD"),
-        Environment.GetEnvironmentVariable("PATH"),
-        FindRepoRoot(),
-        OperatingSystem.IsMacOS() ? OpenSshPlatform.MacOS : OperatingSystem.IsWindows() ? OpenSshPlatform.Windows : OpenSshPlatform.Linux,
-        IsExecutable,
-        Directory.Exists);
+    internal static OpenSshTools ResolveTools() =>
+        ResolveTools(
+            Environment.GetEnvironmentVariable("SURFUS_TEST_SSHD"),
+            Environment.GetEnvironmentVariable("PATH"),
+            FindRepoRoot(),
+            OperatingSystem.IsMacOS() ? OpenSshPlatform.MacOS
+                : OperatingSystem.IsWindows() ? OpenSshPlatform.Windows
+                : OpenSshPlatform.Linux,
+            IsExecutable,
+            Directory.Exists
+        );
 
     internal static OpenSshTools ResolveTools(
         string? overridePath,
@@ -353,7 +402,8 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         string? repoRoot,
         OpenSshPlatform platform,
         Func<string, bool> isExecutable,
-        Func<string, bool> directoryExists)
+        Func<string, bool> directoryExists
+    )
     {
         var pathDirs = (pathEnv ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries);
 
@@ -368,7 +418,8 @@ public sealed class OpenSshTestServer : IAsyncDisposable
             var add = FindOnPath(dirs, "ssh-add", isExecutable);
             if (keygen == null || agent == null || add == null)
                 throw new InvalidOperationException(
-                    $"SURFUS_TEST_SSHD directory {overrideDir} and PATH must contain executable ssh-keygen, ssh-agent and ssh-add.");
+                    $"SURFUS_TEST_SSHD directory {overrideDir} and PATH must contain executable ssh-keygen, ssh-agent and ssh-add."
+                );
             return new OpenSshTools(overridePath, keygen, agent, add);
         }
 
@@ -378,15 +429,20 @@ public sealed class OpenSshTestServer : IAsyncDisposable
             var localBin = Path.Combine(localPrefix, "bin");
             if (directoryExists(localBin))
             {
-                var missing = RequiredTools.Where(tool => !isExecutable(Path.Combine(localBin, tool)))
+                var missing = RequiredTools
+                    .Where(tool => !isExecutable(Path.Combine(localBin, tool)))
                     .Select(tool => $"bin/{tool}")
-                    .Concat(RequiredHelpers.Where(helper => !isExecutable(Path.Combine(localPrefix, "libexec", helper)))
-                        .Select(helper => $"libexec/{helper}"))
+                    .Concat(
+                        RequiredHelpers
+                            .Where(helper => !isExecutable(Path.Combine(localPrefix, "libexec", helper)))
+                            .Select(helper => $"libexec/{helper}")
+                    )
                     .ToArray();
                 if (missing.Length > 0)
                     throw new InvalidOperationException(
-                        $"The OpenSSH install in {localPrefix} is incomplete or not executable (missing {string.Join(", ", missing)}). " +
-                        "Run `mise run install-openssh` to rebuild it.");
+                        $"The OpenSSH install in {localPrefix} is incomplete or not executable (missing {string.Join(", ", missing)}). "
+                            + "Run `mise run install-openssh` to rebuild it."
+                    );
                 return ToolsFromDirectory(localBin);
             }
         }
@@ -394,7 +450,8 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         // macOS system, Homebrew and conda builds use sandbox_init, which fails in the Kiro sandbox.
         if (platform == OpenSshPlatform.MacOS)
             throw new InvalidOperationException(
-                "No sandbox-disabled OpenSSH install was found. Run `mise run install-openssh` to build OpenSSH into .tools/openssh.");
+                "No sandbox-disabled OpenSSH install was found. Run `mise run install-openssh` to build OpenSSH into .tools/openssh."
+            );
 
         foreach (var dir in pathDirs)
             if (RuntimeTools.All(tool => isExecutable(Path.Combine(dir, tool))))
@@ -413,30 +470,29 @@ public sealed class OpenSshTestServer : IAsyncDisposable
                 return new OpenSshTools(sshd, keygen, agent, add);
         }
 
-        throw new InvalidOperationException(
-            "OpenSSH was not found. Install OpenSSH or set SURFUS_TEST_SSHD to an executable sshd path.");
+        throw new InvalidOperationException("OpenSSH was not found. Install OpenSSH or set SURFUS_TEST_SSHD to an executable sshd path.");
     }
 
     internal static bool IsExecutable(string path)
     {
-        if (!File.Exists(path)) return false;
-        if (OperatingSystem.IsWindows()) return true;
+        if (!File.Exists(path))
+            return false;
+        if (OperatingSystem.IsWindows())
+            return true;
         var mode = File.GetUnixFileMode(path);
         return (mode & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0;
     }
 
-    private static OpenSshTools ToolsFromDirectory(string dir) => new(
-        Path.Combine(dir, "sshd"),
-        Path.Combine(dir, "ssh-keygen"),
-        Path.Combine(dir, "ssh-agent"),
-        Path.Combine(dir, "ssh-add"));
+    private static OpenSshTools ToolsFromDirectory(string dir) =>
+        new(Path.Combine(dir, "sshd"), Path.Combine(dir, "ssh-keygen"), Path.Combine(dir, "ssh-agent"), Path.Combine(dir, "ssh-add"));
 
     private static string? FindOnPath(IEnumerable<string> dirs, string tool, Func<string, bool> isExecutable)
     {
         foreach (var dir in dirs)
         {
             var candidate = Path.Combine(dir, tool);
-            if (isExecutable(candidate)) return candidate;
+            if (isExecutable(candidate))
+                return candidate;
         }
         return null;
     }
@@ -447,8 +503,8 @@ public sealed class OpenSshTestServer : IAsyncDisposable
         {
             for (var dir = new DirectoryInfo(start); dir != null; dir = dir.Parent)
             {
-                var isRepo = File.Exists(Path.Combine(dir.FullName, "mise.toml")) ||
-                    File.Exists(Path.Combine(dir.FullName, "Surfus.Shell.sln"));
+                var isRepo =
+                    File.Exists(Path.Combine(dir.FullName, "mise.toml")) || File.Exists(Path.Combine(dir.FullName, "Surfus.Shell.sln"));
                 if (isRepo && Directory.Exists(Path.Combine(dir.FullName, ".tools")))
                     return dir.FullName;
             }
@@ -493,12 +549,17 @@ public sealed class OpenSshTestServer : IAsyncDisposable
 
         public void Add(string line)
         {
-            lock (_gate) _text.AppendLine(line);
+            lock (_gate)
+                _text.AppendLine(line);
         }
 
         public string Text
         {
-            get { lock (_gate) return _text.ToString(); }
+            get
+            {
+                lock (_gate)
+                    return _text.ToString();
+            }
         }
     }
 }

@@ -52,9 +52,9 @@ validation. A malformed, tampered, or unsupported certificate throws `SshExcepti
 ### Validity, principals, and critical options
 
 - The certificate validity window is half-open: `valid after <= time < valid before`.
-- A user certificate must have `Type == User`, a non-empty principal list containing a
-  principal equal to the requested username, and only supported critical options. User
-  principal matching is case-sensitive.
+- A user certificate must have `Type == User`, a non-empty principal list, and only
+  supported critical options. By default a user certificate must list the requested
+  login name as a principal; user principal matching is case-sensitive.
 - A host certificate must have `Type == Host`, a non-empty principal list matching the
   bare target host name, and no critical options. Host principal matching is
   case-insensitive and supports OpenSSH `*` and `?` wildcards, such as `*.example.com`.
@@ -62,25 +62,51 @@ validation. A malformed, tampered, or unsupported certificate throws `SshExcepti
   `KnownHosts`.
 - A certificate with an empty principal list is invalid; OpenSSH also requires a
   principal list for both user and host certificates.
-- The supported user critical options are `force-command`, `source-address`, and
+- The recognized user critical options are `force-command`, `source-address`, and
   `verify-required`. `force-command` must contain one non-empty SSH string,
   `source-address` must contain a comma-separated list of valid IPv4 or IPv6 CIDR ranges,
-  and `verify-required` must have empty data. Unknown or malformed critical options
-  reject the certificate. Extensions are non-critical and ignored if unrecognized.
+  and `verify-required` must have empty data. Parsing preserves these options in
+  `CriticalOptions`; unknown or malformed critical options make the certificate
+  ineligible for authentication. Extensions are non-critical and ignored if unrecognized.
+  `verify-required` is not eligible for authentication with the ordinary RSA/ECDSA keys
+  supported here because they cannot satisfy its user-verification requirement:
+  `IsValidForUser` returns `false` and `PrivateKeyAuth` rejects the certificate before
+  sending a probe.
 
 Before sending either the public-key probe or the signed authentication request,
 `PrivateKeyAuth` rechecks the user certificate type, validity window, critical options,
 and principal list against the requested username. An expired, not-yet-valid,
 wrong-principal, or unsupported certificate fails without sending a request. The server
 still enforces certificate restrictions such as `force-command` and `source-address`;
-the client does not apply those restrictions itself. `verify-required` is a FIDO
-restriction and cannot be satisfied by the RSA/ECDSA keys supported here, so a server
-enforcing it rejects the signature.
+the client does not apply those restrictions itself.
+
+Deployments that use role principals with OpenSSH `AuthorizedPrincipalsFile` or
+`AuthorizedPrincipalsCommand` can opt in to server-authorized principal mapping:
+
+```csharp
+var auth = new PrivateKeyAuth(pem, certificate)
+{
+    AllowServerAuthorizedCertificatePrincipal = true,
+};
+await client.AuthenticateAsync("alice", auth, ct);
+```
+
+With this opt-in, a user certificate whose principals do not include `alice` may be
+offered, but certificate type, validity window, principal-list presence, and
+critical-option checks still apply. The server decides whether the certificate
+principal is authorized to log in as `alice`; without server authorization the
+authentication is rejected. By default the client requires the exact login name to be a
+certificate principal.
 
 For RSA keys the public-key request algorithm is
-`rsa-sha2-512-cert-v01@openssh.com`; for ECDSA it is
-`<key-type>-cert-v01@openssh.com`, matching the certificate blob sent in the request.
-RSA signatures use RSA-SHA2-512.
+`rsa-sha2-512-cert-v01@openssh.com` or `rsa-sha2-256-cert-v01@openssh.com`; for ECDSA it
+is `<key-type>-cert-v01@openssh.com`, matching the certificate blob sent in the request.
+`PrivateKeyAuth.RsaSignatureAlgorithms` controls the ordered RSA algorithms attempted for
+plain RSA and RSA certificates. It defaults to `rsa-sha2-512` then `rsa-sha2-256`, with
+the matching `-cert-v01@openssh.com` request algorithm used for certificates. Each probe
+and its signed request use the same selected algorithm, and the signature uses the
+matching RSA-SHA2 hash. Set the list explicitly (for example `["rsa-sha2-256"]`) to
+restrict the algorithms attempted.
 
 ## Host certificates and known_hosts certificate authorities
 

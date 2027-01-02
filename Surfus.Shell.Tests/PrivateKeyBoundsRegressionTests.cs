@@ -43,9 +43,7 @@ public class PrivateKeyBoundsRegressionTests
     {
         var pem = CreateSyntheticEncryptedPem(BigInteger.Pow(2, 70));
 
-        var ex = Assert.Throws<SshException>(() =>
-            PrivateKeyAuth.LoadKey(pem, "pass", RSA.Create, ECDsa.Create)
-        );
+        var ex = Assert.Throws<SshException>(() => PrivateKeyAuth.LoadKey(pem, "pass", RSA.Create, ECDsa.Create));
 
         Assert.IsNotType<SshInvalidPassphraseException>(ex);
     }
@@ -97,6 +95,32 @@ public class PrivateKeyBoundsRegressionTests
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"Took {sw.Elapsed.TotalSeconds:F2}s");
     }
 
+    [Theory]
+    [InlineData(50_000_000)]
+    [InlineData(0)]
+    [InlineData(-5)]
+    public void Pkcs12Pbe_RejectedIterationCount_DoesNotInvokeKeyFactories(int iterations)
+    {
+        var pem = CreateSyntheticPkcs12Pem(new BigInteger(iterations));
+        var rsaFactoryCalls = 0;
+
+        var ex = Assert.Throws<SshException>(() =>
+            PrivateKeyAuth.LoadKey(
+                pem,
+                "pass",
+                () =>
+                {
+                    Interlocked.Increment(ref rsaFactoryCalls);
+                    return RSA.Create();
+                },
+                () => ECDsa.Create()
+            )
+        );
+
+        Assert.IsNotType<SshInvalidPassphraseException>(ex);
+        Assert.Equal(0, rsaFactoryCalls);
+    }
+
     [Fact]
     public void Pbkdf2_NormalRsaAndEcdsaStillLoad_AndWrongPassphraseStillClassifiedCorrectly()
     {
@@ -140,6 +164,31 @@ public class PrivateKeyBoundsRegressionTests
         writer.WriteEncodedValue(scheme.Encode());
         writer.PopSequence();
         writer.PopSequence();
+        writer.WriteOctetString(new byte[16]);
+        writer.PopSequence();
+
+        return "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
+            + Convert.ToBase64String(writer.Encode(), Base64FormattingOptions.InsertLineBreaks)
+            + "\n-----END ENCRYPTED PRIVATE KEY-----\n";
+    }
+
+    private static string CreateSyntheticPkcs12Pem(BigInteger iterations)
+    {
+        var pbeParams = new AsnWriter(AsnEncodingRules.DER);
+        pbeParams.PushSequence();
+        pbeParams.WriteOctetString(new byte[8]);
+        pbeParams.WriteInteger(iterations);
+        pbeParams.PopSequence();
+
+        var algorithm = new AsnWriter(AsnEncodingRules.DER);
+        algorithm.PushSequence();
+        algorithm.WriteObjectIdentifier("1.2.840.113549.1.12.1.3"); // pbeWithSHAAnd3-KeyTripleDES-CBC
+        algorithm.WriteEncodedValue(pbeParams.Encode());
+        algorithm.PopSequence();
+
+        var writer = new AsnWriter(AsnEncodingRules.DER);
+        writer.PushSequence();
+        writer.WriteEncodedValue(algorithm.Encode());
         writer.WriteOctetString(new byte[16]);
         writer.PopSequence();
 
