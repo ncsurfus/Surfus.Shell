@@ -1071,6 +1071,10 @@ func buildNetconfReply(messageID string, inner string) string {
 		content = `<data><blob>` + strings.Repeat("x", 120000) + `</blob></data>`
 	case strings.Contains(inner, "trigger-multi-output"):
 		content = `<reply xmlns="urn:example:test">pong</reply><scheduled xmlns="urn:example:network">true</scheduled>`
+	case strings.Contains(inner, "check-operator"):
+		content = `<data>` + inner + `</data>`
+	case strings.Contains(inner, "<state"):
+		content = `<data><system xmlns="urn:example:test"><state><uptime>3600</uptime></state></system></data>`
 	default:
 		content = `<data><system xmlns="urn:example:test"><hostname>fake-router</hostname></system></data>`
 	}

@@ -10,8 +10,10 @@ namespace Surfus.Shell.Yang.Generator
         {
             "ToXml",
             "FromXml",
+            "FromXmlProjected",
             "ToXmlElements",
             "ToSubtreeFilter",
+            "ToSubtreeMatchFilter",
             "ToString",
             "Equals",
             "GetHashCode",

@@ -93,9 +93,18 @@ namespace Surfus.Shell.Yang.Generator
             _indent++;
             WriteLine("global::Surfus.Shell.Yang.YangXmlSerializer.DeserializeMembers<" + rootClassName + ">(container);");
             _indent--;
+            WriteLine("/// <summary>Reads a projected reply; omitted mandatory leaves keep CLR defaults.</summary>");
+            WriteLine("public static " + rootClassName + " FromXmlProjected(global::System.Xml.Linq.XElement container) =>");
+            _indent++;
+            WriteLine("global::Surfus.Shell.Yang.YangXmlSerializer.DeserializeMembersProjected<" + rootClassName + ">(container);");
+            _indent--;
             WriteLine("public global::System.Xml.Linq.XElement ToSubtreeFilter() =>");
             _indent++;
-            WriteLine("global::Surfus.Shell.Yang.YangXmlSerializer.CreateSubtreeFilterElements(ToXmlElements());");
+            WriteLine("global::Surfus.Shell.Yang.YangXmlSerializer.CreateSubtreeFilter(this);");
+            _indent--;
+            WriteLine("public global::System.Xml.Linq.XElement ToSubtreeMatchFilter() =>");
+            _indent++;
+            WriteLine("global::Surfus.Shell.Yang.YangXmlSerializer.CreateSubtreeMatchFilter(this);");
             _indent--;
         }
 
@@ -144,6 +153,11 @@ namespace Surfus.Shell.Yang.Generator
             _indent++;
             WriteLine("global::Surfus.Shell.Yang.YangXmlSerializer.Deserialize<" + node.CSharpTypeName + ">(element);");
             _indent--;
+            WriteLine("/// <summary>Reads a projected reply; omitted mandatory leaves keep CLR defaults.</summary>");
+            WriteLine("public static " + node.CSharpTypeName + " FromXmlProjected(global::System.Xml.Linq.XElement element) =>");
+            _indent++;
+            WriteLine("global::Surfus.Shell.Yang.YangXmlSerializer.DeserializeProjected<" + node.CSharpTypeName + ">(element);");
+            _indent--;
             TrimTrailingBlankLines();
             _indent--;
             WriteLine("}");
@@ -183,7 +197,7 @@ namespace Surfus.Shell.Yang.Generator
             {
                 return false;
             }
-            return node.Mandatory;
+            return node.Mandatory && node.Choice is null;
         }
 
         private string GetPropertyTypeExpression(YangSchemaNode node)
@@ -206,7 +220,7 @@ namespace Surfus.Shell.Yang.Generator
             {
                 return "bool?";
             }
-            return GetValueTypeExpression(type, allowInlineSimpleName: true, nullable: !node.Mandatory);
+            return GetValueTypeExpression(type, allowInlineSimpleName: true, nullable: !node.Mandatory || node.Choice is not null);
         }
 
         private string GetValueTypeExpression(YangTypeInfo type, bool allowInlineSimpleName, bool nullable)
@@ -447,6 +461,11 @@ namespace Surfus.Shell.Yang.Generator
             _indent++;
             WriteLine("global::Surfus.Shell.Yang.YangXmlSerializer.DeserializeOperation<" + className + ">(element);");
             _indent--;
+            WriteLine("/// <summary>Reads a projected reply; omitted mandatory leaves keep CLR defaults.</summary>");
+            WriteLine("public static " + className + " FromXmlProjected(global::System.Xml.Linq.XElement element) =>");
+            _indent++;
+            WriteLine("global::Surfus.Shell.Yang.YangXmlSerializer.DeserializeOperationProjected<" + className + ">(element);");
+            _indent--;
             TrimTrailingBlankLines();
             _indent--;
             WriteLine("}");
@@ -454,16 +473,23 @@ namespace Surfus.Shell.Yang.Generator
 
         private void EmitModuleAttribute(YangModule module)
         {
-            WriteAttribute(
-                "global::Surfus.Shell.Yang.YangModuleAttribute",
-                new[]
+            var arguments = new List<string>
+            {
+                Naming.StringLiteral(module.Name),
+                "Namespace = " + Naming.StringLiteral(module.Namespace),
+                "Prefix = " + Naming.StringLiteral(module.Prefix),
+                "YangVersion = " + Naming.StringLiteral(module.YangVersion),
+            };
+            if (module.PrefixBindings.Count > 0)
+            {
+                var bindings = new List<string>();
+                foreach (var binding in module.PrefixBindings)
                 {
-                    Naming.StringLiteral(module.Name),
-                    "Namespace = " + Naming.StringLiteral(module.Namespace),
-                    "Prefix = " + Naming.StringLiteral(module.Prefix),
-                    "YangVersion = " + Naming.StringLiteral(module.YangVersion),
+                    bindings.Add(Naming.StringLiteral(binding.Key + "=" + binding.Value));
                 }
-            );
+                arguments.Add("PrefixBindings = new string[] { " + string.Join(", ", bindings) + " }");
+            }
+            WriteAttribute("global::Surfus.Shell.Yang.YangModuleAttribute", arguments);
         }
 
         private void EmitNodeAttribute(YangSchemaNode node)
@@ -481,6 +507,10 @@ namespace Surfus.Shell.Yang.Generator
                 if (node.Type.TypeName is not null)
                 {
                     arguments.Add("TypeName = " + Naming.StringLiteral(node.Type.TypeName));
+                }
+                if (node.Type.ValueKind == YangValueKind.Decimal && node.Type.FractionDigits > 0)
+                {
+                    arguments.Add("FractionDigits = " + node.Type.FractionDigits.ToString(CultureInfo.InvariantCulture));
                 }
             }
             if (node.Mandatory)
@@ -539,6 +569,20 @@ namespace Surfus.Shell.Yang.Generator
                     bases.Add(Naming.StringLiteral(baseName));
                 }
                 arguments.Add("IdentityBases = new string[] { " + string.Join(", ", bases) + " }");
+            }
+            if (
+                node.PrefixBindings.Count > 0
+                && (node.Kind == YangNodeKind.Leaf || node.Kind == YangNodeKind.LeafList)
+                && node.Type is not null
+                && (node.Type.ValueKind == YangValueKind.IdentityRef || node.Type.ValueKind == YangValueKind.InstanceIdentifier)
+            )
+            {
+                var bindings = new List<string>();
+                foreach (var binding in node.PrefixBindings)
+                {
+                    bindings.Add(Naming.StringLiteral(binding.Key + "=" + binding.Value));
+                }
+                arguments.Add("PrefixBindings = new string[] { " + string.Join(", ", bindings) + " }");
             }
             WriteAttribute("global::Surfus.Shell.Yang.YangNodeAttribute", arguments);
         }

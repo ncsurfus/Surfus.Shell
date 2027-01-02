@@ -29,6 +29,8 @@ namespace Surfus.Shell.Yang.Generator
         Empty,
         Enum,
         Union,
+        IdentityRef,
+        InstanceIdentifier,
     }
 
     internal enum YangOperationKind
@@ -118,6 +120,7 @@ namespace Surfus.Shell.Yang.Generator
         public Dictionary<string, string>? LeafRefPrefixes { get; set; }
         public string? TypeName { get; set; }
         public string? Default { get; set; }
+        public int FractionDigits { get; set; }
         public string? IdentityBase { get; set; }
         public List<string>? IdentityBases { get; set; }
         public List<YangExtensionInstance> Extensions { get; } = new();
@@ -187,6 +190,7 @@ namespace Surfus.Shell.Yang.Generator
         public string? ChoiceDefault { get; set; }
         public Location Location { get; set; } = Location.None;
         public List<YangExtensionInstance> Extensions { get; } = new();
+        public List<KeyValuePair<string, string>> PrefixBindings { get; } = new();
         public List<YangSchemaNode> Children { get; } = new();
         public List<YangOperationModel> Operations { get; } = new();
         public bool Presence { get; set; }
@@ -240,6 +244,7 @@ namespace Surfus.Shell.Yang.Generator
         public string FilePath { get; set; } = string.Empty;
         public YangScope Scope { get; set; } = null!;
         public List<YangInputFile> Units { get; } = new();
+        public List<KeyValuePair<string, string>> PrefixBindings { get; } = new();
         public List<YangSchemaNode> DataNodes { get; } = new();
         public List<YangOperationModel> Operations { get; } = new();
         public List<YangExtensionInstance> Extensions { get; } = new();

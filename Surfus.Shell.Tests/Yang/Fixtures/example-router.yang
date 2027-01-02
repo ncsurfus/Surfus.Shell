@@ -42,6 +42,12 @@ module example-router {
       default active;
     }
 
+    leaf operator-identity {
+      type identityref {
+        base common:role;
+      }
+    }
+
     leaf enabled {
       type boolean;
       default true;
@@ -119,6 +125,22 @@ module example-router {
     input {
       leaf mode {
         type router-mode;
+      }
+    }
+  }
+
+  rpc check-operator {
+    input {
+      leaf operator-identity {
+        type identityref {
+          base common:role;
+        }
+      }
+    }
+
+    output {
+      leaf accepted {
+        type boolean;
       }
     }
   }

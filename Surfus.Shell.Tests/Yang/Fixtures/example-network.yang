@@ -9,6 +9,10 @@ module example-network {
 
   identity role;
 
+  identity admin {
+    base role;
+  }
+
   typedef ip-version {
     type enumeration {
       enum ipv4 {
@@ -119,6 +123,12 @@ module example-network {
       }
     }
 
+    leaf precise-ratio {
+      type decimal64 {
+        fraction-digits 18;
+      }
+    }
+
     leaf identity-value {
       type identityref {
         base net:role;
@@ -128,6 +138,46 @@ module example-network {
     leaf identity-ref {
       type leafref {
         path "../identity-value";
+      }
+    }
+
+    leaf target-path {
+      type instance-identifier;
+    }
+
+    list route {
+      key "next-hop destination";
+
+      leaf metric {
+        type uint16;
+      }
+
+      leaf destination {
+        type string;
+      }
+
+      leaf next-hop {
+        type string;
+      }
+    }
+
+    choice service {
+      case alpha {
+        leaf alpha-marker {
+          type string;
+        }
+
+        leaf alpha-value {
+          type string;
+          mandatory true;
+        }
+      }
+
+      case beta {
+        leaf beta-value {
+          type string;
+          mandatory true;
+        }
       }
     }
   }
