@@ -352,6 +352,7 @@ public class RemotePortForwardingTests
         await using var server = await SshTestServer.StartAsync();
         await using var client = new SshClient("127.0.0.1", (ushort)server.Port)
         {
+            HostKeyCallback = server.HostKeyVerifier,
             KeepAlive = new KeepAliveOptions(TimeSpan.FromMilliseconds(100), countMax: 2),
         };
         await client.ConnectAsync(Timeout());
@@ -484,7 +485,10 @@ public class RemotePortForwardingTests
         cancelled.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.ForwardRemotePortAsync(0, "127.0.0.1", 8080, cancelled.Token));
 
-        await using var unauthenticated = new SshClient("127.0.0.1", (ushort)server.Port);
+        await using var unauthenticated = new SshClient("127.0.0.1", (ushort)server.Port)
+        {
+            HostKeyCallback = server.HostKeyVerifier,
+        };
         await unauthenticated.ConnectAsync(Timeout());
         await Assert.ThrowsAsync<InvalidOperationException>(() => unauthenticated.ForwardRemotePortAsync(0, "127.0.0.1", 8080, Timeout()));
     }
@@ -560,7 +564,10 @@ public class RemotePortForwardingTests
 
     private static async Task<SshClient> ConnectAsync(SshTestServer server)
     {
-        var client = new SshClient("127.0.0.1", (ushort)server.Port);
+        var client = new SshClient("127.0.0.1", (ushort)server.Port)
+        {
+            HostKeyCallback = server.HostKeyVerifier,
+        };
         try
         {
             await client.ConnectAsync(Timeout());

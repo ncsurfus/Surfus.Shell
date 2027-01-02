@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -9,6 +10,7 @@ import (
 	"crypto/rsa"
 	"encoding/binary"
 	"encoding/pem"
+	"encoding/xml"
 	"flag"
 	"fmt"
 	"io"
@@ -40,6 +42,7 @@ func main() {
 	kexAlgos := flag.String("kex", "", "comma-separated kex algorithms (empty = all supported)")
 	ciphers := flag.String("ciphers", "", "comma-separated ciphers (empty = all supported)")
 	macs := flag.String("macs", "", "comma-separated MACs (empty = all supported)")
+	netconfVersion := flag.String("netconf-version", "1.0", "netconf hello mode: 1.0, 1.1, 1.1-only, 1.1-param, 1.1-wait, no-base, malformed-hello")
 	authorizedKey := flag.String("authorized-key", "", "path to authorized public key file for publickey auth")
 	requireCode := flag.Bool("require-code", false, "require a keyboard-interactive code after public key authentication")
 	originatorLog := flag.String("originator-log", "", "path to append direct-tcpip originator address and port")
@@ -162,11 +165,11 @@ func main() {
 				continue
 			}
 		}
-		go handleConn(conn, config, *shellMode, *originatorLog, *keepAliveMode, *directTcpIpGateDir, *tcpipForwardMode, *tcpipForwardLog)
+		go handleConn(conn, config, *shellMode, *originatorLog, *keepAliveMode, *directTcpIpGateDir, *tcpipForwardMode, *tcpipForwardLog, *netconfVersion)
 	}
 }
 
-func handleConn(conn net.Conn, config *ssh.ServerConfig, shellMode string, originatorLog string, keepAliveMode string, directTcpIpGateDir string, tcpipForwardMode string, tcpipForwardLog string) {
+func handleConn(conn net.Conn, config *ssh.ServerConfig, shellMode string, originatorLog string, keepAliveMode string, directTcpIpGateDir string, tcpipForwardMode string, tcpipForwardLog string, netconfVersion string) {
 	defer conn.Close()
 
 	sshConn, chans, reqs, err := ssh.NewServerConn(conn, config)
@@ -187,7 +190,7 @@ func handleConn(conn net.Conn, config *ssh.ServerConfig, shellMode string, origi
 			if err != nil {
 				return
 			}
-			go handleSession(channel, requests, shellMode)
+			go handleSession(channel, requests, shellMode, netconfVersion)
 		case "direct-tcpip":
 			go handleDirectTcpIp(newChannel, originatorLog, directTcpIpGateDir)
 		default:
@@ -486,7 +489,7 @@ func (w *serializedWriter) Write(data []byte) (int, error) {
 	return w.ReadWriter.Write(data)
 }
 
-func handleSession(channel ssh.Channel, requests <-chan *ssh.Request, shellMode string) {
+func handleSession(channel ssh.Channel, requests <-chan *ssh.Request, shellMode string, netconfVersion string) {
 	ch := &serializedChannel{Channel: channel}
 	var termModes []byte
 	started := false
@@ -542,7 +545,22 @@ func handleSession(channel ssh.Channel, requests <-chan *ssh.Request, shellMode 
 					handleExec(ch, payload)
 				}()
 			case "subsystem":
-				req.Reply(false, nil)
+				if started {
+					req.Reply(false, nil)
+					continue
+				}
+				var subsystem struct{ Name string }
+				if err := ssh.Unmarshal(req.Payload, &subsystem); err != nil || subsystem.Name != "netconf" {
+					req.Reply(false, nil)
+					continue
+				}
+				started = true
+				req.Reply(true, nil)
+				version := netconfVersion
+				go func() {
+					defer finish()
+					handleNetconf(ch, version)
+				}()
 			default:
 				if req.WantReply {
 					req.Reply(false, nil)
@@ -898,6 +916,246 @@ func handleExec(ch ssh.Channel, payload []byte) {
 	} else {
 		ch.SendRequest("exit-status", false, ssh.Marshal(struct{ S uint32 }{exitCode}))
 	}
+}
+
+// --- NETCONF subsystem fake ---
+
+func handleNetconf(ch ssh.Channel, version string) {
+	defer ch.Close()
+	reader := bufio.NewReader(ch)
+
+	if version == "malformed-hello" {
+		if err := writeNetconfMessage(ch, "<hello-not-xml", false); err != nil {
+			return
+		}
+		_, _ = readNetconfEOM(reader)
+		return
+	}
+
+	chunked := version == "1.1" || version == "1.1-only" || version == "1.1-param" || version == "1.1-wait"
+	waitForClientHello := version == "1.1-wait"
+	capabilities := []string{"urn:ietf:params:netconf:base:1.0"}
+	switch version {
+	case "1.1", "1.1-wait":
+		capabilities = append(capabilities, "urn:ietf:params:netconf:base:1.1")
+	case "1.1-only":
+		capabilities = []string{"urn:ietf:params:netconf:base:1.1"}
+	case "1.1-param":
+		capabilities = []string{"urn:ietf:params:netconf:base:1.1?module=test"}
+	case "no-base":
+		capabilities = []string{"urn:example:other"}
+	}
+
+	var hello strings.Builder
+	hello.WriteString(`<?xml version="1.0" encoding="UTF-8"?><hello xmlns="urn:ietf:params:xml:ns:netconf:base:1.0"><capabilities>`)
+	for _, capability := range capabilities {
+		hello.WriteString("<capability>")
+		hello.WriteString(capability)
+		hello.WriteString("</capability>")
+	}
+	hello.WriteString(`</capabilities><session-id>1234</session-id></hello>`)
+	if !waitForClientHello {
+		if err := writeNetconfMessage(ch, hello.String(), false); err != nil {
+			return
+		}
+	}
+
+	clientHello, err := readNetconfEOM(reader)
+	if err != nil {
+		return
+	}
+	if !strings.Contains(clientHello, "<hello") ||
+		!strings.Contains(clientHello, "urn:ietf:params:netconf:base:1.0") ||
+		!strings.Contains(clientHello, "urn:ietf:params:netconf:base:1.1") ||
+		strings.Contains(clientHello, "<session-id") {
+		return
+	}
+	if waitForClientHello {
+		if err := writeNetconfMessage(ch, hello.String(), false); err != nil {
+			return
+		}
+	}
+
+	pendingSlowID := ""
+	for {
+		var message string
+		if chunked {
+			message, err = readNetconfChunked(reader)
+		} else {
+			message, err = readNetconfEOM(reader)
+		}
+		if err != nil {
+			return
+		}
+
+		var envelope struct {
+			MessageID string `xml:"message-id,attr"`
+			InnerXML  string `xml:",innerxml"`
+		}
+		if err := xml.Unmarshal([]byte(message), &envelope); err != nil || envelope.MessageID == "" {
+			return
+		}
+
+		if strings.Contains(envelope.InnerXML, "trigger-close") {
+			return
+		}
+		if strings.Contains(envelope.InnerXML, "trigger-malformed-reply") {
+			if err := writeNetconfMessage(ch, "not-xml", chunked); err != nil {
+				return
+			}
+			continue
+		}
+		if strings.Contains(envelope.InnerXML, "trigger-wrong-id") {
+			if err := writeNetconfMessage(ch, buildNetconfReply("unexpected-id", "<ok/>"), chunked); err != nil {
+				return
+			}
+			continue
+		}
+		if strings.Contains(envelope.InnerXML, "trigger-slow") && pendingSlowID == "" {
+			pendingSlowID = envelope.MessageID
+			continue
+		}
+
+		if err := writeNetconfMessage(ch, buildNetconfReply(envelope.MessageID, envelope.InnerXML), chunked); err != nil {
+			return
+		}
+		if pendingSlowID != "" {
+			if err := writeNetconfMessage(ch, formatNetconfReply(pendingSlowID, "<ok/>"), chunked); err != nil {
+				return
+			}
+			pendingSlowID = ""
+		}
+	}
+}
+
+func buildNetconfReply(messageID string, inner string) string {
+	var content string
+	switch {
+	case strings.Contains(inner, "trigger-error"):
+		content = `<rpc-error><error-type>application</error-type><error-tag>invalid-value</error-tag><error-severity>error</error-severity><error-app-tag>bad-host</error-app-tag><error-path xmlns:sys="urn:example:test">/sys:system/sys:hostname</error-path><error-message xml:lang="en">Invalid hostname.</error-message><error-info><bad-element>hostname</bad-element></error-info></rpc-error><rpc-error><error-type>rpc</error-type><error-tag>operation-failed</error-tag><error-severity>error</error-severity></rpc-error>`
+	case strings.Contains(inner, "trigger-warning"):
+		content = `<ok/><rpc-error><error-type>application</error-type><error-tag>data-missing</error-tag><error-severity>warning</error-severity><error-message>Partial data.</error-message></rpc-error>`
+	case strings.Contains(inner, "trigger-large"):
+		content = `<data><blob>` + strings.Repeat("x", 120000) + `</blob></data>`
+	default:
+		content = `<data><system xmlns="urn:example:test"><hostname>fake-router</hostname></system></data>`
+	}
+	return formatNetconfReply(messageID, content)
+}
+
+func formatNetconfReply(messageID string, content string) string {
+	var reply strings.Builder
+	reply.WriteString(`<?xml version="1.0" encoding="UTF-8"?><rpc-reply xmlns="urn:ietf:params:xml:ns:netconf:base:1.0" message-id="`)
+	_ = xml.EscapeText(&reply, []byte(messageID))
+	reply.WriteString(`">`)
+	reply.WriteString(content)
+	reply.WriteString(`</rpc-reply>`)
+	return reply.String()
+}
+
+func readNetconfEOM(reader *bufio.Reader) (string, error) {
+	delimiter := []byte("]]>]]>")
+	buffer := make([]byte, 0, 4096)
+	for {
+		value, err := reader.ReadByte()
+		if err != nil {
+			return "", err
+		}
+		buffer = append(buffer, value)
+		if len(buffer) >= len(delimiter) && bytes.Equal(buffer[len(buffer)-len(delimiter):], delimiter) {
+			return string(buffer[:len(buffer)-len(delimiter)]), nil
+		}
+	}
+}
+
+func readNetconfChunked(reader *bufio.Reader) (string, error) {
+	var output []byte
+	chunkCount := 0
+	for {
+		value, err := reader.ReadByte()
+		if err != nil {
+			return "", err
+		}
+		if value != '\n' {
+			return "", fmt.Errorf("expected newline")
+		}
+		value, err = reader.ReadByte()
+		if err != nil {
+			return "", err
+		}
+		if value != '#' {
+			return "", fmt.Errorf("expected #")
+		}
+		value, err = reader.ReadByte()
+		if err != nil {
+			return "", err
+		}
+		if value == '#' {
+			value, err = reader.ReadByte()
+			if err != nil {
+				return "", err
+			}
+			if value != '\n' || chunkCount == 0 {
+				return "", fmt.Errorf("invalid end marker")
+			}
+			return string(output), nil
+		}
+		if value < '1' || value > '9' {
+			return "", fmt.Errorf("invalid chunk size")
+		}
+		sizeBytes := []byte{value}
+		for {
+			value, err = reader.ReadByte()
+			if err != nil {
+				return "", err
+			}
+			if value == '\n' {
+				break
+			}
+			if value < '0' || value > '9' {
+				return "", fmt.Errorf("invalid chunk size")
+			}
+			sizeBytes = append(sizeBytes, value)
+		}
+		size, err := strconv.Atoi(string(sizeBytes))
+		if err != nil || size <= 0 {
+			return "", fmt.Errorf("invalid chunk size")
+		}
+		chunk := make([]byte, size)
+		if _, err := io.ReadFull(reader, chunk); err != nil {
+			return "", err
+		}
+		output = append(output, chunk...)
+		chunkCount++
+	}
+}
+
+func writeNetconfMessage(writer io.Writer, message string, chunked bool) error {
+	if !chunked {
+		_, err := io.WriteString(writer, message+"]]>]]>")
+		return err
+	}
+
+	data := []byte(message)
+	chunkSize := 4096
+	if len(data) > 1 && len(data) < chunkSize {
+		chunkSize = len(data) / 2
+	}
+	for len(data) > 0 {
+		size := len(data)
+		if size > chunkSize {
+			size = chunkSize
+		}
+		if _, err := fmt.Fprintf(writer, "\n#%d\n", size); err != nil {
+			return err
+		}
+		if _, err := writer.Write(data[:size]); err != nil {
+			return err
+		}
+		data = data[size:]
+	}
+	_, err := io.WriteString(writer, "\n##\n")
+	return err
 }
 
 // --- Key generation ---
